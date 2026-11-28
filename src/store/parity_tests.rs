@@ -576,3 +576,19 @@ fn without_parity_a_block_that_fails_to_read_is_moved_aside_as_unreadable() {
         moved_aside_with_block_28_unreadable()
     );
 }
+
+#[test]
+fn parity_open_cannot_remove_does_not_fail_open_and_is_written_again() {
+    let fs = MemFs::new();
+    drop(sealed(&fs, true));
+    let torn = fs.read(&path(parity_name(0))).unwrap()[..100].to_vec();
+    fs.put(&path(parity_name(0)), &torn);
+    fs.fail_removes_after(0);
+    let store = Store::open_in(fs.clone(), dir(), options(true)).unwrap();
+    assert_eq!(
+        fs.read(&path(parity_name(0))).unwrap(),
+        fresh_parity(&fs, 0)
+    );
+    reads_back(&store, 0..295);
+    store.verify().unwrap();
+}

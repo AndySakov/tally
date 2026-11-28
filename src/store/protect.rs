@@ -62,8 +62,10 @@ fn write_parity<F: Fs>(
 /// header, table and trailer, and removes the newest segment's, which
 /// would not stay valid as it grows. Parity that can't be used is logged
 /// and removed, with a directory fsync. Returns the bases of the sealed
-/// segments left without parity. A segment shorter than its parity says
-/// lost its tail: `CutShort` corruption at its base, for `repair`.
+/// segments left without usable parity. A segment shorter than its parity
+/// says lost its tail: `CutShort` corruption at its base, for `repair`.
+/// Parity is best effort, so a parity file that fails to open or to be
+/// removed is logged and its segment queued: the encode writes it again.
 pub(super) fn check_parities<F: Fs>(
     fs: &F,
     dir: &Path,
@@ -81,11 +83,25 @@ pub(super) fn check_parities<F: Fs>(
                 }
                 continue;
             }
-            Err(err) => return Err(err.into()),
+            Err(err) => {
+                log::warn!(
+                    "could not open the parity of the segment at {} ({err}); it is written again",
+                    segment.base
+                );
+                if i + 1 < segments.len() {
+                    missing.push(segment.base);
+                }
+                continue;
+            }
         };
         if i + 1 == segments.len() {
-            fs.remove(&path)?;
-            removed = true;
+            match fs.remove(&path) {
+                Ok(()) => removed = true,
+                Err(err) => log::warn!(
+                    "could not remove the parity of the newest segment, at {} ({err})",
+                    segment.base
+                ),
+            }
             continue;
         }
         let file_len = FILE_HEADER_LEN + segment.len();
@@ -100,12 +116,19 @@ pub(super) fn check_parities<F: Fs>(
             Ok(_) => "it is for a shorter segment",
             Err(parity::Invalid(why)) => why,
         };
-        log::warn!(
-            "removed the parity of the segment at {} ({why}); it is written again",
-            segment.base
-        );
-        fs.remove(&path)?;
-        removed = true;
+        match fs.remove(&path) {
+            Ok(()) => {
+                log::warn!(
+                    "removed the parity of the segment at {} ({why}); it is written again",
+                    segment.base
+                );
+                removed = true;
+            }
+            Err(err) => log::warn!(
+                "could not remove the parity of the segment at {} ({why}: {err}); it is written again",
+                segment.base
+            ),
+        }
         missing.push(segment.base);
     }
     if removed {
