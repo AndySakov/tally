@@ -107,6 +107,17 @@ pub(crate) fn active_hint_name(base: u64) -> String {
     format!("{PREFIX}{base:0DIGITS$}.hint.active")
 }
 
+/// The parity of the sealed segment at `base` (REDUNDANCY.md).
+pub(crate) fn parity_name(base: u64) -> String {
+    format!("{PREFIX}{base:0DIGITS$}.parity")
+}
+
+/// Where `repair` writes a segment at `base` it restored from parity
+/// before renaming it in.
+pub(crate) fn restore_name(base: u64) -> String {
+    format!("{PREFIX}{base:0DIGITS$}.restore")
+}
+
 /// Where compaction writes a segment at `base` before renaming it in.
 pub(crate) fn compact_name(base: u64) -> String {
     format!("{PREFIX}{base:0DIGITS$}.compact")
@@ -124,6 +135,14 @@ pub(crate) fn parse_hint_name(name: &str) -> Option<u64> {
 
 pub(crate) fn parse_compact_name(name: &str) -> Option<u64> {
     parse(name, ".compact")
+}
+
+pub(crate) fn parse_parity_name(name: &str) -> Option<u64> {
+    parse(name, ".parity")
+}
+
+pub(crate) fn parse_restore_name(name: &str) -> Option<u64> {
+    parse(name, ".restore")
 }
 
 pub(crate) fn parse_active_hint_name(name: &str) -> Option<u64> {

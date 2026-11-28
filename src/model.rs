@@ -148,9 +148,10 @@ pub fn check<F: Fs>(store: &Inner<F>, t: u8, state: &State) {
 
 /// Small segments, so writes roll into new ones and reads and reopens
 /// cross several. Automatic compaction, if on, at half dead with no floor,
-/// so it cleans some segments and keeps others.
+/// so it cleans some segments and keeps others, and parity with it.
 pub fn options(auto: bool) -> Options {
     Options {
+        parity: auto,
         segment_bytes: 100,
         auto_compact: auto.then(|| AutoCompact::new(50, 0)).flatten(),
     }

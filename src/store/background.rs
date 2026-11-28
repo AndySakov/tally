@@ -1,5 +1,6 @@
-//! The compaction thread, and the stalls that keep writes from outrunning
-//! it (DESIGN.md, When it runs).
+//! The store's thread, which compacts and writes the parity of sealed
+//! segments, and the stalls that keep writes from outrunning compaction
+//! (DESIGN.md, When it runs).
 
 use std::sync::atomic::Ordering;
 use std::sync::{Condvar, Mutex, PoisonError};
@@ -16,7 +17,8 @@ const SLOWDOWN: Duration = Duration::from_millis(1);
 #[derive(Default)]
 pub(super) struct Background {
     signal: Mutex<Signal>,
-    /// Signalled when compaction may be due, or the store is closing.
+    /// Signalled when compaction may be due, a sealed segment waits for
+    /// its parity, or the store is closing.
     wake: Condvar,
     /// Signalled when a compaction ends, or the thread panics.
     caught_up: Condvar,
@@ -28,11 +30,22 @@ impl Background {
     pub(super) fn started(&self, thread: JoinHandle<()>) {
         *hold(&self.thread) = Some(thread);
     }
+
+    /// Wakes the thread to write the parity a sealed segment waits for.
+    pub(super) fn protect(&self) {
+        hold(&self.signal).protect = true;
+        self.wake.notify_one();
+    }
+
+    fn stopping(&self) -> bool {
+        hold(&self.signal).stop
+    }
 }
 
 #[derive(Default)]
 struct Signal {
     due: bool,
+    protect: bool,
     stop: bool,
 }
 
@@ -48,6 +61,8 @@ pub(crate) enum Phase {
     Repointed,
     /// The cleaned segments are out of the list; their files are still there.
     Unlisted,
+    /// The parity of the sealed segment at this base is about to be written.
+    Protecting(u64),
 }
 
 /// Poisons the store and wakes writers waiting for compaction if the
@@ -69,15 +84,17 @@ impl<F: Fs> Drop for Exit<'_, F> {
 }
 
 impl<F: Fs> Inner<F> {
-    /// The compaction thread: compacts each time a group of writes makes it
-    /// due, until the store is dropped.
-    pub(super) fn compact_in_background(&self) {
+    /// The store's thread: writes the parity of each sealed segment, oldest
+    /// first, and compacts each time a group of writes makes it due, until
+    /// the store is dropped. One parity file at a time, then a compaction if
+    /// one is due, so a compaction waits for at most one.
+    pub(super) fn run_in_background(&self) {
         let background = self.background.as_ref().expect("a thread of its own");
         let _exit = Exit(self);
         loop {
-            {
+            let (due, protect) = {
                 let mut signal = hold(&background.signal);
-                while !signal.due && !signal.stop {
+                while !signal.due && !signal.protect && !signal.stop {
                     signal = background
                         .wake
                         .wait(signal)
@@ -86,22 +103,35 @@ impl<F: Fs> Inner<F> {
                 if signal.stop {
                     return;
                 }
-                signal.due = false;
+                (
+                    std::mem::take(&mut signal.due),
+                    std::mem::take(&mut signal.protect),
+                )
+            };
+            if protect {
+                let more = self.protect_one(&|| background.stopping());
+                let mut signal = hold(&background.signal);
+                if signal.stop {
+                    return;
+                }
+                signal.protect |= more;
             }
-            let compacting = self.compacting();
-            let cleaned = self.compact_if_due(&compacting);
-            drop(compacting);
-            if let Ok(true) = cleaned {
-                // Writes went on meanwhile, and may have made it due again.
-                hold(&background.signal).due = true;
+            if due {
+                let compacting = self.compacting();
+                let cleaned = self.compact_if_due(&compacting);
+                drop(compacting);
+                if let Ok(true) = cleaned {
+                    // Writes went on meanwhile, and may have made it due again.
+                    hold(&background.signal).due = true;
+                }
+                self.wake_stalled();
             }
-            self.wake_stalled();
         }
     }
 
-    /// Stops the compaction thread, after the compaction it is running if
-    /// any, and waits for it.
-    pub(super) fn stop_compactor(&self) {
+    /// Stops the store's thread, after the compaction it is running if any,
+    /// or partway through the parity it is writing, and waits for it.
+    pub(super) fn stop_background(&self) {
         let Some(background) = &self.background else {
             return;
         };
@@ -113,27 +143,33 @@ impl<F: Fs> Inner<F> {
         }
     }
 
-    /// After a group that wrote something: wakes the compaction thread if
+    /// After a group that wrote something: wakes the store's thread if
     /// compaction is due, or, without one, compacts on this thread unless a
-    /// compaction is running. Not while automatic compaction is off after a
+    /// compaction is running, then writes the parity of segments sealed
+    /// meanwhile. No compaction while automatic compaction is off after a
     /// failure, or the store is poisoned: it would do nothing.
     pub(super) fn after_group(&self) {
-        let Some(auto) = self.auto_compact else {
-            return;
-        };
-        if self.auto_failed.load(Ordering::Relaxed) || self.writable().is_err() {
-            return;
-        }
-        let Some(background) = &self.background else {
-            if let Some(compacting) = self.try_compacting() {
-                let _ = self.compact_if_due(&compacting);
+        if let Some(auto) = self.auto_compact
+            && !self.auto_failed.load(Ordering::Relaxed)
+            && self.writable().is_ok()
+        {
+            match &self.background {
+                None => {
+                    if let Some(compacting) = self.try_compacting() {
+                        let _ = self.compact_if_due(&compacting);
+                    }
+                }
+                Some(background) => {
+                    let (dead, len) = self.dead_and_len();
+                    if auto.is_due(dead, len) {
+                        hold(&background.signal).due = true;
+                        background.wake.notify_one();
+                    }
+                }
             }
-            return;
-        };
-        let (dead, len) = self.dead_and_len();
-        if auto.is_due(dead, len) {
-            hold(&background.signal).due = true;
-            background.wake.notify_one();
+        }
+        if self.background.is_none() {
+            self.protect_pending();
         }
     }
 
@@ -194,6 +230,16 @@ impl<F: Fs> Inner<F> {
             self.between.set(Box::new(hook)).is_ok(),
             "one hook per store"
         );
+    }
+
+    /// Tells the store's thread to stop, as dropping the store does,
+    /// without waiting for it.
+    #[cfg(test)]
+    pub(crate) fn ask_to_stop(&self) {
+        if let Some(background) = &self.background {
+            hold(&background.signal).stop = true;
+            background.wake.notify_one();
+        }
     }
 
     #[cfg(test)]

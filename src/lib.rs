@@ -13,6 +13,7 @@ mod mem_fs;
 #[cfg(any(test, fuzzing))]
 mod model;
 mod options;
+mod parity;
 #[cfg(test)]
 mod power_cut;
 mod record;
@@ -23,7 +24,7 @@ pub use batch::Batch;
 pub use error::{CorruptionReason, Error, Field, UnsupportedReason};
 pub use kv::{Key, MAX_KEY_LEN, MAX_VALUE_LEN, Value};
 pub use options::{AutoCompact, Options};
-pub use store::{Repaired, SideFile, Store};
+pub use store::{Cut, Repaired, SideFile, Store};
 
 /// The codec and the model, for the fuzz targets in `fuzz/`. Only built under cargo-fuzz.
 #[cfg(fuzzing)]
@@ -35,4 +36,14 @@ pub mod fuzz {
         HEADER_LEN, Place, Record, decode_header, decode_payload, encode, seal,
     };
     pub use crate::segment::segment_file;
+
+    /// `Store::open_with`, with compaction and parity run on the calling
+    /// thread, so a store's parity is written before the call that sealed
+    /// its segment returns.
+    pub fn open_inline(
+        dir: &std::path::Path,
+        options: crate::Options,
+    ) -> Result<crate::Store, crate::Error> {
+        crate::Store::open_in(crate::fs::OsFs, dir, options)
+    }
 }

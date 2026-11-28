@@ -9,7 +9,7 @@ use std::sync::atomic::Ordering;
 #[cfg(test)]
 use super::Phase;
 use super::{
-    Compacting, Inner, Reserved, Segments, remove_if_present,
+    Compacting, Inner, Reserved, Segments, remove_if_present, remove_parity,
     scan::{Scanned, scan_into},
     segment_of,
 };
@@ -113,6 +113,9 @@ impl<F: Fs> Inner<F> {
         });
         drop(compacting);
         self.wake_stalled();
+        if self.background.is_none() {
+            self.protect_pending();
+        }
         cleaned.map(|_| ())
     }
 
@@ -337,6 +340,7 @@ impl<F: Fs> Inner<F> {
         for (i, &base) in chosen.iter().enumerate() {
             writable()?;
             let removed = remove_if_present(&self.fs, &self.dir.join(hint_name(base)))
+                .and_then(|_| remove_parity(&self.fs, &self.dir, base))
                 .and_then(|_| self.fs.remove(&self.dir.join(log_name(base))));
             if let Err(err) = removed {
                 // Still there, so listed again, for a later compaction.
