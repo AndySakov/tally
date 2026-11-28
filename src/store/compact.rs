@@ -241,9 +241,10 @@ impl<F: Fs> Inner<F> {
                 return Err(self.poison(err));
             }
             // A write since `choose` started a segment past the copies, and
-            // its roll sealed the last. Without one, the copy takes the
-            // writes from the last, which seals here, unless it goes: an
-            // empty one the copy replaces, or one it cleans.
+            // its roll sealed the last, so the copy is sealed and waits for
+            // its parity. Without one, the copy takes the writes from the
+            // last, which seals here, unless it goes: an empty one the copy
+            // replaces, or one it cleans.
             if at + 1 == next.len() {
                 let active = self.active();
                 if active.base == base || chosen.contains(&active.base) {
@@ -251,6 +252,8 @@ impl<F: Fs> Inner<F> {
                 } else {
                     self.seal(&writing, &active);
                 }
+            } else {
+                self.queue_parity(&writing, &output);
             }
             self.replace_segments(&writing, next);
             self.segments()

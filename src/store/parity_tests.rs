@@ -501,3 +501,25 @@ fn the_stores_thread_writes_parity_with_automatic_compaction_off() {
     let off = Store::open_with(tmp.path(), options(false)).unwrap();
     assert!(off.background.is_none());
 }
+
+#[test]
+fn a_copy_sealed_by_a_write_during_its_compaction_gets_parity() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let fs = MemFs::new();
+    let store = sealed(&fs, true);
+    assert_eq!(parity_files(&fs), [0]);
+    let done = AtomicBool::new(false);
+    store.on_phase(move |inner, phase| {
+        if phase == Phase::Reserved && !done.swap(true, Ordering::Relaxed) {
+            inner.set(key(900), value(900)).unwrap();
+        }
+    });
+    store.compact().unwrap();
+    let bases: Vec<u64> = store.segments().iter().map(|s| s.base).collect();
+    assert_eq!(bases, [SEALED_LEN + RECORD, 2 * SEALED_LEN + 2 * RECORD]);
+    assert_eq!(parity_files(&fs), [SEALED_LEN + RECORD]);
+    assert_eq!(
+        fs.read(&path(parity_name(SEALED_LEN + RECORD))).unwrap(),
+        fresh_parity(&fs, SEALED_LEN + RECORD)
+    );
+}
