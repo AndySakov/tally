@@ -15,12 +15,12 @@ use std::thread;
 
 use crate::fs::{Fs, LogFile};
 use crate::hint;
-use crate::mem_fs::{Cut, Disk, MemFs};
+use crate::mem_fs::{Calls, Cut, Disk, MemFs};
 use crate::model::{self, Op, State};
 use crate::record::{Place, Record, encode};
 use crate::segment::{FILE_HEADER_LEN, hint_name, log_name, segment_file};
 use crate::store::{LOG_FILE_NAME, Phase};
-use crate::{AutoCompact, Key, Options, Repaired, SideFile, Store, Value};
+use crate::{AutoCompact, Error, Key, Options, Repaired, SideFile, Store, Value};
 
 const DIR: &str = "/db";
 
@@ -122,19 +122,72 @@ fn read_state(store: &Store<MemFs>) -> State {
         .collect()
 }
 
+/// One failure injected into a workload's disk once the store is open, at
+/// the `n`-th call of its kind from then on. No failed truncate: after one,
+/// a write reported failed may come back, as DESIGN.md (Failed write) says.
+#[derive(Debug, Clone, Copy)]
+enum Fault {
+    /// A file sync fails, and what it would have made durable never is.
+    Sync(u64),
+    /// A directory sync fails, and every later one returns `Ok` and makes
+    /// nothing durable, as Linux may.
+    DirSync(u64),
+    /// Every remove from the `n`-th on fails.
+    Remove(u64),
+    /// The disk is full `n` bytes into the writes.
+    Space(u64),
+}
+
+impl Fault {
+    /// This fault at the `n % count`-th of the `count` calls of its kind
+    /// `calls` holds, or `None` if it holds none.
+    fn among(self, calls: Calls) -> Option<Fault> {
+        let at = |n: u64, count: u64| (count > 0).then(|| n % count);
+        Some(match self {
+            Fault::Sync(n) => Fault::Sync(at(n, calls.syncs)?),
+            Fault::DirSync(n) => Fault::DirSync(at(n, calls.dir_syncs)?),
+            Fault::Remove(n) => Fault::Remove(at(n, calls.removes)?),
+            Fault::Space(n) => Fault::Space(at(n, calls.written)?),
+        })
+    }
+
+    fn inject(self, fs: &MemFs) {
+        let count = |n: u64| usize::try_from(n).unwrap();
+        match self {
+            Fault::Sync(n) => fs.fail_one_sync_after(count(n)),
+            Fault::DirSync(n) => fs.fail_one_dir_sync_after(count(n)),
+            Fault::Remove(n) => fs.fail_removes_after(count(n)),
+            Fault::Space(n) => fs.limit_free_space(Some(n)),
+        }
+    }
+}
+
+/// An operation of the workload that finished: the state after it, the
+/// step count then, and for one that failed, the state it would have made,
+/// which a cut while it ran may hold.
+struct Done {
+    state: State,
+    end: u64,
+    failed: Option<State>,
+}
+
 /// What the phase hook of every store the workload opens shares with it.
 #[derive(Default)]
 struct During {
     plan: Plan,
-    /// The state once the operation in progress and the writes made during
-    /// it are applied.
+    /// The state once the operation in progress, if it succeeds, and the
+    /// writes made during it are applied.
     state: State,
-    /// The state and step count before and after each write made during it.
-    done: Vec<(State, u64)>,
+    /// Before and after each write made during it.
+    done: Vec<Done>,
 }
 
-fn open_writing_during(fs: &MemFs, options: Options, during: &Arc<Mutex<During>>) -> Store<MemFs> {
-    let store = Store::open_in(fs.clone(), Path::new(DIR), options).unwrap();
+fn open_writing_during(
+    fs: &MemFs,
+    options: Options,
+    during: &Arc<Mutex<During>>,
+) -> Result<Store<MemFs>, Error> {
+    let store = Store::open_in(fs.clone(), Path::new(DIR), options)?;
     let during = Arc::clone(during);
     store.on_phase(move |inner, phase| {
         let mut during = during
@@ -144,24 +197,36 @@ fn open_writing_during(fs: &MemFs, options: Options, during: &Arc<Mutex<During>>
         let Some((_, changes)) = plan.iter().find(|(at, _)| *at == phase) else {
             return;
         };
-        done.push((state.clone(), inner.fs().steps()));
-        model::run(inner, 0, state, &Op::Batch(changes.clone()));
-        done.push((state.clone(), inner.fs().steps()));
+        let op = Op::Batch(changes.clone());
+        done.push(Done {
+            state: state.clone(),
+            end: inner.fs().steps(),
+            failed: None,
+        });
+        let after = applied(state, &op);
+        let failed = match model::write(inner, 0, &op) {
+            Ok(()) => {
+                *state = after;
+                None
+            }
+            Err(err) => {
+                assert!(inner.fs().failures() > 0, "{op:?} failed: {err}");
+                Some(after)
+            }
+        };
+        done.push(Done {
+            state: state.clone(),
+            end: inner.fs().steps(),
+            failed,
+        });
     });
-    store
+    Ok(store)
 }
 
 /// `state` once `op` is applied.
 fn applied(state: &State, op: &Op) -> State {
-    let changes = match op {
-        Op::Set(k, v) => vec![(*k, Some(v.clone()))],
-        Op::Delete(k) => vec![(*k, None)],
-        Op::Batch(changes) => changes.clone(),
-        Op::Group(writes) => writes.concat(),
-        Op::Get(_) | Op::Reopen | Op::Compact => Vec::new(),
-    };
     let mut state = state.clone();
-    for (k, v) in changes {
+    for (k, v) in model::changes(op) {
         match v {
             Some(v) => state.insert(k, v),
             None => state.remove(&k),
@@ -170,69 +235,138 @@ fn applied(state: &State, op: &Op) -> State {
     state
 }
 
+/// A run of [`cut_workload`].
+struct Run {
+    /// The disk at the cut and the states it may hold, or `None` for a cut
+    /// past the end.
+    cut: Option<(Disk, Vec<State>)>,
+    /// Writes made during compactions.
+    writes: usize,
+    /// What the disk was asked to do once the store was open.
+    calls: Calls,
+    /// Failures injected.
+    failures: u64,
+}
+
 /// Runs `ops`, every compaction during `ops[i]` making the writes of
-/// `plans[i]` at their phases, with power cut before `step`. Returns the
-/// disk at the cut, the states it may hold, and how many writes compactions
-/// made. The states are every operation finished before the cut, with the
-/// one in progress either applied or not, a group as a whole, and a write
-/// during a compaction an operation of its own. One past the last step is a
-/// cut after the workload finished. `None` beyond that.
+/// `plans[i]` at their phases, with `fault` injected once the store is open
+/// and power cut before `step`. The states the cut may hold are every
+/// operation finished before it, with the one in progress either applied
+/// or not, a group as a whole, and a write during a compaction an operation
+/// of its own. An operation that fails is not applied once it returns. The
+/// workload ends at the first `Reopen` after a fault: a reopen in the same
+/// boot after a failed directory sync may list a segment whose name never
+/// became durable (DESIGN.md, Manifest). One past the last step is a cut
+/// after the workload finished.
 fn cut_workload(
     ops: &[Op],
     plans: &[Plan],
+    fault: Option<Fault>,
     options: Options,
     step: u64,
-) -> Option<(Disk, Vec<State>, usize)> {
+) -> Run {
     let fs = MemFs::new();
     fs.cut_before(step);
-    // states[i] is the state after the first i operations, the open counting
-    // as the first; ends[i] is the step count once operation i has finished.
-    let mut states = vec![State::new()];
-    let mut ends = vec![0];
-
+    // done[i] is the first i operations, the open counting as the first.
+    let mut done = vec![Done {
+        state: State::new(),
+        end: 0,
+        failed: None,
+    }];
     let during = Arc::new(Mutex::new(During::default()));
-    let mut store = open_writing_during(&fs, options, &during);
-    states.push(State::new());
-    ends.push(fs.steps());
+    let mut store = open_writing_during(&fs, options, &during).unwrap();
     let mut state = State::new();
+    done.push(Done {
+        state: State::new(),
+        end: fs.steps(),
+        failed: None,
+    });
+    let opened = fs.calls();
+    if let Some(fault) = fault {
+        fault.inject(&fs);
+    }
     let mut writes = 0;
     for (i, op) in ops.iter().enumerate() {
+        let mut failed = None;
         if let Op::Reopen = op {
+            if fs.failures() > 0 {
+                break;
+            }
             drop(store);
-            store = open_writing_during(&fs, options, &during);
+            match open_writing_during(&fs, options, &during) {
+                Ok(reopened) => store = reopened,
+                Err(err) => {
+                    assert!(fs.failures() > 0, "reopen failed: {err}");
+                    done.push(Done {
+                        state: state.clone(),
+                        end: fs.steps(),
+                        failed: None,
+                    });
+                    break;
+                }
+            }
         } else {
-            let after = applied(&state, op);
             *during.lock().unwrap() = During {
                 plan: plans.get(i).cloned().unwrap_or_default(),
-                state: after.clone(),
+                state: applied(&state, op),
                 done: Vec::new(),
             };
-            model::run(&store, 0, &mut state, op);
-            assert_eq!(state, after, "{op:?}");
-            let During {
-                state: after, done, ..
-            } = std::mem::take(&mut *during.lock().unwrap());
-            writes += done.len() / 2;
-            for (during, end) in done {
-                states.push(during);
-                ends.push(end);
+            let result = model::write(&store, 0, op);
+            let made = std::mem::take(&mut *during.lock().unwrap());
+            writes += made.done.len() / 2;
+            match result {
+                Ok(()) => state = made.state,
+                Err(err) => {
+                    assert!(fs.failures() > 0, "{op:?} failed: {err}");
+                    if let Op::Compact = op {
+                        state = made.state;
+                    } else {
+                        assert!(made.done.is_empty(), "{op:?} failed after compacting");
+                        failed = Some(made.state);
+                    }
+                    assert_eq!(read_state(&store), state, "reads after {op:?} failed");
+                }
             }
-            state = after;
+            done.extend(made.done);
         }
-        states.push(state.clone());
-        ends.push(fs.steps());
+        done.push(Done {
+            state: state.clone(),
+            end: fs.steps(),
+            failed,
+        });
     }
+    let calls = fs.calls();
+    let run = |cut| Run {
+        cut,
+        writes,
+        calls: Calls {
+            syncs: calls.syncs - opened.syncs,
+            dir_syncs: calls.dir_syncs - opened.dir_syncs,
+            removes: calls.removes - opened.removes,
+            written: calls.written - opened.written,
+        },
+        failures: fs.failures(),
+    };
 
     if step == fs.steps() + 1 {
-        return Some((fs.disk(), vec![state], writes));
+        return run(Some((fs.disk(), vec![state])));
     }
-    let snapshot = fs.snapshot()?;
-    let in_flight = ends.iter().position(|&end| end >= step).unwrap();
-    let mut candidates = vec![states[in_flight - 1].clone()];
-    if states[in_flight] != candidates[0] {
-        candidates.push(states[in_flight].clone());
+    let Some(snapshot) = fs.snapshot() else {
+        return run(None);
+    };
+    let in_flight = done.iter().position(|d| d.end >= step).unwrap();
+    let mut candidates = vec![done[in_flight - 1].state.clone()];
+    let Done {
+        state: after,
+        failed,
+        ..
+    } = &done[in_flight];
+    for state in std::iter::once(after).chain(failed) {
+        if !candidates.contains(state) {
+            candidates.push(state.clone());
+        }
     }
-    Some((snapshot, candidates, writes))
+    run(Some((snapshot, candidates)))
 }
 
 /// Checks the disk `cut` leaves of `snapshot` as [`recover`] does. With
@@ -339,12 +473,11 @@ fn cut_at_every_step(ops: &[Op], plans: &[Plan], spill_at: usize) -> usize {
                 hint::SPILL_AT.set(spill_at);
                 loop {
                     let step = next.fetch_add(1, Ordering::Relaxed);
-                    let Some((snapshot, candidates, writes)) =
-                        cut_workload(ops, plans, options(), step)
-                    else {
+                    let run = cut_workload(ops, plans, None, options(), step);
+                    assert_eq!(run.writes, planned, "a write at every phase planned");
+                    let Some((snapshot, candidates)) = run.cut else {
                         break;
                     };
-                    assert_eq!(writes, planned, "a write at every phase planned");
                     for cut in snapshot.cuts() {
                         let context = format!("cut before step {step} {cut:?}");
                         let disks =
@@ -396,11 +529,13 @@ fn xorshift(seed: u64) -> impl FnMut() -> u64 {
     }
 }
 
-/// A workload of 14 to 23 operations on 2 to 5 keys, and the writes
-/// compactions make during each, the same for the same seed. Half the seeds
-/// make none. In the others, compactions during half the operations write at
-/// up to three of their phases.
-fn random_workload(seed: u64) -> (Vec<Op>, Vec<Plan>) {
+/// A workload of 14 to 23 operations on 2 to 5 keys, the writes
+/// compactions make during each, and a fault, the same for the same seed.
+/// Half the seeds make no writes during compactions. In the others,
+/// compactions during half the operations write at up to three of their
+/// phases. Half the seeds, drawn apart, have a fault, at a call drawn among
+/// those of its kind.
+fn random_workload(seed: u64) -> (Vec<Op>, Vec<Plan>, Option<Fault>) {
     let mut next = xorshift(seed);
     let keys = 2 + next() % 4;
     let key = |n: u64| (n % keys) as u8;
@@ -439,7 +574,17 @@ fn random_workload(seed: u64) -> (Vec<Op>, Vec<Plan>) {
         }
         plans.push(plan);
     }
-    (ops, plans)
+    let mut next = xorshift(seed ^ 0xFA17);
+    let fault = next().is_multiple_of(2).then(|| {
+        let n = next();
+        match next() % 4 {
+            0 => Fault::Sync(n),
+            1 => Fault::DirSync(n),
+            2 => Fault::Remove(n),
+            _ => Fault::Space(n),
+        }
+    });
+    (ops, plans, fault)
 }
 
 /// One to three Sets or Deletes on keys below `keys`.
@@ -471,6 +616,7 @@ fn random_workloads_lose_no_acknowledged_write_to_a_power_cut() {
     let next = AtomicU64::new(first);
     let checked = AtomicUsize::new(0);
     let written = AtomicUsize::new(0);
+    let failed = AtomicUsize::new(0);
     let threads = thread::available_parallelism().map_or(1, NonZero::get);
     thread::scope(|scope| {
         for _ in 0..threads {
@@ -480,7 +626,7 @@ fn random_workloads_lose_no_acknowledged_write_to_a_power_cut() {
                     if seed >= first + seeds {
                         break;
                     }
-                    let (ops, plans) = random_workload(seed);
+                    let (ops, plans, fault) = random_workload(seed);
                     let during: Vec<_> = plans
                         .iter()
                         .enumerate()
@@ -491,17 +637,25 @@ fn random_workloads_lose_no_acknowledged_write_to_a_power_cut() {
                             auto_compact: AutoCompact::new(dead_percent, 0),
                             segment_bytes,
                         };
+                        let fault = fault.and_then(|fault| {
+                            fault.among(cut_workload(&ops, &plans, None, options, 0).calls)
+                        });
                         let mut step = 1;
-                        while let Some((snapshot, candidates, writes)) =
-                            cut_workload(&ops, &plans, options, step)
-                        {
+                        loop {
+                            let run = cut_workload(&ops, &plans, fault, options, step);
                             if step == 1 {
-                                written.fetch_add(writes, Ordering::Relaxed);
+                                written.fetch_add(run.writes, Ordering::Relaxed);
+                                if run.failures > 0 {
+                                    failed.fetch_add(1, Ordering::Relaxed);
+                                }
                             }
+                            let Some((snapshot, candidates)) = run.cut else {
+                                break;
+                            };
                             let place = format!(
                                 "TALLY_POWER_CUT_SEED={seed} TALLY_POWER_CUT_SEEDS=1, \
                                  {segment_bytes}-byte segments at {dead_percent}% dead, \
-                                 cut before step {step}"
+                                 fault: {fault:?}, cut before step {step}"
                             );
                             let cuts = panic::catch_unwind(AssertUnwindSafe(|| snapshot.cuts()))
                                 .unwrap_or_else(|_| panic!("{place}: no cuts"));
@@ -529,8 +683,9 @@ fn random_workloads_lose_no_acknowledged_write_to_a_power_cut() {
     );
     println!(
         "power cut: {checked} disks checked over {seeds} random workloads, \
-         {} writes made during compactions",
-        written.into_inner()
+         {} writes made during compactions, {} runs with a failure injected",
+        written.into_inner(),
+        failed.into_inner()
     );
 }
 

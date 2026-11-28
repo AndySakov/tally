@@ -17,7 +17,9 @@
 //! truncate fail, changing nothing, and `fail_dir_syncs_after(n)` every
 //! directory sync after the next `n`. `skip_dir_syncs` makes every
 //! directory sync return `Ok` and make nothing durable, as Linux may on a
-//! new descriptor after an earlier sync of the directory failed.
+//! new descriptor after an earlier sync of the directory failed, and
+//! `fail_one_dir_sync_after(n)` fails the one after the next `n` and skips
+//! every one after it.
 //! `fail_syncs` makes every file sync fail the way Linux does: the pending
 //! changes never reach the disk, even after a later sync, while reads
 //! still see them; `fail_syncs_after(n)` does so after the next `n`, and
@@ -25,8 +27,9 @@
 //! the one after the next `n`. `fail_removes_after(n)` makes every remove
 //! after the next `n` fail, changing nothing. `tamper` changes what a
 //! write to one path lands, as a bad disk would. `dir_syncs` counts the
-//! directory syncs that succeeded, and `bytes_read` the bytes read from a
-//! file.
+//! directory syncs that succeeded, `bytes_read` the bytes read from a file,
+//! `calls` the syncs, directory syncs, removes and bytes written asked for,
+//! and `failures` the failures injected.
 //!
 //! Every mutation and sync counts as a step. `cut_before(n)` snapshots the
 //! disk just before step `n` runs, as if power failed there, and the run
@@ -330,7 +333,11 @@ struct State {
     /// Directory syncs that succeed before every later one fails.
     dir_syncs_left: Option<usize>,
     skip_dir_syncs: bool,
+    /// Skip every directory sync once one `dir_syncs_left` fails.
+    skip_after_dir_sync_failure: bool,
     dir_syncs: u64,
+    calls: Calls,
+    failures: u64,
     fail_truncates: bool,
     /// Removes that go ahead before every later one fails.
     removes_left: Option<usize>,
@@ -340,6 +347,16 @@ struct State {
     unreadable: Option<(usize, std::ops::Range<u64>, bool)>,
     /// Bytes read from each inode.
     read: BTreeMap<usize, u64>,
+}
+
+/// The file syncs, directory syncs and removes asked for, and the bytes
+/// writes were given, failed or not.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Calls {
+    pub(crate) syncs: u64,
+    pub(crate) dir_syncs: u64,
+    pub(crate) removes: u64,
+    pub(crate) written: u64,
 }
 
 /// Changes the bytes a write at an offset lands.
@@ -370,6 +387,9 @@ impl MemFs {
             fail_one_sync: false,
             dir_syncs_left: None,
             skip_dir_syncs: false,
+            skip_after_dir_sync_failure: false,
+            calls: Calls::default(),
+            failures: 0,
             dir_syncs: 0,
             fail_truncates: false,
             removes_left: None,
@@ -470,7 +490,23 @@ impl MemFs {
     }
 
     pub(crate) fn fail_dir_syncs_after(&self, n: usize) {
-        self.0.borrow_mut().dir_syncs_left = Some(n);
+        let mut state = self.0.borrow_mut();
+        state.dir_syncs_left = Some(n);
+        state.skip_after_dir_sync_failure = false;
+    }
+
+    pub(crate) fn fail_one_dir_sync_after(&self, n: usize) {
+        let mut state = self.0.borrow_mut();
+        state.dir_syncs_left = Some(n);
+        state.skip_after_dir_sync_failure = true;
+    }
+
+    pub(crate) fn calls(&self) -> Calls {
+        self.0.borrow().calls
+    }
+
+    pub(crate) fn failures(&self) -> u64 {
+        self.0.borrow().failures
     }
 
     pub(crate) fn skip_dir_syncs(&self, skip: bool) {
@@ -484,11 +520,15 @@ impl MemFs {
     /// How much of a `len`-byte write fits, taking that space.
     fn take_space(&self, len: usize) -> usize {
         let mut state = self.0.borrow_mut();
+        state.calls.written += len as u64;
         let Some(free) = &mut state.free else {
             return len;
         };
         let fits = len.min(usize::try_from(*free).unwrap_or(usize::MAX));
         *free -= fits as u64;
+        if fits < len {
+            state.failures += 1;
+        }
         fits
     }
 
@@ -614,8 +654,12 @@ impl Fs for MemFs {
     fn remove(&self, path: &Path) -> io::Result<()> {
         self.step();
         let mut state = self.0.borrow_mut();
+        state.calls.removes += 1;
         match &mut state.removes_left {
-            Some(0) => return Err(io::Error::other("injected remove failure")),
+            Some(0) => {
+                state.failures += 1;
+                return Err(io::Error::other("injected remove failure"));
+            }
             Some(left) => *left -= 1,
             None => {}
         }
@@ -643,8 +687,16 @@ impl Fs for MemFs {
     fn sync_dir(&self, path: &Path) -> io::Result<()> {
         self.step();
         let mut state = self.0.borrow_mut();
+        state.calls.dir_syncs += 1;
         match &mut state.dir_syncs_left {
-            Some(0) => return Err(io::Error::other("injected directory fsync failure")),
+            Some(0) => {
+                state.failures += 1;
+                if state.skip_after_dir_sync_failure {
+                    state.dir_syncs_left = None;
+                    state.skip_dir_syncs = true;
+                }
+                return Err(io::Error::other("injected directory fsync failure"));
+            }
             Some(left) => *left -= 1,
             None => {}
         }
@@ -758,11 +810,13 @@ impl LogFile for MemFile {
         self.fs.step();
         let failed = {
             let mut state = self.fs.0.borrow_mut();
+            state.calls.syncs += 1;
             match &mut state.syncs_left {
                 Some(0) => {
                     if state.fail_one_sync {
                         state.syncs_left = None;
                     }
+                    state.failures += 1;
                     true
                 }
                 Some(left) => {
