@@ -261,6 +261,17 @@ pub(crate) fn read<L: LogFile>(file: L, base: u64) -> Result<Parity<L>, Invalid>
     })
 }
 
+/// What `Parity::write_restored` wrote.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Written {
+    /// Exactly the file the parity was computed from.
+    Exact,
+    /// Another file: some damaged block was not restored.
+    Partial,
+    /// Nothing usable: a block it did not restore fails to read.
+    Unreadable,
+}
+
 /// What `Parity::restore` found and gave back.
 pub(crate) struct Restoration {
     /// The blocks restored, each checked against its CRC32C.
@@ -407,14 +418,16 @@ impl<L: LogFile> Parity<L> {
 
     /// Appends the segment file `data` to the empty `out`, `file_len` bytes,
     /// with the blocks in `restored` in place of its own, and zeros for
-    /// blocks that fail to read. Returns whether the result is exactly the
-    /// file the parity was computed from.
+    /// blocks past `data`'s end. Stops at a block it did not restore that
+    /// fails to read: zeros there would hide the failed read from the side
+    /// file it goes to.
     pub(crate) fn write_restored(
         &self,
         data: &impl LogFile,
         restored: &BTreeMap<u64, Vec<u8>>,
         out: &impl LogFile,
-    ) -> io::Result<bool> {
+    ) -> io::Result<Written> {
+        let size = data.size()?;
         let mut crc = crc64();
         let mut buf = vec![0u8; BLOCK as usize];
         let mut pending = Vec::with_capacity(READ_BUFFER as usize);
@@ -424,6 +437,9 @@ impl<L: LogFile> Parity<L> {
                 Some(bytes) => bytes,
                 None => {
                     if self.read_data(data, block, &mut buf).is_err() {
+                        if self.shape.bytes_of(block).start < size {
+                            return Ok(Written::Unreadable);
+                        }
                         buf.fill(0);
                     }
                     &buf
@@ -440,7 +456,11 @@ impl<L: LogFile> Parity<L> {
             }
         }
         out.write_all_at(&pending, at)?;
-        Ok(crc.finalize() == self.file_crc)
+        Ok(if crc.finalize() == self.file_crc {
+            Written::Exact
+        } else {
+            Written::Partial
+        })
     }
 }
 
@@ -637,10 +657,11 @@ mod tests {
             vec![126, 127, 128]
         );
         let out = file(&fs, "/o", b"");
-        assert!(
+        assert_eq!(
             parity
                 .write_restored(&cut, &restoration.blocks, &out)
-                .unwrap()
+                .unwrap(),
+            Written::Exact
         );
         assert_eq!(fs.read(Path::new("/o")).unwrap(), data);
     }

@@ -523,3 +523,56 @@ fn a_copy_sealed_by_a_write_during_its_compaction_gets_parity() {
         fresh_parity(&fs, SEALED_LEN + RECORD)
     );
 }
+
+/// Block 5 alone in row 1, which parity could restore, and in row 0
+/// blocks 20, 22, 24 and 26 damaged and 28 failing to read: five, too many.
+fn damage_with_an_unreadable_block(fs: &MemFs) {
+    damage(fs, 0, &[5, 20, 22, 24, 26], 0xff);
+    fs.fail_reads(&path(log_name(0)), 28 * 4096 + 10..28 * 4096 + 11);
+}
+
+/// What `repair` returns for [`damage_with_an_unreadable_block`]: the
+/// first bad record is block 5's, and block 28's bytes are marked as
+/// failing to read.
+fn moved_aside_with_block_28_unreadable() -> Option<Repaired> {
+    let first_bad = 20 * RECORD;
+    Some(Repaired {
+        restored: vec![],
+        cut: Some(Cut {
+            offset: first_bad,
+            dropped: SEALED_LEN - first_bad,
+            side_file: Some(SideFile {
+                path: dir().join(format!("tally.log.corrupt-{first_bad}")),
+                unreadable: vec![94_231..98_327],
+            }),
+        }),
+    })
+}
+
+#[test]
+fn a_block_that_fails_to_read_in_a_row_parity_cannot_restore_is_moved_aside_as_unreadable() {
+    let fs = MemFs::new();
+    drop(sealed(&fs, true));
+    damage_with_an_unreadable_block(&fs);
+    assert_eq!(
+        Store::repair_in(&fs, dir()).unwrap(),
+        moved_aside_with_block_28_unreadable()
+    );
+    assert_eq!(parity_files(&fs), [] as [u64; 0]);
+    assert!(fs.read(&path(restore_name(0))).is_none());
+    let store = Store::open_in(fs.clone(), dir(), options(true)).unwrap();
+    reads_back(&store, 0..20);
+    reads_back(&store, 294..295);
+}
+
+#[test]
+fn without_parity_a_block_that_fails_to_read_is_moved_aside_as_unreadable() {
+    let fs = MemFs::new();
+    drop(sealed(&fs, true));
+    fs.remove(&path(parity_name(0))).unwrap();
+    damage_with_an_unreadable_block(&fs);
+    assert_eq!(
+        Store::repair_in(&fs, dir()).unwrap(),
+        moved_aside_with_block_28_unreadable()
+    );
+}

@@ -293,9 +293,20 @@ fn restore_from_parity<F: Fs>(fs: &F, dir: &Path, base: u64) -> Result<Protected
     let restore_path = dir.join(restore_name(base));
     let restored_file = fs.open_or_create(&restore_path)?;
     restored_file.set_len(0)?;
-    let whole = parity.write_restored(&file, &found.blocks, &restored_file)?;
+    let written = parity.write_restored(&file, &found.blocks, &restored_file)?;
+    if written == parity::Written::Unreadable {
+        log::warn!(
+            "a block of the segment at {base} fails to read and its parity cannot restore it; moving the damage aside instead"
+        );
+        fs.remove(&restore_path)?;
+        return Ok(Protected {
+            restored: Vec::new(),
+            lost,
+        });
+    }
     restored_file.sync()?;
     let ranges = parity::block_ranges(found.blocks.keys().copied(), file_len);
+    let whole = written == parity::Written::Exact;
     if !(whole || found.lost) || !checks(restored_file, base, file_len, &ranges)? {
         log::warn!(
             "the blocks restored for the segment at {base} from its parity do not check; moving the damage aside instead"
