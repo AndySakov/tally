@@ -7,6 +7,7 @@
 //! gone after the cut, so a missing `sync` fails here.
 
 use std::num::NonZero;
+use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -497,11 +498,16 @@ fn random_workloads_lose_no_acknowledged_write_to_a_power_cut() {
                             if step == 1 {
                                 written.fetch_add(writes, Ordering::Relaxed);
                             }
-                            for cut in snapshot.cuts() {
+                            let place = format!(
+                                "TALLY_POWER_CUT_SEED={seed} TALLY_POWER_CUT_SEEDS=1, \
+                                 {segment_bytes}-byte segments at {dead_percent}% dead, \
+                                 cut before step {step}"
+                            );
+                            let cuts = panic::catch_unwind(AssertUnwindSafe(|| snapshot.cuts()))
+                                .unwrap_or_else(|_| panic!("{place}: no cuts"));
+                            for cut in cuts {
                                 let context = format!(
-                                    "TALLY_POWER_CUT_SEED={seed} TALLY_POWER_CUT_SEEDS=1, \
-                                     {segment_bytes}-byte segments at {dead_percent}% dead, \
-                                     cut before step {step} {cut:?}\n{ops:?}\n\
+                                    "{place} {cut:?}\n{ops:?}\n\
                                      writes during compactions in operations: {during:?}"
                                 );
                                 let (fs, state) =
