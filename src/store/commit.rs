@@ -137,8 +137,10 @@ fn takes_effect<'w>(index: &Index, op: &'w Op, live: &mut HashMap<&'w [u8], bool
 impl<F: Fs> Inner<F> {
     /// Starts a new, empty segment at `base`, at or past the end of the
     /// log, and makes its name durable, then the manifest listing it,
-    /// before anything is written to it.
+    /// before anything is written to it. Not once the store is poisoned:
+    /// what poisoned it may have left a segment's file past `base`.
     pub(super) fn roll(&self, writing: &Writing, base: u64) -> Result<(), Error> {
+        self.writable()?;
         let segments = self.segments();
         let path = self.dir.join(log_name(base));
         let segment = match create(&self.fs, &path, base) {
