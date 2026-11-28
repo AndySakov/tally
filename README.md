@@ -79,7 +79,8 @@ writes again parity that fails its own checksum or is for another length, and `r
 are damaged, for the next `open` to write again.
 
 This version reads only stores it wrote. `open` refuses a directory written by an earlier tally with
-`Unsupported`, without changing it.
+`Unsupported`, without changing it. Don't open a store with parity in a tally without parity: it would leave the
+parity files behind as it compacts, and a later `repair` could restore from them.
 
 ## Numbers
 
