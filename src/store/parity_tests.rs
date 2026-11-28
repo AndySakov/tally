@@ -460,8 +460,12 @@ fn a_parity_cut_short_by_drop_is_removed_and_written_again_by_open() {
     }
     drop(store);
     let parity_path = tmp.path().join(parity_name(0));
-    let half = std::fs::read(&parity_path).unwrap();
-    assert_eq!(half.len(), 29 + 8 * 4096, "the header and the one chunk");
+    let left = std::fs::read(&parity_path).unwrap();
+    assert_eq!(
+        left.len(),
+        0,
+        "stopped in the first pass, before the header"
+    );
 
     let store = Store::open_in(OsFs, tmp.path(), options(true)).unwrap();
     let file = OsFs.open_existing(&tmp.path().join(log_name(0))).unwrap();

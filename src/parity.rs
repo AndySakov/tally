@@ -115,7 +115,8 @@ fn coding(err: reed_solomon_simd::Error) -> io::Error {
 /// Encodes the parity of the segment file `file`, `file_len` bytes of the
 /// segment at `base`, and hands its header, chunks and table to `out` in
 /// order. Returns the trailer, to be written once they are durable, or
-/// `None` if `stopping` said to stop after a chunk.
+/// `None` if `stopping` said to stop, checked after each MiB read and each
+/// chunk handed out.
 pub(crate) fn encode(
     file: &impl LogFile,
     base: u64,
@@ -136,6 +137,9 @@ pub(crate) fn encode(
             table.extend_from_slice(&block_crc(block).to_le_bytes());
         }
         at += piece.len() as u64;
+        if stopping() {
+            return Ok(None);
+        }
     }
     let mut header = Vec::with_capacity(HEADER_LEN as usize);
     header.extend_from_slice(MAGIC);

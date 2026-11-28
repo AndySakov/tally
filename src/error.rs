@@ -59,8 +59,10 @@ pub enum CorruptionReason {
     Manifest,
     /// Found by `Store::verify`: a sealed segment's records are intact, but
     /// its parity fails its checks or does not match it, so it would not
-    /// restore what it should. `repair` removes it, and the next `open`
-    /// writes it again. Reported at the segment's base.
+    /// restore what it should. The next `open` removes parity that fails
+    /// its own checksum or is for another length, `repair` removes parity
+    /// whose blocks are damaged, and the next `open` writes it again.
+    /// Reported at the segment's base.
     Parity,
 }
 

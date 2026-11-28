@@ -74,8 +74,9 @@ let store = Store::open_with("data", options)?;
 
 `Store::repair(dir)` returns what it did: `restored`, the log ranges it rewrote from parity, and `cut`, the damage it
 could not restore and moved to a side file, if any. Run `verify` on a schedule: parity restores damage only while
-it is within its budget, and `verify` also fails with `Parity` when the parity itself is damaged, which `repair`
-removes for the next `open` to write again.
+it is within its budget, and `verify` also fails with `Parity` when the parity itself is damaged. `open` removes and
+writes again parity that fails its own checksum or is for another length, and `repair` removes parity whose blocks
+are damaged, for the next `open` to write again.
 
 This version reads only stores it wrote. `open` refuses a directory written by an earlier tally with
 `Unsupported`, without changing it.
