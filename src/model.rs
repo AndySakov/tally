@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use crate::fs::{Fs, LogFile};
 use crate::segment::parse_log_name;
 use crate::store::{Inner, Write};
-use crate::{AutoCompact, Batch, Key, Options, Store, Value};
+use crate::{AutoCompact, Batch, Error, Key, Options, Store, Value};
 
 /// Keys a thread's operations reach. Few, so overwrites, deletes of live
 /// keys and deletes of missing keys all happen often.
@@ -97,44 +97,52 @@ pub fn live_len(state: &State) -> u64 {
 /// checking that a `Get` reads what `state` holds. Returns the bytes of log
 /// it wrote. The caller does `Reopen`.
 pub fn run<F: Fs>(store: &Inner<F>, t: u8, state: &mut State, op: &Op) -> u64 {
+    if let Op::Get(k) = op {
+        let got = store.get(&key(t, *k)).unwrap();
+        assert_eq!(
+            got.as_ref().map(Value::as_bytes),
+            state.get(&(k % KEY_SPACE)).map(Vec::as_slice),
+            "thread {t}, key {}",
+            k % KEY_SPACE
+        );
+        return 0;
+    }
+    write(store, t, op).unwrap();
+    apply(state, &changes(op))
+}
+
+/// Runs `op`, a write or `Compact`, against `store` as thread `t`. A group
+/// fails or succeeds as a whole.
+pub fn write<F: Fs>(store: &Inner<F>, t: u8, op: &Op) -> Result<(), Error> {
     match op {
-        Op::Set(k, v) => {
-            store.set(key(t, *k), value(v)).unwrap();
-            apply(state, &[(*k, Some(v.clone()))])
-        }
-        Op::Get(k) => {
-            let got = store.get(&key(t, *k)).unwrap();
-            assert_eq!(
-                got.as_ref().map(Value::as_bytes),
-                state.get(&(k % KEY_SPACE)).map(Vec::as_slice),
-                "thread {t}, key {}",
-                k % KEY_SPACE
-            );
-            0
-        }
-        Op::Delete(k) => {
-            store.delete(key(t, *k)).unwrap();
-            apply(state, &[(*k, None)])
-        }
-        Op::Reopen => unreachable!("the caller reopens"),
-        Op::Compact => {
-            store.compact().unwrap();
-            0
-        }
-        Op::Batch(changes) => {
-            store.write(batch(t, changes)).unwrap();
-            apply(state, changes)
-        }
+        Op::Set(k, v) => store.set(key(t, *k), value(v)),
+        Op::Delete(k) => store.delete(key(t, *k)),
+        Op::Compact => store.compact(),
+        Op::Batch(changes) => store.write(batch(t, changes)),
         Op::Group(writes) => {
             let group: Vec<Write> = writes
                 .iter()
                 .map(|w| Write::Batch(batch(t, w).ops))
                 .collect();
-            for result in store.commit(&group) {
-                result.unwrap();
-            }
-            apply(state, writes.iter().flatten())
+            let results = store.commit(&group);
+            assert!(
+                results.iter().all(Result::is_ok) || results.iter().all(Result::is_err),
+                "{results:?}"
+            );
+            results.into_iter().collect()
         }
+        Op::Get(_) | Op::Reopen => unreachable!("not a write"),
+    }
+}
+
+/// The changes `op` makes, in the order it makes them.
+pub fn changes(op: &Op) -> Vec<Change> {
+    match op {
+        Op::Set(k, v) => vec![(*k, Some(v.clone()))],
+        Op::Delete(k) => vec![(*k, None)],
+        Op::Batch(changes) => changes.clone(),
+        Op::Group(writes) => writes.concat(),
+        Op::Get(_) | Op::Reopen | Op::Compact => Vec::new(),
     }
 }
 
