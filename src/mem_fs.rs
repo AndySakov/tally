@@ -63,8 +63,9 @@ struct Inode {
 struct EntryChange(Vec<(PathBuf, Option<usize>)>);
 
 /// Above this many unsynced entry changes, `cuts` would try too many
-/// combinations to be worth running.
-const MOST_ENTRY_CHANGES: usize = 12;
+/// combinations to be worth running. A compaction that removes six segments
+/// and their hints just after a seal makes 13.
+const MOST_ENTRY_CHANGES: usize = 13;
 
 /// The whole disk at one moment.
 #[derive(Debug, Clone)]
@@ -122,7 +123,7 @@ impl Disk {
         let changes = &self.entry_changes;
         assert!(
             changes.len() <= MOST_ENTRY_CHANGES,
-            "{} unsynced entry changes",
+            "{} unsynced entry changes: {changes:?}",
             changes.len()
         );
         let shares_a_name = |a: &EntryChange, b: &EntryChange| {
