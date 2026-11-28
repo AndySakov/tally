@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use super::*;
 use crate::mem_fs::MemFs;
 use crate::parity;
-use crate::segment::{hint_name, parity_name};
+use crate::segment::{FILE_HEADER_LEN, hint_name, parity_name, restore_name};
 use crate::{CorruptionReason, Cut, Error, Key, Value};
 
 const DIR: &str = "/db";
@@ -197,6 +197,40 @@ fn damage_parity_cannot_restore_is_moved_aside_after_what_it_can() {
     let store = Store::open_in(fs.clone(), dir(), options(true)).unwrap();
     reads_back(&store, 0..80);
     assert_eq!(store.get(&key(80)).unwrap(), None);
+    reads_back(&store, 294..295);
+    store.verify().unwrap();
+}
+
+#[test]
+fn a_restore_over_records_that_rotted_before_their_parity_is_refused_and_moved_aside() {
+    let fs = MemFs::new();
+    drop(sealed(&fs, false));
+    let rotten = 10 * RECORD;
+    let log = path(log_name(0));
+    let mut bytes = fs.read(&log).unwrap();
+    bytes[(FILE_HEADER_LEN + rotten + 30) as usize] ^= 1;
+    fs.put(&log, &bytes);
+    drop(Store::open_in(fs.clone(), dir(), options(true)).unwrap());
+    assert_eq!(parity_files(&fs), [0], "encoded over the rotten record");
+    damage(&fs, 0, &[5], 0xff);
+    assert_eq!(
+        Store::repair_in(&fs, dir()).unwrap(),
+        Some(Repaired {
+            restored: vec![],
+            cut: Some(Cut {
+                offset: rotten,
+                dropped: SEALED_LEN - rotten,
+                side_file: Some(SideFile {
+                    path: dir().join(format!("tally.log.corrupt-{rotten}")),
+                    unreadable: vec![],
+                }),
+            }),
+        })
+    );
+    assert!(fs.read(&path(restore_name(0))).is_none());
+    let store = Store::open_in(fs.clone(), dir(), options(true)).unwrap();
+    reads_back(&store, 0..10);
+    assert_eq!(store.get(&key(10)).unwrap(), None);
     reads_back(&store, 294..295);
     store.verify().unwrap();
 }
