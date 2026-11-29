@@ -141,6 +141,9 @@ pub struct Inner<F: Fs> {
     /// Set once an automatic compaction has failed, until the next open.
     auto_failed: AtomicBool,
     index: Index,
+    /// How many keys `index` holds, set by the holder of `writing` once a
+    /// group's changes are all in it.
+    live: AtomicU64,
     /// Held by whoever appends to the log or changes its segments: the
     /// leader of a group of writes, a compaction for each change it makes
     /// to the list, or `verify`. Holds the offsets a running compaction has
@@ -525,6 +528,13 @@ impl<F: Fs> Store<F> {
         self.inner.verify()
     }
 
+    /// How many keys are live. Takes no lock, and counts a group of writes
+    /// once all of it is in the index.
+    #[expect(clippy::len_without_is_empty)]
+    pub fn len(&self) -> u64 {
+        self.inner.live.load(Ordering::Relaxed)
+    }
+
     /// How often writes have slowed down or waited for automatic compaction
     /// to catch up since the store was opened. A wait that is still going
     /// on is in `stopped` but not yet in `stopped_for`.
@@ -581,6 +591,7 @@ impl<F: Fs> Inner<F> {
         let unprotected = protect::check_parities(&fs, dir, &segments)?;
         let spill_at = hint::spill_at();
         let (index, active_hint) = load(&fs, dir, &mut segments, spill_at)?;
+        let live = AtomicU64::new(index.len() as u64);
         if !listed {
             let bases: Vec<u64> = segments.iter().map(|s| s.base).collect();
             manifest::write(&fs, dir, &bases)?;
@@ -594,6 +605,7 @@ impl<F: Fs> Inner<F> {
             auto_compact: options.auto_compact,
             auto_failed: AtomicBool::new(false),
             index,
+            live,
             writing: Mutex::new(None),
             active_hint: Mutex::new(active_hint),
             spill_at,
