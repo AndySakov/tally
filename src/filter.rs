@@ -2,8 +2,6 @@
 //! compaction can drop a Delete record that no kept segment needs
 //! (DESIGN.md, Compaction).
 
-use std::hash::{BuildHasher, RandomState};
-
 use siphasher::sip::SipHasher13;
 use xorf::{BinaryFuse16, Filter as _};
 
@@ -26,9 +24,8 @@ enum Keys {
 
 impl Filter {
     pub(crate) fn builder() -> Builder {
-        let seed = RandomState::new();
         Builder {
-            hasher: SipHasher13::new_with_keys(seed.hash_one(0u8), seed.hash_one(1u8)),
+            hasher: hasher(),
             hashes: Vec::new(),
         }
     }
@@ -40,6 +37,20 @@ impl Filter {
             Keys::Any => true,
         }
     }
+}
+
+#[cfg(not(any(test, fuzzing)))]
+fn hasher() -> SipHasher13 {
+    use std::hash::{BuildHasher, RandomState};
+    let seed = RandomState::new();
+    SipHasher13::new_with_keys(seed.hash_one(0u8), seed.hash_one(1u8))
+}
+
+/// A fixed key, so a rerun of `open` on the same disk keeps the same Delete
+/// records and takes the same steps.
+#[cfg(any(test, fuzzing))]
+fn hasher() -> SipHasher13 {
+    SipHasher13::new()
 }
 
 pub(crate) struct Builder {
@@ -92,6 +103,16 @@ mod tests {
             .filter(|k| filter.may_hold(&k.to_le_bytes()))
             .count();
         assert!(wrong < 60, "{wrong} of 1,000,000 keys never added");
+    }
+
+    #[test]
+    fn filters_of_the_same_keys_are_wrong_about_the_same_keys() {
+        let wrong = |filter: Filter| -> Vec<u32> {
+            (100_000..1_100_000u32)
+                .filter(|k| filter.may_hold(&k.to_le_bytes()))
+                .collect()
+        };
+        assert_eq!(wrong(built(0..100_000)), wrong(built(0..100_000)));
     }
 
     #[test]
