@@ -2,7 +2,7 @@
 
 A crash-safe, log-structured key-value store in Rust, written from scratch. A write returns `Ok` only after its
 record is fsynced. No acknowledged write was lost in 1,000 runs killed with `kill -9`, or in a simulated power
-cut before every disk operation of a workload, across 37,907,878 possible disk states, and 2,330,567 more of a
+cut before every disk operation of a workload, across about 37.9 million possible disk states, and 2,330,567 more of a
 workload that writes parity.
 
 ## Status
@@ -84,7 +84,8 @@ parity files behind as it compacts, and a later `repair` could restore from them
 
 ## Numbers
 
-Criterion on an M1 Pro running macOS, where `sync_all` is `F_FULLFSYNC` and flushes the drive's cache.
+Criterion on an M1 Pro running macOS, where `sync_all` is `F_FULLFSYNC` and flushes the drive's cache, measured
+from 2026-11-25 to 2026-11-26.
 
 | Operation | Time |
 | --- | --- |
@@ -103,11 +104,30 @@ Criterion on an M1 Pro running macOS, where `sync_all` is `F_FULLFSYNC` and flus
 A write costs what its fsync costs: `set` is within the run-to-run noise of the bare baseline, and a batch
 shares one fsync across its records, as writes from several threads share one across the group.
 
-At 10M keys of 100 B, written in batches of 10,000 and then overwritten 20M times at random, with compaction at
+The same benchmarks on v1 (`f2eec5a`), on GitHub's shared runners on 2026-11-29: a `macos-latest` VM (Apple M1,
+virtual, 3 cores, 7 GiB) and an `ubuntu-latest` VM (4 x86_64 vCPUs on Azure). Their virtual disks need not flush a
+drive on fsync, so the write rows measure the VM's fsync, not a drive's, and runs vary: `set` took 205 µs in one
+Linux run and 513 µs in the next.
+
+| Operation | `macos-latest` | `ubuntu-latest` |
+| --- | --- | --- |
+| `set`, 1 KiB value | 354 µs | 513 µs |
+| `set`, 1 KiB value, overwriting 1,000 keys with automatic compaction | 442 µs | 365 µs |
+| Baseline: bare append and `sync_all` of the same record | 352 µs | 415 µs |
+| `set`, 1 KiB value, from 16 threads at once | 35.4 µs each | 43.2 µs each |
+| `set`, 1 KiB value, from 64 threads at once | 13.7 µs each | 18.0 µs each |
+| `write`, a batch of 100 sets of 1 KiB | 1.14 ms | 752 µs |
+| `write`, a batch of 1,000 sets of 1 KiB | 3.18 ms | 5.46 ms |
+| `get`, 1 KiB value | 1.15 µs | 677 ns |
+| `get`, missing key | 20 ns | 20 ns |
+| `open`, 100k records | 15.7 ms | 17.8 ms |
+| `compact`, 100k live records of 100 B | 37.8 ms | 91.4 ms |
+
+On the same M1 Pro on 2026-11-25, from runs with no harness in the repo: at 10M keys of 100 B, written in batches of 10,000 and then overwritten 20M times at random, with compaction at
 50% on the write path: the slowest batch took 0.88 s, since each automatic compaction cleans a few 256 MiB
 segments (9.01 s when it rewrote the whole log), and `open` of the 2.6 GB that leaves takes 0.9 s with a hint for
-every sealed segment (1.8 s without them). At a tenth of that, with 25 MiB segments, on a machine shared with other
-work, compaction on the store's thread took the slowest batch from 390 to 616 ms down to 120 to 165 ms, and the p99
+every sealed segment (1.8 s without them). At a tenth of that, with 25 MiB segments, on the same machine shared with other
+work on 2026-11-28, compaction on the store's thread took the slowest batch from 390 to 616 ms down to 120 to 165 ms, and the p99
 from 382 to 486 ms down to 111 to 158 ms.
 
 ## How it's tested
