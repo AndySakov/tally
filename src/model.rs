@@ -1843,13 +1843,48 @@ mod tests {
         }
     }
 
+    /// A group's drop before a commit to the table it drops, and a drop
+    /// after a transaction read the table, which random cases rarely reach.
+    #[test]
+    fn the_model_predicts_drops_in_a_group_and_in_the_history() {
+        let cases = [
+            vec![
+                Op::Use(1),
+                Op::Set(0, vec![7; 3]),
+                Op::Begin(0),
+                Op::TxUse(0, 1),
+                Op::TxSet(0, 1, vec![7; 4]),
+                Op::Mixed(vec![Joined::Drop(1), Joined::Commit(0)]),
+            ],
+            vec![
+                Op::Use(1),
+                Op::Set(0, vec![7; 3]),
+                Op::Begin(0),
+                Op::TxUse(0, 1),
+                Op::TxGet(0, 0),
+                Op::TxUse(0, 0),
+                Op::TxSet(0, 0, vec![7; 4]),
+                Op::DropTable(1),
+                Op::Commit(0),
+            ],
+        ];
+        for ops in cases {
+            let fs = crate::mem_fs::MemFs::new();
+            Model::run(fs, Path::new("/db"), options(false), CAP, &ops);
+        }
+    }
+
+    /// What a thread ends with: table 0's keys, its snapshots, and its
+    /// tables.
+    type Ended = (State, Vec<(Snapshot, State)>, Named);
+
     /// Each thread has keys and a map of its own. A reopen in a thread
     /// becomes a compaction, since the threads share the store, and
     /// automatic compaction runs on the store's thread.
     fn threads_match(options: Options, ops: &[Vec<Op>]) {
         let tmp = tempfile::tempdir().unwrap();
         let store = Store::open_in_background(OsFs, tmp.path(), options).unwrap();
-        let ended: Vec<(State, Vec<(Snapshot, State)>, Named)> = thread::scope(|scope| {
+        let ended: Vec<Ended> = thread::scope(|scope| {
             let threads: Vec<_> = ops
                 .iter()
                 .enumerate()

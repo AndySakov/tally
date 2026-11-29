@@ -8,6 +8,12 @@ use std::sync::Arc;
 use crate::index::{Entry, Index, Tree};
 use crate::{CorruptionReason, Error, Value};
 
+/// The bounds of a range of tagged keys.
+pub(crate) type Bounds = (Bound<Box<[u8]>>, Bound<Box<[u8]>>);
+
+/// Changes to one table's index, in order.
+type Changes<'k> = Vec<(&'k [u8], Option<Entry>)>;
+
 /// The table of names, each mapped to its table's id.
 pub(crate) const CATALOG: u32 = 1;
 /// The table that holds the next id to hand out, under `NEXT_ID`.
@@ -190,7 +196,7 @@ impl Indexes {
 
     /// Applies each table's `changes` to its index, in order.
     pub(crate) fn apply_tables(&mut self, threads: usize, changes: &[(u32, &[u8], Option<Entry>)]) {
-        let mut by_table: BTreeMap<u32, Vec<(&[u8], Option<Entry>)>> = BTreeMap::new();
+        let mut by_table: BTreeMap<u32, Changes> = BTreeMap::new();
         for &(table, key, entry) in changes {
             by_table.entry(table).or_default().push((key, entry));
         }
@@ -279,11 +285,7 @@ pub(crate) fn untag(tagged: &[u8]) -> (u32, &[u8]) {
 
 /// The bounds of a range of table `table`, tagged: an unbounded end is
 /// that table's end.
-pub(crate) fn tagged_range(
-    table: u32,
-    lower: Bound<&[u8]>,
-    upper: Bound<&[u8]>,
-) -> (Bound<Box<[u8]>>, Bound<Box<[u8]>>) {
+pub(crate) fn tagged_range(table: u32, lower: Bound<&[u8]>, upper: Bound<&[u8]>) -> Bounds {
     let lower = match lower {
         Bound::Unbounded => Bound::Included(tagged(table, &[])),
         bound => bound.map(|key| tagged(table, key)),

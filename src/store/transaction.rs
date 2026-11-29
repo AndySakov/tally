@@ -767,7 +767,7 @@ impl<F: Fs> TxIter<'_, '_, F> {
         }
     }
 
-    fn whole(&self) -> (Bound<Box<[u8]>>, Bound<Box<[u8]>>) {
+    fn whole(&self) -> Range {
         (self.from.clone(), self.to.clone())
     }
 }
