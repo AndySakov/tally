@@ -11,6 +11,8 @@ v1 is done. tally is an embedded library for one process, shared by its threads:
 
 - an append-only log split into segment files, with an in-memory index of the keys in byte order;
 - range scans from either end, and snapshots that cost O(1) and read alongside writes and compaction;
+- serializable transactions that read a snapshot and commit all or nothing in one group, checked against what was
+  written since they began; `pop_first` and `pop_last`, and `retain` in batches;
 - writes of one record, or of a batch that applies all or nothing, each with one fsync, shared by writes from
   other threads that arrive while it waits, or, if asked, fsynced on a timer or only on `sync`;
 - reads that take no lock while they read, alongside writes and compaction;
@@ -67,6 +69,32 @@ until its last descriptor closes. Windows is not supported, since an open handle
 disk space: as in LMDB, where a long read transaction keeps freed pages from reuse and the file grows, a segment
 compaction removes keeps its space until every snapshot holding it, and every iterator taken from one, is dropped.
 Hold snapshots briefly on a store that is compacting.
+
+A transaction reads a snapshot taken when it began, with its own writes over it, and commits them all or none,
+as one group. `commit` returns `Error::Conflict`, and writes nothing, if a write committed since it began set or
+deleted a key it read, or one inside the part of a range it read. Run it again from the start:
+
+```rust
+loop {
+    let mut tx = store.transaction();
+    let visits = Key::try_from(&b"visits"[..])?;
+    let n = match tx.get(&visits)? {
+        Some(v) => u64::from_be_bytes(v.as_bytes().try_into().expect("8 bytes")),
+        None => 0,
+    };
+    tx.set(visits, Value::try_from(&(n + 1).to_be_bytes()[..])?);
+    match tx.commit() {
+        Err(tally::Error::Conflict) => continue,
+        result => break result?,
+    }
+}
+```
+
+Transactions are serializable: each one that commits behaves as if it ran alone at its place in the log. A write to
+a key it never read doesn't conflict, and the last one wins. `Store::pop_first` and `pop_last` remove the least or
+greatest key, chosen in the queue, so they never conflict and two never take the same key. `Store::retain` deletes
+in batches of 1,024 keys, each all or nothing, and leaves a key written after its batch's snapshot as that write left
+it; `Transaction::retain` and `extract_if` delete all or nothing on commit.
 
 Every method takes `&self`. To use a store from several threads, put it in an `Arc`: writes that arrive
 together share one fsync. If an fsync fails, that write returns the error and every later write returns
@@ -213,6 +241,11 @@ Each layer below was checked by breaking the code on purpose and watching it fai
   checking every read and the log's length, and every snapshot after every later step against the map as it was. A second test runs four threads on one store, each against its own map, with compactions between them. The same broken
   `set` fails it, and so does dropping the Delete records compaction must keep. Both run again with values
   compressed.
+- **Transactions**: the model test runs transactions too, in groups mixed with batches and pops, and predicts every
+  commit's outcome and expiry. A differential test runs threads of random transactions, sets, deletes and pops on 4
+  keys, then replays every commit in the order the leaders took them, and each transaction must have read what the
+  replay holds at its place. Skipping the check of a range read fails both, and taking a transaction's snapshot
+  before registering it fails a narrower one, which only a race shows, in 20 of 20 runs.
 - **Fuzzing** (`fuzz/`): `decode` on arbitrary bytes at arbitrary offsets, `open` on cut, changed and zeroed logs, `hint` on damaged hint files,
   `parity` on damaged segments and parity files, where `repair` may only put back bytes that were written, and
   `ops` as a coverage-guided model test on the in-memory disk.

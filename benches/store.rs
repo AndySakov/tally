@@ -11,7 +11,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
-use tally::{Batch, Key, Store, Value};
+use tally::{Batch, Error, Key, Store, Value};
 
 const VALUE_LEN: usize = 1024;
 
@@ -314,6 +314,124 @@ fn write(c: &mut Criterion) {
     group.finish();
 }
 
+/// A transaction that reads a key and sets it, from 1 and 16 threads over
+/// 1,000 keys, retried on `Conflict`: time per commit, across all threads.
+fn transaction(c: &mut Criterion) {
+    let mut group = c.benchmark_group("transaction");
+    group
+        .throughput(Throughput::Elements(1))
+        .sample_size(samples(10))
+        .measurement_time(Duration::from_secs(10));
+    for threads in [1u64, 16] {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let next = AtomicU64::new(0);
+        group.bench_with_input(
+            BenchmarkId::new("read-modify-write of 1 of 1,000 keys, threads", threads),
+            &threads,
+            |b, &threads| {
+                b.iter_custom(|iters| {
+                    let start = Instant::now();
+                    thread::scope(|scope| {
+                        for t in 0..threads {
+                            let (store, next) = (&store, &next);
+                            let share = iters / threads + u64::from(t < iters % threads);
+                            scope.spawn(move || {
+                                for _ in 0..share {
+                                    let k = key(next.fetch_add(1, Ordering::Relaxed) % 1_000);
+                                    loop {
+                                        let mut tx = store.transaction();
+                                        let old = tx.get(&k).unwrap();
+                                        let len = old.map_or(0, |v| v.as_bytes().len());
+                                        tx.set(key_from(&k), value(1 + len % VALUE_LEN));
+                                        match tx.commit() {
+                                            Err(Error::Conflict) => continue,
+                                            result => break result.unwrap(),
+                                        }
+                                    }
+                                }
+                            });
+                        }
+                    });
+                    start.elapsed()
+                })
+            },
+        );
+    }
+    group.finish();
+}
+
+fn key_from(k: &Key) -> Key {
+    Key::try_from(k.as_bytes()).unwrap()
+}
+
+/// Removing 100k keys from the front in one transaction, with
+/// `extract_if`, and as one batch of deletes, each one commit; and
+/// `Store::pop_first` alone, one commit each.
+fn pop(c: &mut Criterion) {
+    const N: u64 = 100_000;
+    let mut group = c.benchmark_group("pop");
+    group.sample_size(samples(10));
+    let fixture = || {
+        let tmp = tempfile::tempdir().unwrap();
+        write_fixture(tmp.path(), N, 100);
+        let store = Store::open(tmp.path()).unwrap();
+        (tmp, store)
+    };
+    group.throughput(Throughput::Elements(N));
+    group.bench_function(
+        "100k keys, 100B values, pop_first in one transaction",
+        |b| {
+            b.iter_batched(
+                fixture,
+                |(_tmp, store)| {
+                    let mut tx = store.transaction();
+                    while tx.pop_first().unwrap().is_some() {}
+                    tx.commit().unwrap();
+                    assert_eq!(store.len(), 0);
+                },
+                BatchSize::PerIteration,
+            )
+        },
+    );
+    group.bench_function(
+        "100k keys, 100B values, extract_if in one transaction",
+        |b| {
+            b.iter_batched(
+                fixture,
+                |(_tmp, store)| {
+                    let mut tx = store.transaction();
+                    assert_eq!(tx.extract_if(|_, _| true).count() as u64, N);
+                    tx.commit().unwrap();
+                    assert_eq!(store.len(), 0);
+                },
+                BatchSize::PerIteration,
+            )
+        },
+    );
+    group.bench_function("100k keys, 100B values, a batch of deletes", |b| {
+        b.iter_batched(
+            fixture,
+            |(_tmp, store)| {
+                let mut batch = Batch::new();
+                for i in 0..N {
+                    batch.delete(key(i));
+                }
+                store.write(batch).unwrap();
+                assert_eq!(store.len(), 0);
+            },
+            BatchSize::PerIteration,
+        )
+    });
+    group.throughput(Throughput::Elements(1));
+    group.measurement_time(Duration::from_secs(10));
+    let (_tmp, store) = fixture();
+    group.bench_function("Store::pop_first, 100B values", |b| {
+        b.iter(|| assert!(store.pop_first().unwrap().is_some()))
+    });
+    group.finish();
+}
+
 criterion_group!(
     benches,
     set,
@@ -322,6 +440,8 @@ criterion_group!(
     get,
     range,
     open,
-    compact
+    compact,
+    transaction,
+    pop
 );
 criterion_main!(benches);

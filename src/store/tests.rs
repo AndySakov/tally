@@ -3105,7 +3105,7 @@ fn a_group_applies_its_writes_in_order_with_one_fsync() {
 
 #[test]
 fn a_failed_group_fails_every_write_in_it() {
-    let results = each(Error::Io(io::Error::other("disk on fire")), 3);
+    let results = each::<()>(Error::Io(io::Error::other("disk on fire")), 3);
     let messages: Vec<String> = results
         .into_iter()
         .map(|r| match r {

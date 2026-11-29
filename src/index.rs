@@ -41,6 +41,11 @@ impl Entry {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static DESCENTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// The most entries in a leaf, or children in a branch. Small under test,
 /// so tests of a few hundred keys reach the depths and full branches
 /// that at 64 take millions.
@@ -564,6 +569,31 @@ impl Tree {
         }
     }
 
+    /// The least key within both bounds, and its entry.
+    pub(crate) fn first_in(
+        &self,
+        lower: Bound<&[u8]>,
+        upper: Bound<&[u8]>,
+    ) -> Option<(Box<[u8]>, Entry)> {
+        #[cfg(test)]
+        DESCENTS.with(|d| d.set(d.get() + 1));
+        let (keys, entries, at) = self.first_from(lower)?;
+        (at < keys.within(upper)).then(|| (Box::from(keys.get(at)), entries[at]))
+    }
+
+    /// The greatest key within both bounds, and its entry.
+    pub(crate) fn last_in(
+        &self,
+        lower: Bound<&[u8]>,
+        upper: Bound<&[u8]>,
+    ) -> Option<(Box<[u8]>, Entry)> {
+        #[cfg(test)]
+        DESCENTS.with(|d| d.set(d.get() + 1));
+        let (keys, entries, to) = self.last_from(upper)?;
+        let at = to - 1;
+        (at >= keys.first_within(lower)).then(|| (Box::from(keys.get(at)), entries[at]))
+    }
+
     /// Adds to `out`, least first, the keys and entries within both
     /// bounds of the leaf holding the least key within `lower`.
     pub(crate) fn fill_front(
@@ -1023,6 +1053,10 @@ mod tests {
                             .filter(|k| (as_ref(&lower), as_ref(&upper)).contains(k.as_slice()))
                             .cloned()
                             .collect();
+                        let first = tree.first_in(as_ref(&lower), as_ref(&upper));
+                        let last = tree.last_in(as_ref(&lower), as_ref(&upper));
+                        prop_assert_eq!(first.map(|(k, e)| (k.to_vec(), e)), expected.first().map(|k| (k.clone(), model[k])));
+                        prop_assert_eq!(last.map(|(k, e)| (k.to_vec(), e)), expected.last().map(|k| (k.clone(), model[k])));
                         prop_assert_eq!(walk(&tree, lower, upper, sides), expected);
                     }
                 }
@@ -1125,6 +1159,61 @@ mod tests {
             model.insert(i.to_be_bytes().to_vec(), entry(i.into()));
         }
         (tree, model)
+    }
+
+    /// Pops every key from one end, as `pop_first` and `pop_last` do,
+    /// checking the shape after each.
+    fn pop_all(mut tree: Tree, mut model: BTreeMap<Vec<u8>, Entry>, front: bool) {
+        loop {
+            let found = if front {
+                tree.first_in(Bound::Unbounded, Bound::Unbounded)
+            } else {
+                tree.last_in(Bound::Unbounded, Bound::Unbounded)
+            };
+            let expected = if front {
+                model.pop_first()
+            } else {
+                model.pop_last()
+            };
+            assert_eq!(found.as_ref().map(|(k, e)| (k.to_vec(), *e)), expected);
+            let Some((key, entry)) = found else {
+                break;
+            };
+            assert_eq!(tree.remove(&key), Some(entry));
+            check(&tree, &model);
+        }
+        assert_eq!(tree.len(), 0);
+    }
+
+    #[test]
+    fn popping_every_key_from_either_end_keeps_the_shape() {
+        let sizes = [
+            0,
+            1,
+            2,
+            MIN - 1,
+            MIN,
+            MAX,
+            MAX + 1,
+            MAX * MAX,
+            MAX * MAX + 1,
+        ];
+        for n in sizes.into_iter().chain([MAX * MAX * MAX + 1]) {
+            for front in [true, false] {
+                let (tree, model) = loaded(n);
+                pop_all(tree, model, front);
+                let mut tree = Tree::default();
+                let mut model = BTreeMap::new();
+                let mut i: u32 = 1;
+                for _ in 0..n {
+                    i = i.wrapping_mul(2_654_435_761).wrapping_add(1);
+                    tree.insert(&i.to_be_bytes(), entry(i.into()));
+                    model.insert(i.to_be_bytes().to_vec(), entry(i.into()));
+                }
+                check(&tree, &model);
+                pop_all(tree, model, front);
+            }
+        }
     }
 
     #[test]
