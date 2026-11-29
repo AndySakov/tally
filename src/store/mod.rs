@@ -14,7 +14,7 @@ use crate::fs::{Fs, LogFile, OsFs};
 use crate::hint;
 use crate::index::{Entry, Index};
 use crate::manifest;
-use crate::options::{AutoCompact, Compression, Options, Sync as SyncMode};
+use crate::options::{AutoCompact, Compression, Options, SyncMode};
 use crate::record::{Fields, HEADER_LEN, Record, decode_header, decode_payload, decompress};
 use crate::segment::{Segment, active_hint_name, create, log_name, parity_name};
 use crate::{Batch, CorruptionReason, Error, Key, Value};
@@ -170,7 +170,7 @@ pub struct Inner<F: Fs> {
     compression: Compression,
     /// When writes are fsynced (`Options::sync`).
     sync: SyncMode,
-    /// `Sync::Every`'s thread, on a store with threads.
+    /// `SyncMode::Every`'s thread, on a store with threads.
     timer: Option<Timer>,
     /// Sealed segments waiting for their parity, by base: the oldest is
     /// written first.
@@ -568,7 +568,7 @@ impl<F: Fs> Store<F> {
     /// Makes every write acknowledged before the call durable: fsyncs the
     /// active segment if it holds writes that are not, under the writer
     /// lock, so writes that arrive meanwhile wait behind it. Returns at once
-    /// with `Sync::Always`, where every write already is. A failed fsync
+    /// with `SyncMode::Always`, where every write already is. A failed fsync
     /// poisons the store and returns the error; the writes since the last
     /// sync that returned are gone, and a `get` of one returns `Poisoned`.
     pub fn sync(&self) -> Result<(), Error> {

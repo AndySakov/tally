@@ -14,7 +14,7 @@ use crate::fs::{Fs, LogFile};
 use crate::hint;
 use crate::index::{Entry, Index};
 use crate::manifest;
-use crate::options::Sync as SyncMode;
+use crate::options::SyncMode;
 use crate::record::{
     BATCH_PAYLOAD_LEN, Fields, Op, Place, encode_batch, encode_op, mark_synced, record_len,
 };
@@ -322,7 +322,7 @@ impl<F: Fs> Inner<F> {
         }
     }
 
-    /// Appends the records of `ops` in one write and, with `Sync::Always`,
+    /// Appends the records of `ops` in one write and, with `SyncMode::Always`,
     /// fsyncs it, and returns where each landed. One record is written on
     /// its own, and more inside a Batch record, so a crash keeps all of
     /// them or none; the Batch header counts as dead. That record carries
@@ -467,7 +467,7 @@ impl<F: Fs> Inner<F> {
     /// Waits, as the leader, for the queue to hold as many writes as the
     /// last group took, or for a share of the last fsync's time, whichever
     /// comes first. Waits not at all if the last group was one write: a
-    /// writer alone is written at once. Nor without `Sync::Always`: there
+    /// writer alone is written at once. Nor without `SyncMode::Always`: there
     /// is no fsync to share.
     fn fill<'q>(&self, mut queue: MutexGuard<'q, Queue>) -> MutexGuard<'q, Queue> {
         let want = queue.last_group;

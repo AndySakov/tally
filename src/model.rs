@@ -31,7 +31,7 @@ pub enum Op {
     /// Writes committed as one group, as writes from several threads at
     /// once are (DESIGN.md, Group commit).
     Group(Vec<Vec<Change>>),
-    /// `Store::sync`, where `Sync::Every`'s thread would run it.
+    /// `Store::sync`, where `SyncMode::Every`'s thread would run it.
     Sync,
 }
 

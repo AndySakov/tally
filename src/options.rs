@@ -23,8 +23,8 @@ pub struct Options {
     /// default is [`Compression::None`].
     pub compression: Compression,
     /// When a write's group is fsynced (DESIGN.md, Sync modes). The
-    /// default is [`Sync::Always`].
-    pub sync: Sync,
+    /// default is [`SyncMode::Always`].
+    pub sync: SyncMode,
 }
 
 impl Default for Options {
@@ -34,7 +34,7 @@ impl Default for Options {
             segment_bytes: 256 << 20,
             parity: true,
             compression: Compression::None,
-            sync: Sync::Always,
+            sync: SyncMode::Always,
         }
     }
 }
@@ -46,7 +46,7 @@ impl Default for Options {
 /// holding every group acknowledged before the last sync that returned.
 /// Only how long a write can be lost to a power cut differs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Sync {
+pub enum SyncMode {
     /// A write returns once its group is fsynced, so it survives a power
     /// cut once it returns. Reads never see a write that is not durable.
     #[default]
@@ -55,7 +55,7 @@ pub enum Sync {
     /// own, `tally-sync`, fsyncs once the oldest unsynced write is this
     /// old, so a write survives a power cut at most this long, plus the
     /// wait for the writer and one fsync, after it returns. It does no
-    /// fsync while nothing is unsynced. Built by [`Sync::every`], which
+    /// fsync while nothing is unsynced. Built by [`SyncMode::every`], which
     /// refuses zero.
     #[non_exhaustive]
     Every(Duration),
@@ -65,10 +65,10 @@ pub enum Sync {
     Never,
 }
 
-impl Sync {
+impl SyncMode {
     /// `Every(interval)`, or `None` for a zero `interval`.
-    pub fn every(interval: Duration) -> Option<Sync> {
-        (!interval.is_zero()).then_some(Sync::Every(interval))
+    pub fn every(interval: Duration) -> Option<SyncMode> {
+        (!interval.is_zero()).then_some(SyncMode::Every(interval))
     }
 }
 
@@ -227,12 +227,12 @@ mod tests {
 
     #[test]
     fn every_refuses_a_zero_interval() {
-        assert_eq!(Sync::every(Duration::ZERO), None);
+        assert_eq!(SyncMode::every(Duration::ZERO), None);
         assert_eq!(
-            Sync::every(Duration::from_millis(5)),
-            Some(Sync::Every(Duration::from_millis(5)))
+            SyncMode::every(Duration::from_millis(5)),
+            Some(SyncMode::Every(Duration::from_millis(5)))
         );
-        assert_eq!(Options::default().sync, Sync::Always);
+        assert_eq!(Options::default().sync, SyncMode::Always);
     }
 
     #[test]

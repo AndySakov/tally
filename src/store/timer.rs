@@ -1,4 +1,4 @@
-//! `Sync::Every`'s thread, `tally-sync` (DESIGN.md, `Every(d)` timing).
+//! `SyncMode::Every`'s thread, `tally-sync` (DESIGN.md, `Every(d)` timing).
 
 use std::sync::{Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;

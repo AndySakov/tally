@@ -21,7 +21,7 @@
 //!    else.
 //! 3. A write after recovery works and survives a reopen.
 //!
-//! Half the runs open the store with `Sync::Never` or `Sync::Every(1 ms)`.
+//! Half the runs open the store with `SyncMode::Never` or `SyncMode::Every(1 ms)`.
 //! The page cache survives `kill -9`, so they must lose nothing either: this
 //! checks that no acknowledged write waits in a buffer in user space. For
 //! the same reason it cannot catch a missing fsync. The power-cut
@@ -39,9 +39,7 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::Duration;
 
-use tally::{AutoCompact, Batch, Key, Options, Store, Value};
-
-type SyncMode = tally::Sync;
+use tally::{AutoCompact, Batch, Key, Options, Store, SyncMode, Value};
 
 const CHILD_DIR: &str = "TALLY_KILL_CHILD";
 const CHILD_SEED: &str = "TALLY_KILL_CHILD_SEED";

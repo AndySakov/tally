@@ -295,7 +295,7 @@ struct Run {
 /// may hold are every operation finished before it from the last one after
 /// which every acknowledged write was durable, with the one in progress
 /// either applied or not, a group as a whole, and a write during a
-/// compaction an operation of its own. With `Sync::Always` that is the one
+/// compaction an operation of its own. With `SyncMode::Always` that is the one
 /// before the cut and the one in progress. An operation that fails is not
 /// applied once it returns. The
 /// workload ends at the first `Reopen` after a fault: a reopen in the same
@@ -484,11 +484,7 @@ fn check_recovery(
             let fs = MemFs::after(snapshot, cut);
             fs.cut_before(step);
             drop(Store::open_in(fs.clone(), dir, options));
-            // A filter's random seed can make a compaction in `open` keep a
-            // Delete the last run dropped, which takes fewer steps.
-            let Some(inner) = fs.snapshot() else {
-                continue;
-            };
+            let inner = fs.snapshot().unwrap();
             for inner_cut in inner.cuts() {
                 let context = format!("{context}, recovery cut before step {step} {inner_cut:?}");
                 checked +=
@@ -587,7 +583,7 @@ fn no_acknowledged_write_is_lost_to_a_power_cut_at_any_step_with_compression() {
 }
 
 /// `ops` and `plans` with a `Sync` after every `every` operations, where
-/// `Sync::Every`'s thread would run it.
+/// `SyncMode::Every`'s thread would run it.
 fn with_syncs(ops: &[Op], plans: &[Plan], every: usize) -> (Vec<Op>, Vec<Plan>) {
     let mut synced = (Vec::new(), Vec::new());
     for (i, op) in ops.iter().enumerate() {
@@ -627,7 +623,7 @@ fn sync_workload() -> (Vec<Op>, Vec<Plan>) {
     (ops, plans)
 }
 
-/// Outside `Sync::Always`, on a disk that lands unsynced writes as any set
+/// Outside `SyncMode::Always`, on a disk that lands unsynced writes as any set
 /// of 16-byte blocks: a cut may hold any state from the last sync that
 /// returned to the operation in flight, and `open` never reports
 /// corruption. The first compaction cleans keys 1 and 3, durable only in
@@ -638,13 +634,13 @@ fn sync_workload() -> (Vec<Op>, Vec<Plan>) {
 fn no_write_before_the_last_sync_is_lost_to_a_power_cut_at_any_step_without_fsyncs() {
     let (ops, plans) = sync_workload();
     let never = Options {
-        sync: crate::Sync::Never,
+        sync: crate::SyncMode::Never,
         auto_compact: None,
         ..options()
     };
     let checked = cut_at_every_step(&ops, &plans, hint::spill_at(), never, Some(16));
     assert!(checked > 50, "only {checked} disks checked");
-    println!("power cut, Sync::Never: {checked} disks checked");
+    println!("power cut, SyncMode::Never: {checked} disks checked");
 }
 
 /// With an active segment's hint in a file of its own from its first entry
@@ -823,9 +819,9 @@ fn changes(next: &mut impl FnMut() -> u64, keys: u64) -> Vec<(u8, Option<Vec<u8>
 /// Each seed's random workload, cut before every step under three segment
 /// sizes and compaction triggers, the first again with values compressed,
 /// and again on a disk that lands unsynced writes as any set of 16-byte
-/// blocks, with `Sync::Always` and with `Sync::Never` and a `Sync` after
-/// every three operations. `TALLY_POWER_CUT_SEEDS` sets how many seeds,
-/// from `TALLY_POWER_CUT_SEED`, which a failure names.
+/// blocks, with `SyncMode::Always` and with `SyncMode::Never` and a `Sync`
+/// after every three operations. `TALLY_POWER_CUT_SEEDS` sets how many
+/// seeds, from `TALLY_POWER_CUT_SEED`, which a failure names.
 #[test]
 fn random_workloads_lose_no_acknowledged_write_to_a_power_cut() {
     let env = |name: &str, default: u64| {
@@ -857,12 +853,12 @@ fn random_workloads_lose_no_acknowledged_write_to_a_power_cut() {
                         .collect();
                     let (synced_ops, synced_plans) = with_syncs(&ops, &plans, 3);
                     for (segment_bytes, dead_percent, compression, sync, blocks) in [
-                        (64, 50, Compression::None, crate::Sync::Always, None),
-                        (40, 30, Compression::None, crate::Sync::Always, None),
-                        (200, 50, Compression::None, crate::Sync::Always, None),
-                        (64, 50, Compression::Lz4, crate::Sync::Always, None),
-                        (64, 50, Compression::None, crate::Sync::Always, Some(16)),
-                        (64, 50, Compression::None, crate::Sync::Never, Some(16)),
+                        (64, 50, Compression::None, crate::SyncMode::Always, None),
+                        (40, 30, Compression::None, crate::SyncMode::Always, None),
+                        (200, 50, Compression::None, crate::SyncMode::Always, None),
+                        (64, 50, Compression::Lz4, crate::SyncMode::Always, None),
+                        (64, 50, Compression::None, crate::SyncMode::Always, Some(16)),
+                        (64, 50, Compression::None, crate::SyncMode::Never, Some(16)),
                     ] {
                         let options = Options {
                             parity: false,
@@ -872,7 +868,7 @@ fn random_workloads_lose_no_acknowledged_write_to_a_power_cut() {
                             sync,
                         };
                         let (ops, plans) = match sync {
-                            crate::Sync::Always => (&ops, &plans),
+                            crate::SyncMode::Always => (&ops, &plans),
                             _ => (&synced_ops, &synced_plans),
                         };
                         let fault = fault.and_then(|fault| {
@@ -928,7 +924,7 @@ fn random_workloads_lose_no_acknowledged_write_to_a_power_cut() {
     );
 }
 
-/// The records of the first segment, as `Sync::Always` writes them: a Set
+/// The records of the first segment, as `SyncMode::Always` writes them: a Set
 /// of "a", a Delete of "a" with its key corrupted at 22, then a Set of "b".
 fn log_with_a_corrupt_middle() -> Vec<u8> {
     let records = [

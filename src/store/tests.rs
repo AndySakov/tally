@@ -84,7 +84,7 @@ fn write_log_at(dir: &Path, offset: u64, bytes: &[u8]) {
 }
 
 /// The records of `ops`, each on its own, the first at `start`, as
-/// `Sync::Always` writes them.
+/// `SyncMode::Always` writes them.
 fn encoded_at(start: u64, ops: &[Op]) -> Vec<u8> {
     let mut bytes = Vec::new();
     for op in ops {
@@ -228,7 +228,7 @@ fn a_record_whose_end_landed_without_its_start_is_a_torn_tail() {
 }
 
 /// `SET_A_HI`, then `DELETE_A` with its key flipped, then a Set of `b`
-/// written after them, synced as `Sync::Always` writes it if `synced`.
+/// written after them, synced as `SyncMode::Always` writes it if `synced`.
 fn damage_then_a_set(synced: bool) -> Vec<u8> {
     let mut bytes = set_a_hi_then(&DELETE_A);
     bytes[22 + HEADER_LEN] ^= 0x01;

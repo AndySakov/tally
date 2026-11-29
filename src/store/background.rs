@@ -301,7 +301,7 @@ impl<F: Fs> Inner<F> {
     #[cfg(test)]
     pub(crate) fn is_synced(&self) -> bool {
         let active = self.active();
-        self.sync == crate::Sync::Always
+        self.sync == crate::SyncMode::Always
             || (self.writable().is_ok() && active.synced() >= active.len())
     }
 

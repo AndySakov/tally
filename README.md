@@ -79,16 +79,16 @@ let store = Store::open_with("data", options)?;
 
 | Mode | A write returns `Ok` once | It survives a power cut once |
 | --- | --- | --- |
-| `Sync::Always` (default) | it is fsynced | it returns |
-| `Sync::every(d)` | it is written to the file | a fsync on a thread of the store's own, `tally-sync`, returns: at most `d`, plus the wait for the writer and one fsync, after it returned |
-| `Sync::Never` | it is written to the file | a later `sync`, `close`, segment roll or compaction returns |
+| `SyncMode::Always` (default) | it is fsynced | it returns |
+| `SyncMode::every(d)` | it is written to the file | a fsync on a thread of the store's own, `tally-sync`, returns: at most `d`, plus the wait for the writer and one fsync, after it returned |
+| `SyncMode::Never` | it is written to the file | a later `sync`, `close`, segment roll or compaction returns |
 
 ```rust
 use std::time::Duration;
-use tally::{Options, Store, Sync};
+use tally::{Options, Store, SyncMode};
 
 let mut options = Options::default();
-options.sync = Sync::every(Duration::from_millis(100)).unwrap(); // or Sync::Never
+options.sync = SyncMode::every(Duration::from_millis(100)).unwrap(); // or SyncMode::Never
 let store = Store::open_with("data", options)?;
 store.set(key, value)?; // written, not yet fsynced
 store.sync()?; // every write acknowledged before it is durable
@@ -174,7 +174,7 @@ Each layer below was checked by breaking the code on purpose and watching it fai
   one. Every way the disk could be left is checked: any prefix of each file's unsynced writes, the next one torn,
   zeroed or landing its end without its start, one file's writes landing while another's don't, and any of the directory changes since the last directory sync, in any order that keeps each name's
   changes in order. `open` must then return every acknowledged write, and recovery is itself cut at every step.
-  The workload runs again with values compressed. A short one runs with `Sync::Never`, rolls and compactions over
+  The workload runs again with values compressed. A short one runs with `SyncMode::Never`, rolls and compactions over
   unsynced writes, and writes during a compaction that overwrite keys it cleans, on a disk that lands unsynced
   writes as any set of 16-byte blocks: a cut may then keep any prefix of the writes since the last sync, and `open`
   must never report corruption, across 3,537,693 disk states.
@@ -183,8 +183,8 @@ Each layer below was checked by breaking the code on purpose and watching it fai
   all of its cleaned segments, instead of one after each, fails it: a deleted key comes back.
 - **Kill test** (`tests/kill.rs`): the test binary runs itself as a child, applies a seeded sequence of sets,
   deletes, batches, reopens and compactions with 16 KiB segments, and is killed after 0 to 40 ms, three times per
-  run on the same directory. Every other run, four threads share the store, each with keys of its own, and half the runs use `Sync::Never`
-  or `Sync::every(1 ms)`. Every acknowledged operation must survive. CI runs 1,000 runs on Linux. Making `set` update the
+  run on the same directory. Every other run, four threads share the store, each with keys of its own, and half the runs use `SyncMode::Never`
+  or `SyncMode::every(1 ms)`. Every acknowledged operation must survive. CI runs 1,000 runs on Linux. Making `set` update the
   index without writing the record fails it.
 - **Model test** (`src/model.rs`): random sets, gets, deletes, batches, groups, compactions and reopens against a
   `BTreeMap`, with 100-byte segments and, in half the cases, automatic compaction with no floor, checking every read

@@ -15,7 +15,7 @@
 //!   `open` truncates and saves like a cut one, with every unit after it.
 //!
 //! Each unit carries `SYNCED` unless `unsynced` says otherwise, as one
-//! written after a sync, or by `Sync::Always`, does.
+//! written after a sync, or by `SyncMode::Always`, does.
 
 #![no_main]
 
