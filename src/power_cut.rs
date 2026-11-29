@@ -19,7 +19,7 @@ use crate::hint;
 use crate::mem_fs::{Calls, Cut, Disk, MemFs};
 use crate::model::{self, Op, State};
 use crate::parity;
-use crate::record::{Place, Record, encode};
+use crate::record::{Place, Record, encode, mark_synced};
 use crate::segment::{
     FILE_HEADER_LEN, hint_name, log_name, parity_name, parse_parity_name, segment_file,
 };
@@ -797,8 +797,11 @@ fn changes(next: &mut impl FnMut() -> u64, keys: u64) -> Vec<(u8, Option<Vec<u8>
 }
 
 /// Each seed's random workload, cut before every step under three segment
-/// sizes and compaction triggers. `TALLY_POWER_CUT_SEEDS` sets how many
-/// seeds, from `TALLY_POWER_CUT_SEED`, which a failure names.
+/// sizes and compaction triggers, the first again with values compressed,
+/// and again on a disk that lands unsynced writes as any set of 16-byte
+/// blocks, with `Sync::Always` and with `Sync::Never` and a `Sync` after
+/// every three operations. `TALLY_POWER_CUT_SEEDS` sets how many seeds,
+/// from `TALLY_POWER_CUT_SEED`, which a failure names.
 #[test]
 fn random_workloads_lose_no_acknowledged_write_to_a_power_cut() {
     let env = |name: &str, default: u64| {
@@ -834,6 +837,7 @@ fn random_workloads_lose_no_acknowledged_write_to_a_power_cut() {
                         (40, 30, Compression::None, crate::Sync::Always, None),
                         (200, 50, Compression::None, crate::Sync::Always, None),
                         (64, 50, Compression::Lz4, crate::Sync::Always, None),
+                        (64, 50, Compression::None, crate::Sync::Always, Some(16)),
                         (64, 50, Compression::None, crate::Sync::Never, Some(16)),
                     ] {
                         let options = Options {
@@ -900,8 +904,8 @@ fn random_workloads_lose_no_acknowledged_write_to_a_power_cut() {
     );
 }
 
-/// The records of the first segment: a Set of "a", a Delete of "a" with
-/// its key corrupted at 22, then a Set of "b".
+/// The records of the first segment, as `Sync::Always` writes them: a Set
+/// of "a", a Delete of "a" with its key corrupted at 22, then a Set of "b".
 fn log_with_a_corrupt_middle() -> Vec<u8> {
     let records = [
         Record::Set {
@@ -920,7 +924,9 @@ fn log_with_a_corrupt_middle() -> Vec<u8> {
     ];
     let mut bytes = Vec::new();
     for record in &records {
-        encode(record, Place::Top, bytes.len() as u64, &mut bytes);
+        let at = bytes.len();
+        encode(record, Place::Top, at as u64, &mut bytes);
+        mark_synced(&mut bytes[at..], at as u64);
     }
     bytes[22 + 19] ^= 0x01;
     bytes

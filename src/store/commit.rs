@@ -323,15 +323,16 @@ impl<F: Fs> Inner<F> {
     }
 
     /// Appends the records of `ops` in one write and, with `Sync::Always`,
-    /// fsyncs it, and returns where each landed. The first record carries
-    /// `SYNCED` if the segment is durable up to where it starts. One record is written on its own, and
-    /// more inside a Batch record, so a crash keeps all of them or none;
-    /// the Batch header counts as dead. Starts a new segment first if the
-    /// active one is full, so an append never spans two, or past the
-    /// offsets a running compaction reserved if the active one ends where
-    /// they start. A failed write or
-    /// fsync is truncated away and the truncation fsynced. A failed fsync
-    /// poisons the store, and so does a failed truncation.
+    /// fsyncs it, and returns where each landed. One record is written on
+    /// its own, and more inside a Batch record, so a crash keeps all of
+    /// them or none; the Batch header counts as dead. That record carries
+    /// `SYNCED` if the segment is durable up to where it starts. Starts a
+    /// new segment first if the active one is full, so an append never
+    /// spans two, or past the offsets a running compaction reserved if the
+    /// active one ends where they start. A failed write is truncated away
+    /// and the truncation fsynced. A failed fsync cuts the segment back to
+    /// what was synced and poisons the store, and so does a failed
+    /// truncation.
     pub(super) fn append(&self, writing: &Writing, ops: &[&Op]) -> Result<Vec<u64>, Error> {
         let active = self.active();
         match *writing.reserved {

@@ -814,11 +814,7 @@ impl<F: Fs> Inner<F> {
     /// `None` if the key is no longer live. `Poisoned` for an entry past
     /// the end of the log, which a failed fsync cut back to what was
     /// synced.
-    fn locate(
-        &self,
-        key: &[u8],
-        mut entry: Entry,
-    ) -> Result<Option<Located<F::File>>, Error> {
+    fn locate(&self, key: &[u8], mut entry: Entry) -> Result<Option<Located<F::File>>, Error> {
         loop {
             let segments = self.segments();
             if let Some(segment) = holding(&segments, entry.offset) {

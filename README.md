@@ -174,13 +174,17 @@ Each layer below was checked by breaking the code on purpose and watching it fai
   one. Every way the disk could be left is checked: any prefix of each file's unsynced writes, the next one torn,
   zeroed or landing its end without its start, one file's writes landing while another's don't, and any of the directory changes since the last directory sync, in any order that keeps each name's
   changes in order. `open` must then return every acknowledged write, and recovery is itself cut at every step.
-  The workload runs again with values compressed.
+  The workload runs again with values compressed, and again with `Sync::Never`, a `sync` every three operations
+  and writes during a compaction that overwrite keys it cleans, on a disk that lands unsynced writes as any set of
+  16-byte blocks: a cut may then keep any prefix of the writes since the last sync, and `open` must never report
+  corruption, across 45.4 million disk states.
   The same is done for `repair`, moving damage aside and restoring it from parity, and every parity file a
   recovered store keeps must equal a fresh encode of its segment. When a compaction drops a Delete record, a single directory fsync after removing
   all of its cleaned segments, instead of one after each, fails it: a deleted key comes back.
 - **Kill test** (`tests/kill.rs`): the test binary runs itself as a child, applies a seeded sequence of sets,
   deletes, batches, reopens and compactions with 16 KiB segments, and is killed after 0 to 40 ms, three times per
-  run on the same directory. Every other run, four threads share the store, each with keys of its own. Every acknowledged operation must survive. CI runs 1,000 runs on Linux. Making `set` update the
+  run on the same directory. Every other run, four threads share the store, each with keys of its own, and half the runs use `Sync::Never`
+  or `Sync::every(1 ms)`. Every acknowledged operation must survive. CI runs 1,000 runs on Linux. Making `set` update the
   index without writing the record fails it.
 - **Model test** (`src/model.rs`): random sets, gets, deletes, batches, groups, compactions and reopens against a
   `BTreeMap`, with 100-byte segments and, in half the cases, automatic compaction with no floor, checking every read
@@ -210,8 +214,9 @@ Every record is a 19-byte header with its own CRC32C, which also covers the reco
 with a 64-bit CRC (CRC-64/NVME), so a corrupted value goes unnoticed about once in 2⁶⁴ instead of once in 2³², and a
 valid record found anywhere but where it was written fails. Because the header is checked on its own, a torn tail
 can't be mistaken for a corrupted length mid-file, which would otherwise drop acknowledged records. Every write is
-one record, or one batch record around several, so damage after which no record starts is the last write torn by
-a crash, in whatever order its blocks landed. `open` saves those bytes to a side file, truncates, fsyncs and logs.
+one record, or one batch record around several, and the first record after each fsync carries a flag saying the
+log was durable up to it, so damage after which no flagged record starts is the writes since the last fsync, torn
+by a crash in whatever order their blocks landed. `open` saves those bytes to a side file, truncates, fsyncs and logs.
 Any other damage fails `open` with its offset. `Store::repair` restores what it can of each damaged sealed segment
 from its parity, into a new file it checks before renaming it in, and moves the rest to a side file before
 truncating, with zeros for any block it cannot read. A failed fsync stops all writes until a reopen instead of retrying, because on Linux a retry can
