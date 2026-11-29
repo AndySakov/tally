@@ -71,17 +71,17 @@ pub enum Place {
 }
 
 fn kind_of(type_byte: u8) -> Result<(Kind, Place, bool), DecodeError> {
+    if type_byte & RESERVED != 0 {
+        return Err(DecodeError::Unsupported(UnsupportedReason::UnknownType(
+            type_byte,
+        )));
+    }
     let kind = match type_byte & KIND {
         0 => return Err(DecodeError::Corrupt(CorruptionReason::ZeroType)),
         1 => Kind::Set,
         2 => Kind::Delete,
         _ => Kind::Batch,
     };
-    if type_byte & RESERVED != 0 {
-        return Err(DecodeError::Unsupported(UnsupportedReason::UnknownType(
-            type_byte,
-        )));
-    }
     let place = if type_byte & INNER == 0 {
         Place::Top
     } else {
@@ -736,7 +736,9 @@ pub(crate) mod tests {
             (header_with(0x81, 1, 5), corrupt(CorruptionReason::BadFlags)),
             (header_with(0x00, 1, 2), corrupt(CorruptionReason::ZeroType)),
             (header_with(0x80, 1, 6), corrupt(CorruptionReason::ZeroType)),
-            (header_with(0x3c, 1, 2), corrupt(CorruptionReason::ZeroType)),
+            (header_with(0x3c, 1, 2), unknown(0x3c)),
+            (header_with(0x10, 1, 2), unknown(0x10)),
+            (header_with(0x84, 1, 6), unknown(0x84)),
             (header_with(0x05, 1, 2), unknown(0x05)),
             (header_with(0x09, 1, 2), unknown(0x09)),
             (header_with(0x11, 1, 2), unknown(0x11)),
