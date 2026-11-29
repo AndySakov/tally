@@ -668,6 +668,143 @@ fn writes_after_reopen_append_to_the_end() {
     assert_eq!(store.get(&key(b"a")).unwrap(), None);
 }
 
+// len
+
+#[test]
+fn len_counts_live_keys_and_not_a_delete_of_a_missing_key() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    assert_eq!(store.len(), 0);
+    put(&store, b"a", b"1");
+    store.delete(key(b"b")).unwrap();
+    assert_eq!(store.len(), 1);
+    store.delete(key(b"a")).unwrap();
+    store.delete(key(b"a")).unwrap();
+    assert_eq!(store.len(), 0);
+}
+
+#[test]
+fn len_counts_an_overwritten_key_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    put(&store, b"a", b"1");
+    put(&store, b"a", b"2");
+    put(&store, b"b", b"3");
+    assert_eq!(store.len(), 2);
+    drop(store);
+    assert_eq!(Store::open(tmp.path()).unwrap().len(), 2);
+}
+
+#[test]
+fn len_counts_a_key_a_batch_sets_twice_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    store
+        .write(batch(&[
+            (b"a", Some(b"1")),
+            (b"a", Some(b"2")),
+            (b"b", Some(b"3")),
+        ]))
+        .unwrap();
+    assert_eq!(store.len(), 2);
+    drop(store);
+    assert_eq!(Store::open(tmp.path()).unwrap().len(), 2);
+}
+
+#[test]
+fn len_after_a_batch_that_sets_and_deletes_the_same_keys() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    put(&store, b"b", b"1");
+    store
+        .write(batch(&[
+            (b"a", Some(b"2")),
+            (b"a", None),
+            (b"b", None),
+            (b"b", Some(b"3")),
+            (b"c", None),
+        ]))
+        .unwrap();
+    assert_eq!(store.len(), 1);
+    drop(store);
+    assert_eq!(Store::open(tmp.path()).unwrap().len(), 1);
+}
+
+#[test]
+fn len_holds_through_compactions_that_carry_a_delete_and_drop_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = one_record_per_segment(tmp.path());
+    assert_eq!(store.len(), 2);
+    store.clean(&store.compacting(), |_| vec![42]).unwrap();
+    assert_eq!(
+        segment_records(tmp.path(), 83),
+        encoded_at(83, &[delete_record(b"a")])
+    );
+    assert_eq!(store.len(), 2);
+    drop(store);
+
+    let store = Store::open_with(tmp.path(), segmented(1)).unwrap();
+    assert_eq!(store.len(), 2);
+    store.compact().unwrap();
+    assert_eq!(store.len(), 2);
+    drop(store);
+    assert_eq!(Store::open_with(tmp.path(), segmented(1)).unwrap().len(), 2);
+}
+
+#[test]
+fn len_holds_while_the_stores_thread_compacts_alongside_writes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open_with(tmp.path(), auto(50, 0)).unwrap();
+    let (at, go) = hold_compaction_at(&store, Phase::Copied);
+    half_dead(&store);
+    at.recv_timeout(PATIENCE).expect("a compaction starts");
+    put(&store, b"c", b"5");
+    store.delete(key(b"a")).unwrap();
+    assert_eq!(store.len(), 2);
+    go.send(()).unwrap();
+    drop(store.compacting());
+    assert_eq!(store.len(), 2);
+    drop(store);
+    assert_eq!(Store::open_with(tmp.path(), auto(50, 0)).unwrap().len(), 2);
+}
+
+#[test]
+fn len_after_open_from_hints_from_a_full_read_and_past_a_torn_tail() {
+    let tmp = tempfile::tempdir().unwrap();
+    drop(one_record_per_segment(tmp.path()));
+    assert!(tmp.path().join(hint_name(42)).exists());
+    assert_eq!(Store::open_with(tmp.path(), segmented(1)).unwrap().len(), 2);
+    remove_hints(tmp.path());
+    assert_eq!(Store::open_with(tmp.path(), segmented(1)).unwrap().len(), 2);
+
+    let tmp = store_with_log(&set_a_hi_then(&DELETE_A[..14]));
+    assert_eq!(Store::open(tmp.path()).unwrap().len(), 1);
+}
+
+#[test]
+fn len_after_repair_counts_only_the_keys_left_in_the_log() {
+    let mut bytes = encoded(&[
+        set_record(b"a", b"hi"),
+        set_record(b"b", b"2"),
+        set_record(b"c", b"3"),
+    ]);
+    bytes[22 + HEADER_LEN] ^= 0x01;
+    let tmp = store_with_log(&bytes);
+    assert!(Store::open(tmp.path()).is_err());
+    assert_eq!(
+        Store::repair(tmp.path())
+            .unwrap()
+            .unwrap()
+            .cut
+            .unwrap()
+            .offset,
+        22
+    );
+    let store = Store::open(tmp.path()).unwrap();
+    assert_eq!(store.len(), 1);
+    assert_eq!(read(&store, b"a").as_deref(), Some(&b"hi"[..]));
+}
+
 // get verifies what it reads
 
 #[test]

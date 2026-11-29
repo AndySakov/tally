@@ -225,7 +225,7 @@ impl<F: Fs + Clone> Model<F> {
         }
     }
 
-    /// Runs `op` and checks the log's length.
+    /// Runs `op` and checks the log's length and the count of live keys.
     pub fn step(&mut self, op: &Op) {
         if let Op::Reopen = op {
             self.reopen();
@@ -245,6 +245,7 @@ impl<F: Fs + Clone> Model<F> {
         } else {
             assert_eq!(on_disk, self.log_len);
         }
+        assert_eq!(self.store().len(), self.state.len() as u64);
     }
 
     /// Reopens the store and checks every key.
@@ -397,15 +398,18 @@ mod tests {
                 .collect();
             threads.into_iter().map(|t| t.join().unwrap()).collect()
         });
+        let live = states.iter().map(State::len).sum::<usize>() as u64;
         for (t, state) in states.iter().enumerate() {
             check(&store, t as u8, state);
         }
+        assert_eq!(store.len(), live);
         store.verify().unwrap();
         drop(store);
         let store = Store::open_in_background(OsFs, tmp.path(), options).unwrap();
         for (t, state) in states.iter().enumerate() {
             check(&store, t as u8, state);
         }
+        assert_eq!(store.len(), live);
         store.verify().unwrap();
     }
 

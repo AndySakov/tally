@@ -4,7 +4,7 @@ A single-node, crash-safe, log-structured key-value store. Version 1 is an embed
 
 ## Scope (v1)
 
-- API: `open(dir)`, `open_with(dir, options)`, `set(key, value)`, `get(key) -> Option<value>`, `delete(key)`, `write(batch)`, `compact()`, `verify()`.
+- API: `open(dir)`, `open_with(dir, options)`, `set(key, value)`, `get(key) -> Option<value>`, `delete(key)`, `write(batch)`, `compact()`, `verify()`, `len() -> u64`.
 - `open` takes a directory. It holds the log's segments (`tally.<base>.log`), a hint for each sealed segment and each segment a compaction wrote (`tally.<base>.hint`), the active segment's hint once it holds more than 1 MiB of entries (`tally.<base>.hint.active`), the parity of each sealed segment (`tally.<base>.parity`, see Parity), the list of segments (`tally.manifest`), `tally.lock`, and any side files that recovery saved bytes to (see Recovery).
 - `delete` of a missing key is a no-op: no record is written and it returns `Ok`.
 - Keys are non-empty byte strings. Values may be empty.
