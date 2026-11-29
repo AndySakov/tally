@@ -29,11 +29,23 @@ jobs:
       - run: cargo clippy --all-targets -- -D warnings
 
   # fsync, directory sync and O_APPEND behave differently on Linux and macOS.
+  # The power_cut:: sweeps run on MemFs, so they run on Linux only, the main sweep on a runner of its own.
   test:
+    name: test (${{ matrix.name }})
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        include:
+          - name: macos
+            os: macos-latest
+            args: "-- --skip power_cut::"
+          - name: linux, main power cut
+            os: ubuntu-latest
+            args: "--lib -- --exact power_cut::no_acknowledged_write_is_lost_to_a_power_cut_at_any_step"
+          - name: linux
+            os: ubuntu-latest
+            args: "-- --exact --skip power_cut::no_acknowledged_write_is_lost_to_a_power_cut_at_any_step"
+            kill: true
     runs-on: ${{ matrix.os }}
     # Optimized, with assertions kept: at opt-level 0 the power-cut tests take over 2 h.
     env:
@@ -43,9 +55,9 @@ jobs:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test --release
+      - run: cargo test --release ${{ matrix.args }}
       # Linux only: macOS fsync is ~5 ms.
-      - if: runner.os == 'Linux'
+      - if: matrix.kill
         run: cargo test --release --test kill
         env:
           TALLY_KILL_RUNS: 1000
