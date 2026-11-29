@@ -8,6 +8,13 @@ pub struct Options {
     /// Writes go to a new segment once the current one holds at least this
     /// many bytes (DESIGN.md, Segments). The default is 256 MiB.
     pub segment_bytes: u64,
+    /// Whether to write parity for each sealed segment, so `Store::repair`
+    /// can restore damaged blocks instead of moving them aside
+    /// (REDUNDANCY.md). The default is on. Off writes no new parity, for a
+    /// store on a file system that checksums and mirrors its blocks, such
+    /// as ZFS; parity already written is still used by `repair` and
+    /// removed with its segment.
+    pub parity: bool,
 }
 
 impl Default for Options {
@@ -15,6 +22,7 @@ impl Default for Options {
         Options {
             auto_compact: Some(AutoCompact::default()),
             segment_bytes: 256 << 20,
+            parity: true,
         }
     }
 }

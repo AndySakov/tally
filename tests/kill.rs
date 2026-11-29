@@ -326,7 +326,11 @@ fn run(dir: &Path, seed: u64, streams: u64) {
     drop(store);
     let mut expected = observed;
     expected.insert(0, b"after recovery".to_vec());
-    assert_eq!(read_state(&Store::open(dir).unwrap()), expected);
+    let store = Store::open(dir).unwrap();
+    assert_eq!(read_state(&store), expected);
+    store
+        .verify()
+        .unwrap_or_else(|err| panic!("seed {seed:#x}, {streams} streams: verify: {err}"));
 }
 
 fn env_u64(name: &str, default: u64) -> u64 {

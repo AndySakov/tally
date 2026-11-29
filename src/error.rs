@@ -57,6 +57,13 @@ pub enum CorruptionReason {
     /// `tally.manifest` is cut short, fails its checksum, or lists bases
     /// out of order. Reported at offset 0.
     Manifest,
+    /// Found by `Store::verify`: a sealed segment's records are intact, but
+    /// its parity fails its checks or does not match it, so it would not
+    /// restore what it should. The next `open` removes parity that fails
+    /// its own checksum or is for another length, `repair` removes parity
+    /// whose blocks are damaged, and the next `open` writes it again.
+    /// Reported at the segment's base.
+    Parity,
 }
 
 impl Display for CorruptionReason {
@@ -82,6 +89,7 @@ impl Display for CorruptionReason {
                 "segment file is missing; restore it, or remove tally.manifest to open without it"
             ),
             CorruptionReason::Manifest => write!(f, "the manifest is damaged"),
+            CorruptionReason::Parity => write!(f, "a sealed segment's parity is damaged"),
         }
     }
 }

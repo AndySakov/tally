@@ -2,7 +2,8 @@
 
 A crash-safe, log-structured key-value store in Rust, written from scratch. A write returns `Ok` only after its
 record is fsynced. No acknowledged write was lost in 1,000 runs killed with `kill -9`, or in a simulated power
-cut before every disk operation of a workload, across 37,907,954 possible disk states.
+cut before every disk operation of a workload, across 37,907,878 possible disk states, and 2,330,567 more of a
+workload that writes parity.
 
 ## Status
 
@@ -14,8 +15,10 @@ v1 is done. tally is an embedded library for one process, shared by its threads:
 - reads that take no lock while they read, alongside writes and compaction;
 - recovery from torn tails on `open`, which saves what it cuts, `repair` for any other damage, and `verify` to check
   every record;
+- parity for every sealed segment, Reed-Solomon over its 4 KiB blocks at 6.26% of its size, so `repair` restores
+  damaged or unreadable blocks, up to a 16 MiB run in a 256 MiB segment, instead of moving them aside;
 - compaction on a thread of the store's own, alongside writes, that cleans only the segments with the most dead bytes,
-  and stalls writes if it falls behind;
+  and stalls writes if it falls behind; the same thread writes each sealed segment's parity, so no write waits for it;
 - hint files, written by compaction, by writes as each segment fills, and by `open` for any segment left without
   one, so `open` reads each sealed segment's keys without its values.
 
@@ -65,11 +68,19 @@ options.auto_compact = AutoCompact::new(30, 64 << 20); // 30% dead, 64 MiB floor
 options.auto_compact = options.auto_compact.and_then(|a| a.with_stalls(40, 60)); // or slow at 40%, stop at 60%
 // options.auto_compact = None; // only on store.compact()
 options.segment_bytes = 64 << 20; // default 256 MiB
+options.parity = false; // on ZFS or a checksummed mirror; default on
 let store = Store::open_with("data", options)?;
 ```
 
+`Store::repair(dir)` returns what it did: `restored`, the log ranges it rewrote from parity, and `cut`, the damage it
+could not restore and moved to a side file, if any. Run `verify` on a schedule: parity restores damage only while
+it is within its budget, and `verify` also fails with `Parity` when the parity itself is damaged. `open` removes and
+writes again parity that fails its own checksum or is for another length, and `repair` removes parity whose blocks
+are damaged, for the next `open` to write again.
+
 This version reads only stores it wrote. `open` refuses a directory written by an earlier tally with
-`Unsupported`, without changing it.
+`Unsupported`, without changing it. Don't open a store with parity in a tally without parity: it would leave the
+parity files behind as it compacts, and a later `repair` could restore from them.
 
 ## Numbers
 
@@ -109,7 +120,8 @@ Each layer below was checked by breaking the code on purpose and watching it fai
   one. Every way the disk could be left is checked: any prefix of each file's unsynced writes, the next one torn,
   zeroed or landing its end without its start, one file's writes landing while another's don't, and any of the directory changes since the last directory sync, in any order that keeps each name's
   changes in order. `open` must then return every acknowledged write, and recovery is itself cut at every step.
-  The same is done for `repair`. When a compaction drops a Delete record, a single directory fsync after removing
+  The same is done for `repair`, moving damage aside and restoring it from parity, and every parity file a
+  recovered store keeps must equal a fresh encode of its segment. When a compaction drops a Delete record, a single directory fsync after removing
   all of its cleaned segments, instead of one after each, fails it: a deleted key comes back.
 - **Kill test** (`tests/kill.rs`): the test binary runs itself as a child, applies a seeded sequence of sets,
   deletes, batches, reopens and compactions with 16 KiB segments, and is killed after 0 to 40 ms, three times per
@@ -119,7 +131,8 @@ Each layer below was checked by breaking the code on purpose and watching it fai
   `BTreeMap`, with 100-byte segments and, in half the cases, automatic compaction with no floor, checking every read
   and the log's length. A second test runs four threads on one store, each against its own map, with compactions between them. The same broken
   `set` fails it, and so does dropping the Delete records compaction must keep.
-- **Fuzzing** (`fuzz/`): `decode` on arbitrary bytes at arbitrary offsets, `open` on cut, changed and zeroed logs, `hint` on damaged hint files, and
+- **Fuzzing** (`fuzz/`): `decode` on arbitrary bytes at arbitrary offsets, `open` on cut, changed and zeroed logs, `hint` on damaged hint files,
+  `parity` on damaged segments and parity files, where `repair` may only put back bytes that were written, and
   `ops` as a coverage-guided model test on the in-memory disk.
 - **Recovery tests**: every recovery rule, the cases that must fail and leave the log byte-for-byte unchanged,
   and `repair` when the log is intact, torn, corrupt mid-file, unreadable, already repaired, unsupported or locked.
@@ -143,7 +156,8 @@ valid record found anywhere but where it was written fails. Because the header i
 can't be mistaken for a corrupted length mid-file, which would otherwise drop acknowledged records. Every write is
 one record, or one batch record around several, so damage after which no record starts is the last write torn by
 a crash, in whatever order its blocks landed. `open` saves those bytes to a side file, truncates, fsyncs and logs.
-Any other damage fails `open` with its offset, and `Store::repair` moves the bad bytes to a side file before
+Any other damage fails `open` with its offset. `Store::repair` restores what it can of each damaged sealed segment
+from its parity, into a new file it checks before renaming it in, and moves the rest to a side file before
 truncating, with zeros for any block it cannot read. A failed fsync stops all writes until a reopen instead of retrying, because on Linux a retry can
 report success for data that never reached the disk.
 

@@ -17,16 +17,18 @@ use crate::manifest::{self, NEW_MANIFEST_NAME};
 use crate::record::{HEADER_LEN, Kind};
 use crate::segment::{
     FILE_HEADER_LEN, FileHeader, Segment, active_hint_name, check_file_header, hint_name, log_name,
-    parse_active_hint_name, parse_compact_name, parse_hint_name, parse_log_name, start_file,
+    parse_active_hint_name, parse_compact_name, parse_hint_name, parse_log_name, parse_parity_name,
+    parse_restore_name, start_file,
 };
 use crate::{CorruptionReason, Error, UnsupportedReason};
 
 /// The shortest record there can be: a one-byte key and no value.
 const SHORTEST_RECORD: u64 = HEADER_LEN as u64 + 1;
 
-/// Opens every segment in `dir`, in log order, after removing hints whose
-/// segment is gone, copies a compaction left unfinished, a manifest never
-/// renamed in, and the hints of active segments, which have no trailer.
+/// Opens every segment in `dir`, in log order, after removing hints and
+/// parity whose segment is gone, copies a compaction or a restore left
+/// unfinished, a manifest never renamed in, and the hints of active
+/// segments, which have no trailer.
 /// Refuses a directory another version of tally wrote, a segment the
 /// manifest lists that is gone, and segments that overlap.
 /// A newest segment whose header a crash cut short is started again: no
@@ -59,8 +61,11 @@ pub(super) fn open_segments<F: Fs>(fs: &F, dir: &Path) -> Result<Opened<F::File>
         fs.remove(&dir.join(name))?;
     }
     for name in &names {
-        let orphan = parse_hint_name(name).is_some_and(|base| bases.binary_search(&base).is_err());
-        if orphan || parse_compact_name(name).is_some() || name == NEW_MANIFEST_NAME {
+        let gone = |base: u64| bases.binary_search(&base).is_err();
+        let orphan =
+            parse_hint_name(name).is_some_and(gone) || parse_parity_name(name).is_some_and(gone);
+        let unfinished = parse_compact_name(name).is_some() || parse_restore_name(name).is_some();
+        if orphan || unfinished || name == NEW_MANIFEST_NAME {
             fs.remove(&dir.join(name))?;
             changed = true;
         }

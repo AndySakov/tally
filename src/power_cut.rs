@@ -17,8 +17,11 @@ use crate::fs::{Fs, LogFile};
 use crate::hint;
 use crate::mem_fs::{Calls, Cut, Disk, MemFs};
 use crate::model::{self, Op, State};
+use crate::parity;
 use crate::record::{Place, Record, encode};
-use crate::segment::{FILE_HEADER_LEN, hint_name, log_name, segment_file};
+use crate::segment::{
+    FILE_HEADER_LEN, hint_name, log_name, parity_name, parse_parity_name, segment_file,
+};
 use crate::store::{LOG_FILE_NAME, Phase};
 use crate::{AutoCompact, Error, Key, Options, Repaired, SideFile, Store, Value};
 
@@ -28,8 +31,17 @@ const DIR: &str = "/db";
 /// compacts inside writes and recovery as well as when asked.
 fn options() -> Options {
     Options {
+        parity: false,
         auto_compact: AutoCompact::new(50, 0),
         segment_bytes: 64,
+    }
+}
+
+/// [`options`] with parity on, for the workload of its own that covers it.
+fn with_parity() -> Options {
+    Options {
+        parity: true,
+        ..options()
     }
 }
 
@@ -104,6 +116,22 @@ fn spill_workload() -> Vec<Op> {
         Set(5, b"five".to_vec()),
         Reopen,
         Set(6, b"six".to_vec()),
+    ]
+}
+
+/// Short, since parity adds a create, writes, an fsync and a trailer to
+/// every seal: segments sealed by writes, one cleaned by a compaction, and
+/// a reopen that writes the parity a cut left unwritten.
+fn parity_workload() -> Vec<Op> {
+    use Op::*;
+    vec![
+        Set(1, b"one".to_vec()),
+        Set(2, b"two".to_vec()),
+        Set(3, b"three".to_vec()),
+        Delete(1),
+        Compact,
+        Reopen,
+        Set(4, b"four".to_vec()),
     ]
 }
 
@@ -402,6 +430,27 @@ fn check_recovery(
     checked
 }
 
+/// Checks that every parity file in the store is exactly a fresh encode of
+/// its segment: no torn or stale parity is ever kept.
+fn check_parity(fs: &MemFs, context: &str) {
+    let dir = Path::new(DIR);
+    for base in fs
+        .list(dir)
+        .unwrap()
+        .iter()
+        .filter_map(|n| parse_parity_name(n))
+    {
+        let segment = fs
+            .open_existing(&dir.join(log_name(base)))
+            .unwrap_or_else(|_| panic!("{context}: parity of a segment that is gone"));
+        let len = segment.size().unwrap();
+        assert!(
+            fs.read(&dir.join(parity_name(base))).unwrap() == parity::encoded(&segment, base, len),
+            "{context}: the parity of the segment at {base} does not match it"
+        );
+    }
+}
+
 /// Opens the store on the disk `cut` leaves of `snapshot`, checks it
 /// recovered to one of `candidates`, and that it takes a write a reopen
 /// keeps. Returns that disk and the state it now holds.
@@ -421,6 +470,7 @@ fn recover(
         candidates.contains(&observed),
         "{context}: lost an acknowledged write\nobserved: {observed:?}\nallowed: {candidates:?}"
     );
+    check_parity(&fs, context);
 
     store
         .set(key(7), Value::try_from(&b"after"[..]).unwrap())
@@ -443,7 +493,7 @@ fn no_acknowledged_write_is_lost_to_a_power_cut_at_any_step() {
     ops.push(Op::Compact);
     let mut plans = vec![Plan::new(); ops.len()];
     plans[ops.len() - 1] = during_compaction();
-    let checked = cut_at_every_step(&ops, &plans, hint::spill_at());
+    let checked = cut_at_every_step(&ops, &plans, hint::spill_at(), options());
     assert!(checked > 50, "only {checked} disks checked");
     println!("power cut: {checked} disks checked");
 }
@@ -453,16 +503,25 @@ fn no_acknowledged_write_is_lost_to_a_power_cut_at_any_step() {
 /// after, and the rest written when the segment seals.
 #[test]
 fn no_acknowledged_write_is_lost_to_a_power_cut_at_any_step_of_a_spilled_hint() {
-    let checked = cut_at_every_step(&spill_workload(), &[], 14);
+    let checked = cut_at_every_step(&spill_workload(), &[], 14, options());
     assert!(checked > 50, "only {checked} disks checked");
     println!("power cut, spilled hints: {checked} disks checked");
+}
+
+/// With parity on: every parity file a recovered store keeps equals a
+/// fresh encode of its segment, wherever the cut lands in its writes.
+#[test]
+fn no_acknowledged_write_is_lost_to_a_power_cut_at_any_step_of_writing_parity() {
+    let checked = cut_at_every_step(&parity_workload(), &[], hint::spill_at(), with_parity());
+    assert!(checked > 50, "only {checked} disks checked");
+    println!("power cut, parity: {checked} disks checked");
 }
 
 /// Each thread takes the next step to cut at until the workload runs out:
 /// every step reruns `ops` and `plans` on a disk of its own, with stores
 /// that hold `spill_at` bytes of an active hint in memory. Returns how many
 /// disks it checked.
-fn cut_at_every_step(ops: &[Op], plans: &[Plan], spill_at: usize) -> usize {
+fn cut_at_every_step(ops: &[Op], plans: &[Plan], spill_at: usize, options: Options) -> usize {
     let planned: usize = plans.iter().map(Vec::len).sum();
     let next = AtomicU64::new(1);
     let checked = AtomicUsize::new(0);
@@ -473,7 +532,7 @@ fn cut_at_every_step(ops: &[Op], plans: &[Plan], spill_at: usize) -> usize {
                 hint::SPILL_AT.set(spill_at);
                 loop {
                     let step = next.fetch_add(1, Ordering::Relaxed);
-                    let run = cut_workload(ops, plans, None, options(), step);
+                    let run = cut_workload(ops, plans, None, options, step);
                     assert_eq!(run.writes, planned, "a write at every phase planned");
                     let Some((snapshot, candidates)) = run.cut else {
                         break;
@@ -481,7 +540,7 @@ fn cut_at_every_step(ops: &[Op], plans: &[Plan], spill_at: usize) -> usize {
                     for cut in snapshot.cuts() {
                         let context = format!("cut before step {step} {cut:?}");
                         let disks =
-                            check_recovery(&snapshot, cut, &candidates, options(), 1, &context);
+                            check_recovery(&snapshot, cut, &candidates, options, 1, &context);
                         checked.fetch_add(disks, Ordering::Relaxed);
                     }
                 }
@@ -634,6 +693,7 @@ fn random_workloads_lose_no_acknowledged_write_to_a_power_cut() {
                         .collect();
                     for (segment_bytes, dead_percent) in [(64, 50), (40, 30), (200, 50)] {
                         let options = Options {
+                            parity: false,
                             auto_compact: AutoCompact::new(dead_percent, 0),
                             segment_bytes,
                         };
@@ -754,11 +814,14 @@ fn a_power_cut_during_repair_never_loses_a_byte() {
                 assert_eq!(
                     rerun,
                     Some(Repaired {
-                        offset: 22,
-                        dropped: moved.len() as u64,
-                        side_file: Some(SideFile {
-                            path: side_path.clone(),
-                            unreadable: vec![],
+                        restored: vec![],
+                        cut: Some(crate::Cut {
+                            offset: 22,
+                            dropped: moved.len() as u64,
+                            side_file: Some(SideFile {
+                                path: side_path.clone(),
+                                unreadable: vec![],
+                            }),
                         }),
                     }),
                     "{context}"
@@ -893,6 +956,7 @@ fn what_open_reads_survives_a_power_cut() {
 fn a_hint_repair_removes_stays_removed_after_a_power_cut() {
     let dir = Path::new(DIR);
     let rolls_at_40 = Options {
+        parity: false,
         auto_compact: None,
         segment_bytes: 40,
     };
@@ -916,9 +980,12 @@ fn a_hint_repair_removes_stays_removed_after_a_power_cut() {
     assert_eq!(
         Store::repair_in(&fs, dir).unwrap(),
         Some(Repaired {
-            offset: 23,
-            dropped: 22,
-            side_file: None
+            restored: vec![],
+            cut: Some(crate::Cut {
+                offset: 23,
+                dropped: 22,
+                side_file: None
+            }),
         })
     );
 
@@ -930,5 +997,112 @@ fn a_hint_repair_removes_stays_removed_after_a_power_cut() {
             State::from([(1, b"hi".to_vec())]),
             "{cut:?}"
         );
+    }
+}
+
+/// Every file in `fs`'s store directory, with its bytes.
+fn files(fs: &MemFs) -> Vec<(String, Vec<u8>)> {
+    let dir = Path::new(DIR);
+    let mut names = fs.list(dir).unwrap();
+    names.sort();
+    names
+        .into_iter()
+        .map(|name| {
+            let bytes = fs.read(&dir.join(&name)).unwrap();
+            (name, bytes)
+        })
+        .collect()
+}
+
+/// A sealed segment with parity, one of its records zeroed: `repair`
+/// restores it, and cut at every step, every state gives back the original
+/// segment after `open` and a rerun of `repair`, and no side file.
+#[test]
+#[allow(clippy::single_range_in_vec_init)]
+fn a_power_cut_while_repair_restores_from_parity_never_loses_a_byte() {
+    let dir = Path::new(DIR);
+    let with_parity = Options {
+        parity: true,
+        auto_compact: None,
+        segment_bytes: 40,
+    };
+    let fs = MemFs::new();
+    let store = Store::open_in(fs.clone(), dir, with_parity).unwrap();
+    for (k, v) in [(1, &b"hi"[..]), (2, b"two"), (3, b"3")] {
+        store.set(key(k), Value::try_from(v).unwrap()).unwrap();
+    }
+    drop(store);
+    let sealed = dir.join(log_name(0));
+    let original = fs.read(&sealed).unwrap();
+    let mut damaged = original.clone();
+    damaged[FILE_HEADER_LEN as usize + 25..FILE_HEADER_LEN as usize + 35].fill(0);
+    let before: Vec<(String, Vec<u8>)> = files(&fs)
+        .into_iter()
+        .map(|(name, bytes)| {
+            let bytes = if dir.join(&name) == sealed {
+                damaged.clone()
+            } else {
+                bytes
+            };
+            (name, bytes)
+        })
+        .collect();
+    let setup = || {
+        let fs = MemFs::new();
+        for (name, bytes) in &before {
+            fs.put(&dir.join(name), bytes);
+        }
+        fs
+    };
+    let restored = Some(Repaired {
+        restored: vec![0..original.len() as u64 - FILE_HEADER_LEN],
+        cut: None,
+    });
+
+    let fs = setup();
+    assert_eq!(Store::repair_in(&fs, dir).unwrap(), restored);
+    assert_eq!(fs.read(&sealed).unwrap(), original);
+    let steps = fs.steps();
+    assert!(steps > 0);
+
+    for step in 1..=steps {
+        let fs = setup();
+        fs.cut_before(step);
+        Store::repair_in(&fs, dir).unwrap();
+        let snapshot = fs.snapshot().unwrap();
+        for cut in snapshot.cuts() {
+            let context = format!("repair cut before step {step} {cut:?}");
+            let fs = MemFs::after(&snapshot, cut);
+            let log = fs.read(&sealed).unwrap();
+            assert!(
+                log == damaged || log == original,
+                "{context}: the segment is neither as it was nor restored"
+            );
+            let rerun = Store::repair_in(&fs, dir).unwrap();
+            if log == damaged {
+                assert_eq!(rerun, restored, "{context}");
+            } else {
+                assert_eq!(rerun, None, "{context}");
+            }
+            assert_eq!(fs.read(&sealed).unwrap(), original, "{context}");
+            let side_files = fs
+                .list(dir)
+                .unwrap()
+                .into_iter()
+                .filter(|n| n.starts_with(LOG_FILE_NAME))
+                .count();
+            assert_eq!(side_files, 0, "{context}");
+            let store = Store::open_in(fs.clone(), dir, with_parity).unwrap();
+            assert_eq!(
+                read_state(&store),
+                State::from([
+                    (1, b"hi".to_vec()),
+                    (2, b"two".to_vec()),
+                    (3, b"3".to_vec())
+                ]),
+                "{context}"
+            );
+            check_parity(&fs, &context);
+        }
     }
 }

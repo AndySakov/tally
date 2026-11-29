@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs::TryLockError;
 use std::io::{self, ErrorKind};
 #[cfg(any(test, fuzzing))]
@@ -15,13 +16,14 @@ use crate::index::{Entry, Index};
 use crate::manifest;
 use crate::options::{AutoCompact, Options};
 use crate::record::{Fields, HEADER_LEN, Record, decode_header, decode_payload};
-use crate::segment::{Segment, active_hint_name, create, log_name};
+use crate::segment::{Segment, active_hint_name, create, log_name, parity_name};
 use crate::{Batch, CorruptionReason, Error, Key, Value};
 
 mod background;
 mod commit;
 mod compact;
 mod open;
+mod protect;
 mod repair;
 mod scan;
 
@@ -38,20 +40,45 @@ use scan::scan;
 pub(crate) const LOG_FILE_NAME: &str = "tally.log";
 pub(crate) const LOCK_FILE_NAME: &str = "tally.lock";
 
-/// What `Store::repair` took out of the log.
+/// What `Store::repair` did: the damage it restored from parity, and the
+/// damage it took out of the log. At least one of the two.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Repaired {
+    /// The log offsets rewritten from parity, in the 4 KiB blocks of their
+    /// segments' files, each checked; empty if none. A block that held its
+    /// segment's file header starts at the segment's base, so a range is
+    /// empty only for a block that held nothing but the file header.
+    pub restored: Vec<Range<u64>>,
+    /// What was moved aside or was already gone, `None` when parity
+    /// restored everything.
+    pub cut: Option<Cut>,
+}
+
+impl Repaired {
+    fn new(restored: Vec<Range<u64>>, cut: Option<Cut>) -> Repaired {
+        debug_assert!(!restored.is_empty() || cut.is_some(), "repaired nothing");
+        Repaired { restored, cut }
+    }
+}
+
+/// The damage `Store::repair` took out of the log, which parity could not
+/// restore.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Cut {
     /// Offset of the first bad record, where its segment now ends, or the
     /// base of a segment whose file header was bad, which is now empty, or
-    /// the end of a segment cut short of what its hint lists.
+    /// the end of a segment cut short of what its hint or parity lists.
     pub offset: u64,
     /// Bytes taken out of the log: everything from `offset` to the end of
     /// its segment, or the whole file of a segment whose header was bad,
-    /// plus what the hint lists past where a segment cut short now ends.
+    /// plus what the hint or parity lists past where a segment cut short
+    /// now ends.
     pub dropped: u64,
     /// Where those bytes were saved, or `None` when they were all already
-    /// gone: a segment cut short of its hint on a record boundary.
+    /// gone: a segment cut short of its hint or parity on a record
+    /// boundary.
     pub side_file: Option<SideFile>,
 }
 
@@ -88,9 +115,10 @@ pub struct Stalls {
 /// Every method takes `&self`, and a `Store` on the real file system is
 /// `Send` and `Sync`: share one between threads with an `Arc`. Reads run in
 /// parallel with each other and with writes. Writes from several threads
-/// share fsyncs (DESIGN.md, Group commit). With automatic compaction on, a
-/// thread of the store's own compacts while writes go on; dropping the
-/// store waits for a compaction it is running to finish.
+/// share fsyncs (DESIGN.md, Group commit). With automatic compaction or
+/// parity on, a thread of the store's own compacts and writes the parity of
+/// sealed segments while writes go on; dropping the store waits for a
+/// compaction it is running to finish, and stops a parity it is writing.
 ///
 /// `F` is the file system. It is always [`OsFs`] outside tally's own tests,
 /// which swap in an in-memory disk to simulate power cuts.
@@ -98,7 +126,7 @@ pub struct Store<F: Fs = OsFs> {
     inner: Arc<Inner<F>>,
 }
 
-/// What a `Store` and its compaction thread share.
+/// What a `Store` and its thread share.
 pub struct Inner<F: Fs> {
     fs: F,
     dir: PathBuf,
@@ -124,12 +152,18 @@ pub struct Inner<F: Fs> {
     active_hint: Mutex<Option<hint::Writer<F::File>>>,
     /// The `hint::spill_at` of the thread that opened the store.
     spill_at: usize,
-    /// Held by a compaction from start to end, and by `verify`.
+    /// Held by a compaction from start to end, by `verify`, and while a
+    /// segment's parity is written.
     compacting: Mutex<()>,
-    /// The compaction thread and its signals, if automatic compaction runs
-    /// on one. Without it, the leader whose group made compaction due runs
-    /// it.
+    /// The store's thread and its signals, if automatic compaction or
+    /// parity runs on one. Without it, the leader whose group made
+    /// compaction due runs it, and then writes any parity waiting.
     background: Option<Background>,
+    /// Whether sealed segments get parity (`Options::parity`).
+    parity: bool,
+    /// Sealed segments waiting for their parity, by base: the oldest is
+    /// written first.
+    unprotected: Mutex<BTreeMap<u64, Arc<Segment<F::File>>>>,
     /// Writes waiting for a leader, and the results of those done.
     queue: Mutex<Queue>,
     /// Signalled when a group of writes is done.
@@ -251,6 +285,13 @@ impl Store {
 
     /// Makes a log that `open` refuses openable again, without opening it.
     ///
+    /// First restores, from its parity, every damaged sealed segment it can
+    /// (REDUNDANCY.md, `repair`): the blocks that fail to read or their
+    /// checksums are decoded, written with the rest to a new file, checked,
+    /// and renamed over the segment. Then moves aside the first damage left,
+    /// if any, as below. Parity whose blocks are damaged while its segment
+    /// is intact is removed, for the next `open` to write again.
+    ///
     /// Returns `None` if `open` would succeed (a torn tail of the newest
     /// segment is left for `open` to truncate). On a corrupt record, saves
     /// every byte from it to the end of its segment in a side file, fsyncs
@@ -362,6 +403,17 @@ fn remove_if_present(fs: &impl Fs, path: &Path) -> io::Result<bool> {
     }
 }
 
+/// Removes the parity of the segment at `base` if it has any. Looks
+/// first, so a store that never had parity removes nothing.
+fn remove_parity(fs: &impl Fs, dir: &Path, base: u64) -> io::Result<()> {
+    let path = dir.join(parity_name(base));
+    match fs.open_existing(&path) {
+        Ok(_) => fs.remove(&path),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
 impl<F: Fs> Store<F> {
     /// Opens the store with automatic compaction run by the leader whose
     /// group of writes made it due, after that group's results go out, as
@@ -383,11 +435,12 @@ impl<F: Fs> Store<F> {
     {
         let inner = Arc::new(Inner::open(fs, dir, options, true)?);
         if let Some(background) = &inner.background {
-            let compactor = Arc::clone(&inner);
+            let store = Arc::clone(&inner);
             let thread = thread::Builder::new()
-                .name("tally-compact".into())
-                .spawn(move || compactor.compact_in_background())?;
+                .name("tally-background".into())
+                .spawn(move || store.run_in_background())?;
             background.started(thread);
+            inner.wake_protector();
         }
         Ok(Store { inner })
     }
@@ -460,11 +513,14 @@ impl<F: Fs> Store<F> {
     /// checks that they describe exactly the index in memory. `open` skips
     /// the checksums of records a hint covers (DESIGN.md, Hint file); this
     /// is the full check, on demand. Reads the whole log and holds two
-    /// sorted lists of 16 bytes per live key while it compares them. Writes
-    /// and compaction wait for it.
+    /// sorted lists of 16 bytes per live key while it compares them. Then
+    /// checks every sealed segment's parity, if it has any yet, block by
+    /// block against the segment and its own checksums. Writes and
+    /// compaction wait for it.
     ///
     /// Fails with the first bad record's error, or `IndexMismatch` at the
-    /// first offset where the log and the index disagree.
+    /// first offset where the log and the index disagree, or `Parity` at
+    /// the base of the first sealed segment whose parity is damaged.
     pub fn verify(&self) -> Result<(), Error> {
         self.inner.verify()
     }
@@ -477,13 +533,15 @@ impl<F: Fs> Store<F> {
     }
 }
 
-/// Stops the compaction thread and waits for it, after the compaction it is
-/// running stops or, once its copy has a segment's name, finishes (DESIGN.md,
-/// When it runs). Every write is durable before it returns, so this
-/// adds nothing to durability; it is so the lock is free once the store is.
+/// Stops the store's thread and waits for it, after the compaction it is
+/// running stops or, once its copy has a segment's name, finishes, and
+/// partway through the parity it is writing, which the next `open` removes
+/// and writes again (DESIGN.md, When it runs). Every write is durable before
+/// it returns, so this adds nothing to durability; it is so the lock is free
+/// once the store is.
 impl<F: Fs> Drop for Store<F> {
     fn drop(&mut self) {
-        self.inner.stop_compactor();
+        self.inner.stop_background();
     }
 }
 
@@ -520,6 +578,7 @@ impl<F: Fs> Inner<F> {
         segments.last().expect("one was just made").file.sync()?;
         fs.sync_dir(dir)?;
         fs.sync_dir(parent)?;
+        let unprotected = protect::check_parities(&fs, dir, &segments)?;
         let spill_at = hint::spill_at();
         let (index, active_hint) = load(&fs, dir, &mut segments, spill_at)?;
         if !listed {
@@ -539,7 +598,10 @@ impl<F: Fs> Inner<F> {
             active_hint: Mutex::new(active_hint),
             spill_at,
             compacting: Mutex::new(()),
-            background: (background && options.auto_compact.is_some()).then(Background::default),
+            background: (background && (options.auto_compact.is_some() || options.parity))
+                .then(Background::default),
+            parity: options.parity,
+            unprotected: Mutex::default(),
             queue: Mutex::default(),
             committed: Condvar::new(),
             arrived: Condvar::new(),
@@ -550,6 +612,14 @@ impl<F: Fs> Inner<F> {
             #[cfg(test)]
             between: std::sync::OnceLock::new(),
         };
+        if options.parity {
+            let mut queue = hold(&store.unprotected);
+            for segment in store.segments().iter() {
+                if unprotected.contains(&segment.base) {
+                    queue.insert(segment.base, Arc::clone(segment));
+                }
+            }
+        }
         let compacting = store.compacting();
         store.count_dead(&store.writer());
         if let Err(err) = store.compact_if_due(&compacting)
@@ -558,6 +628,9 @@ impl<F: Fs> Inner<F> {
             return Err(err);
         }
         drop(compacting);
+        if store.background.is_none() {
+            store.protect_pending();
+        }
         Ok(store)
     }
 
@@ -723,10 +796,12 @@ impl<F: Fs> Inner<F> {
             });
         match first_difference {
             Some(offset) => Err(mismatch(offset)),
-            None => Ok(()),
+            None => self.verify_parity(),
         }
     }
 }
 
+#[cfg(test)]
+mod parity_tests;
 #[cfg(test)]
 mod tests;

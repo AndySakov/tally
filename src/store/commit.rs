@@ -148,7 +148,7 @@ impl<F: Fs> Inner<F> {
     pub(super) fn roll(&self, writing: &Writing, base: u64) -> Result<(), Error> {
         self.writable()?;
         let segments = self.segments();
-        let sealed = segments.last().expect("there is always a segment");
+        let sealed = Arc::clone(segments.last().expect("there is always a segment"));
         let path = self.dir.join(log_name(base));
         let segment = match create(&self.fs, &path, base) {
             Ok(segment) => segment,
@@ -178,7 +178,7 @@ impl<F: Fs> Inner<F> {
         }
         // Last: a hint is best effort, and must not take the space the
         // manifest needs.
-        self.seal(writing, sealed);
+        self.seal(writing, &sealed);
         self.replace_segments(writing, next);
         *hold(&self.active_hint) = Some(hint::Writer::unfiled(self.spill_at));
         Ok(())
@@ -187,11 +187,13 @@ impl<F: Fs> Inner<F> {
     /// What happens to `sealed`, the active segment until now, when it takes
     /// no more writes, because a write starts the next segment or a
     /// compaction's copy goes after it: its hint gets its trailer and its
-    /// own name. Every record the hint lists was fsynced
+    /// own name, and it is queued for its parity, which the store's thread
+    /// writes. Every record the hint lists was fsynced
     /// before its entry was added. Not fsynced: a hint that doesn't land
     /// whole fails its checks, and `open` reads the segment instead. A
     /// failure is logged and leaves no hint.
-    pub(super) fn seal(&self, _: &Writing, sealed: &Segment<F::File>) {
+    pub(super) fn seal(&self, writing: &Writing, sealed: &Arc<Segment<F::File>>) {
+        self.queue_parity(writing, sealed);
         let Some(mut writer) = hold(&self.active_hint).take() else {
             return;
         };

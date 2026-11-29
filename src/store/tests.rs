@@ -446,11 +446,14 @@ fn repair_moves_the_corrupt_record_and_everything_after_it_to_a_side_file() {
     assert_eq!(
         Store::repair(tmp.path()).unwrap(),
         Some(Repaired {
-            offset: 22,
-            dropped: 41,
-            side_file: Some(SideFile {
-                path: side_file(tmp.path(), 22),
-                unreadable: vec![],
+            restored: vec![],
+            cut: Some(crate::Cut {
+                offset: 22,
+                dropped: 41,
+                side_file: Some(SideFile {
+                    path: side_file(tmp.path(), 22),
+                    unreadable: vec![],
+                }),
             }),
         })
     );
@@ -487,11 +490,14 @@ fn repair_rewrites_a_side_file_a_crashed_repair_left() {
         assert_eq!(
             Store::repair(tmp.path()).unwrap(),
             Some(Repaired {
-                offset: 22,
-                dropped: 41,
-                side_file: Some(SideFile {
-                    path: side_file(tmp.path(), 22),
-                    unreadable: vec![],
+                restored: vec![],
+                cut: Some(crate::Cut {
+                    offset: 22,
+                    dropped: 41,
+                    side_file: Some(SideFile {
+                        path: side_file(tmp.path(), 22),
+                        unreadable: vec![],
+                    }),
                 }),
             }),
             "side file left with {} bytes",
@@ -979,6 +985,7 @@ fn verify_finds_a_log_cut_short_behind_the_stores_back() {
 
 fn segmented(segment_bytes: u64) -> Options {
     Options {
+        parity: false,
         auto_compact: None,
         segment_bytes,
     }
@@ -1085,6 +1092,7 @@ fn a_copy_of_carried_deletes_is_not_cleaned_again_while_they_are_needed() {
 
     // 457 of 1,498 bytes are dead, 210 of them the copied Deletes.
     let options = Options {
+        parity: false,
         auto_compact: AutoCompact::new(25, 0),
         segment_bytes: 1,
     };
@@ -1279,6 +1287,7 @@ fn automatic_compaction_cleans_the_deadest_segments_until_it_is_not_due() {
 fn automatic_compaction_leaves_segments_without_dead_bytes() {
     let tmp = tempfile::tempdir().unwrap();
     let options = Options {
+        parity: false,
         auto_compact: AutoCompact::new(50, 0),
         segment_bytes: 1,
     };
@@ -1314,7 +1323,7 @@ fn a_sealed_segment_cut_short_is_corruption_that_repair_moves() {
         })
     ));
 
-    let repaired = Store::repair(tmp.path()).unwrap().unwrap();
+    let repaired = Store::repair(tmp.path()).unwrap().unwrap().cut.unwrap();
     assert_eq!((repaired.offset, repaired.dropped), (21, 21));
     let store = Store::open_with(tmp.path(), segmented(1)).unwrap();
     assert_eq!(read(&store, b"b"), None);
@@ -1603,11 +1612,14 @@ fn a_damaged_segment_header_is_corruption_that_repair_moves_aside() {
     assert_eq!(
         Store::repair(tmp.path()).unwrap(),
         Some(Repaired {
-            offset: 0,
-            dropped: 17 + 22,
-            side_file: Some(SideFile {
-                path: side_file.clone(),
-                unreadable: vec![],
+            restored: vec![],
+            cut: Some(crate::Cut {
+                offset: 0,
+                dropped: 17 + 22,
+                side_file: Some(SideFile {
+                    path: side_file.clone(),
+                    unreadable: vec![],
+                }),
             }),
         })
     );
@@ -1647,7 +1659,7 @@ fn a_sealed_segment_whose_header_was_cut_short_is_corruption() {
         })
     ));
 
-    let repaired = Store::repair(tmp.path()).unwrap().unwrap();
+    let repaired = Store::repair(tmp.path()).unwrap().unwrap().cut.unwrap();
     assert_eq!((repaired.offset, repaired.dropped), (21, 9));
     assert_eq!(segment_bases(tmp.path()), [0, 21, 42, 62]);
     let store = Store::open_with(tmp.path(), segmented(1)).unwrap();
@@ -1810,7 +1822,7 @@ fn corruption_inside_a_batch_is_reported_and_repaired_at_the_batch() {
         })
     ));
 
-    let repaired = Store::repair(tmp.path()).unwrap().unwrap();
+    let repaired = Store::repair(tmp.path()).unwrap().unwrap().cut.unwrap();
     assert_eq!((repaired.offset, repaired.dropped), (21, 68 + 21));
     let store = Store::open(tmp.path()).unwrap();
     assert_eq!(store.get(&key(b"a")).unwrap(), None);
@@ -2181,7 +2193,7 @@ fn repair_removes_the_hint_before_truncating() {
     drop(store);
     write_log_at(tmp.path(), 41, b"X");
 
-    let repaired = Store::repair(tmp.path()).unwrap().unwrap();
+    let repaired = Store::repair(tmp.path()).unwrap().unwrap().cut.unwrap();
     assert_eq!((repaired.offset, repaired.dropped), (65, 21 + 21));
     assert!(!hint_path(tmp.path()).exists());
     let store = Store::open(tmp.path()).unwrap();
@@ -2607,6 +2619,7 @@ fn a_compaction_that_fails_after_writing_copies_leaves_no_trace() {
 
 fn auto(dead_percent: u8, min_log_bytes: u64) -> Options {
     Options {
+        parity: false,
         auto_compact: AutoCompact::new(dead_percent, min_log_bytes),
         ..Options::default()
     }
@@ -2666,6 +2679,7 @@ fn a_log_below_the_minimum_size_is_not_compacted() {
 fn without_auto_compact_the_log_only_grows() {
     let tmp = tempfile::tempdir().unwrap();
     let options = Options {
+        parity: false,
         auto_compact: None,
         ..Options::default()
     };
@@ -2685,6 +2699,7 @@ fn open_compacts_a_log_that_is_due() {
     let store = Store::open_with(
         tmp.path(),
         Options {
+            parity: false,
             auto_compact: None,
             ..Options::default()
         },
@@ -2708,6 +2723,7 @@ fn open_counts_the_dead_bytes_already_in_the_log() {
     let store = Store::open_with(
         tmp.path(),
         Options {
+            parity: false,
             auto_compact: None,
             ..Options::default()
         },
@@ -2903,12 +2919,14 @@ fn a_failed_directory_fsync_when_starting_a_segment_poisons_the_store() {
 fn an_open_whose_compaction_poisons_the_store_fails() {
     let fs = MemFs::new();
     let options = Options {
+        parity: false,
         auto_compact: AutoCompact::new(50, 0),
         segment_bytes: 1 << 20,
     };
     let store = open_on(
         &fs,
         Options {
+            parity: false,
             auto_compact: None,
             ..options
         },
@@ -4268,6 +4286,7 @@ fn a_segment_start_whose_file_stays_poisons_the_store() {
 fn a_leader_past_the_slow_threshold_sleeps_before_writing() {
     let tmp = tempfile::tempdir().unwrap();
     let options = Options {
+        parity: false,
         auto_compact: AutoCompact::new(50, 0).and_then(|a| a.with_stalls(50, 60)),
         ..Options::default()
     };
@@ -4524,14 +4543,17 @@ fn repair_moves_an_unreadable_sector_aside_as_zeros() {
     assert_eq!(
         Store::repair_in(&fs, dir).unwrap(),
         Some(Repaired {
-            offset: 21,
-            dropped: 5020,
-            side_file: Some(SideFile {
-                path: dir.join("tally.log.corrupt-21"),
-                unreadable: vec![Range {
-                    start: 0,
-                    end: 4079
-                }],
+            restored: vec![],
+            cut: Some(crate::Cut {
+                offset: 21,
+                dropped: 5020,
+                side_file: Some(SideFile {
+                    path: dir.join("tally.log.corrupt-21"),
+                    unreadable: vec![Range {
+                        start: 0,
+                        end: 4079
+                    }],
+                }),
             }),
         })
     );
@@ -4575,14 +4597,17 @@ fn repair_an_unreadable_header(
     assert_eq!(
         Store::repair_in(&fs, dir).unwrap(),
         Some(Repaired {
-            offset: base,
-            dropped: side_bytes.len() as u64,
-            side_file: Some(SideFile {
-                path: side_file.clone(),
-                unreadable: vec![Range {
-                    start: 0,
-                    end: unreadable
-                }],
+            restored: vec![],
+            cut: Some(crate::Cut {
+                offset: base,
+                dropped: side_bytes.len() as u64,
+                side_file: Some(SideFile {
+                    path: side_file.clone(),
+                    unreadable: vec![Range {
+                        start: 0,
+                        end: unreadable
+                    }],
+                }),
             }),
         })
     );
@@ -4624,7 +4649,7 @@ fn repair_over_an_unreadable_sector_rewrites_only_zeros_where_it_failed() {
     assert_eq!(
         Store::repair_in(&fs, dir)
             .unwrap()
-            .map(|r| r.side_file.unwrap().unreadable),
+            .map(|r| r.cut.unwrap().side_file.unwrap().unreadable),
         Some(vec![Range {
             start: 0,
             end: 4079
@@ -4678,7 +4703,7 @@ fn repair_moves_an_unreadable_sector_aside_from_the_record_or_batch_it_falls_in(
         );
         fs.fail_reads(&path, FILE_HEADER_LEN + bad..FILE_HEADER_LEN + bad + 1);
 
-        let repaired = Store::repair_in(&fs, dir).unwrap().unwrap();
+        let repaired = Store::repair_in(&fs, dir).unwrap().unwrap().cut.unwrap();
 
         assert_eq!(
             (
@@ -4717,7 +4742,7 @@ fn repair_cuts_at_the_record_holding_a_sector_whose_whole_read_fails() {
     );
     fs.fail_whole_reads(&path, FILE_HEADER_LEN + 10000..FILE_HEADER_LEN + 10001);
 
-    let repaired = Store::repair_in(&fs, dir).unwrap().unwrap();
+    let repaired = Store::repair_in(&fs, dir).unwrap().unwrap().cut.unwrap();
 
     assert_eq!(
         (
@@ -4758,7 +4783,7 @@ fn repair_keeps_a_small_record_that_ends_right_before_a_block_whose_whole_read_f
     );
     fs.fail_whole_reads(&path, 12288..16384);
 
-    let repaired = Store::repair_in(&fs, dir).unwrap().unwrap();
+    let repaired = Store::repair_in(&fs, dir).unwrap().unwrap().cut.unwrap();
 
     assert_eq!(
         (
@@ -4804,6 +4829,7 @@ fn carried_rewrites(dead_percent: u8, n: usize) -> usize {
         .unwrap();
     drop(store);
     let options = Options {
+        parity: false,
         auto_compact: AutoCompact::new(dead_percent, 0),
         segment_bytes: 1,
     };
@@ -4888,9 +4914,12 @@ fn repair_removes_the_hint_of_a_segment_cut_short_of_it_and_keeps_every_other_re
     assert_eq!(
         Store::repair_in(&fs, dir).unwrap(),
         Some(Repaired {
-            offset: 21,
-            dropped: 21,
-            side_file: None
+            restored: vec![],
+            cut: Some(crate::Cut {
+                offset: 21,
+                dropped: 21,
+                side_file: None
+            }),
         })
     );
     assert_eq!(fs.read(&dir.join(hint_name(0))), None);
@@ -4945,11 +4974,14 @@ fn one_repair_of_a_segment_cut_short_of_its_hint_inside_a_record_lets_open_succe
     assert_eq!(
         Store::repair_in(&fs, dir).unwrap(),
         Some(Repaired {
-            offset: 21,
-            dropped: 21,
-            side_file: Some(SideFile {
-                path: dir.join("tally.log.corrupt-21"),
-                unreadable: vec![],
+            restored: vec![],
+            cut: Some(crate::Cut {
+                offset: 21,
+                dropped: 21,
+                side_file: Some(SideFile {
+                    path: dir.join("tally.log.corrupt-21"),
+                    unreadable: vec![],
+                }),
             }),
         })
     );

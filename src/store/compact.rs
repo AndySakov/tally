@@ -9,7 +9,7 @@ use std::sync::atomic::Ordering;
 #[cfg(test)]
 use super::Phase;
 use super::{
-    Compacting, Inner, Reserved, Segments, remove_if_present,
+    Compacting, Inner, Reserved, Segments, remove_if_present, remove_parity,
     scan::{Scanned, scan_into},
     segment_of,
 };
@@ -132,6 +132,9 @@ impl<F: Fs> Inner<F> {
         });
         drop(compacting);
         self.wake_stalled();
+        if self.background.is_none() {
+            self.protect_pending();
+        }
         cleaned.map(|_| ())
     }
 
@@ -273,9 +276,10 @@ impl<F: Fs> Inner<F> {
                 return Err(self.poison(err));
             }
             // A write since `choose` started a segment past the copies, and
-            // its roll sealed the last. Without one, the copy takes the
-            // writes from the last, which seals here, unless it goes: an
-            // empty one the copy replaces, or one it cleans.
+            // its roll sealed the last, so the copy is sealed and waits for
+            // its parity. Without one, the copy takes the writes from the
+            // last, which seals here, unless it goes: an empty one the copy
+            // replaces, or one it cleans.
             if at + 1 == next.len() {
                 let active = self.active();
                 if active.base == base || chosen.contains(&active.base) {
@@ -283,6 +287,8 @@ impl<F: Fs> Inner<F> {
                 } else {
                     self.seal(&writing, &active);
                 }
+            } else {
+                self.queue_parity(&writing, &output);
             }
             self.replace_segments(&writing, next);
             self.segments()
@@ -372,6 +378,7 @@ impl<F: Fs> Inner<F> {
         for (i, &base) in chosen.iter().enumerate() {
             writable()?;
             let removed = remove_if_present(&self.fs, &self.dir.join(hint_name(base)))
+                .and_then(|_| remove_parity(&self.fs, &self.dir, base))
                 .and_then(|_| self.fs.remove(&self.dir.join(log_name(base))));
             if let Err(err) = removed {
                 // Still there, so listed again, for a later compaction.

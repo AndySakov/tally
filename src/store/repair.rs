@@ -5,7 +5,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use super::{
-    LOCK_FILE_NAME, LOG_FILE_NAME, Repaired, SideFile, Store, lock,
+    Cut, LOCK_FILE_NAME, LOG_FILE_NAME, Repaired, SideFile, Store, lock,
     open::{NotOpened, open_segments},
     remove_if_present,
     scan::{Scanned, scan, scan_into},
@@ -13,8 +13,12 @@ use super::{
 use crate::fs::{Fs, LogFile};
 use crate::hint;
 use crate::index::Index;
+use crate::parity;
 use crate::record::IndexOp;
-use crate::segment::{FILE_HEADER_LEN, Segment, compact_name, create, hint_name, log_name};
+use crate::segment::{
+    FILE_HEADER_LEN, FileHeader, Segment, check_file_header, compact_name, create, hint_name,
+    log_name, parity_name, restore_name,
+};
 use crate::{CorruptionReason, Error};
 
 /// The blocks of a segment's file `repair` reads, and fills with zeros if
@@ -170,9 +174,10 @@ fn corrupt_name(dir: &Path, offset: u64) -> PathBuf {
 }
 
 /// Copies the `bytes` of `file`, the first at `file_offset` in its file, to
-/// `side_file`, fsyncs it, removes the hint of the segment at `base`, and fsyncs the
-/// directory, so the bytes are durable outside the log before they leave
-/// it. Returns where in `side_file` the bytes that failed to read are,
+/// `side_file`, fsyncs it, removes the hint and the parity of the segment
+/// at `base`, and fsyncs the directory, so the bytes are durable outside the
+/// log before they leave it, and no parity describes the segment once it
+/// changes. Returns where in `side_file` the bytes that failed to read are,
 /// as zeros.
 fn move_aside<F: Fs>(
     fs: &F,
@@ -197,6 +202,7 @@ fn move_aside<F: Fs>(
     let unreadable = copy_readable(file, &bytes, file_offset, &side)?;
     side.sync()?;
     remove_if_present(fs, &dir.join(hint_name(base)))?;
+    remove_if_present(fs, &dir.join(parity_name(base)))?;
     fs.sync_dir(dir)?;
     Ok(unreadable)
 }
@@ -205,7 +211,7 @@ fn move_aside<F: Fs>(
 /// or is cut short in a sealed segment: none of its records can be trusted
 /// at the offsets they claim. The whole file, header included, goes to the
 /// side file, and an empty segment is renamed into its place.
-fn repair_file_header<F: Fs>(fs: &F, dir: &Path, base: u64) -> Result<Repaired, Error> {
+fn repair_file_header<F: Fs>(fs: &F, dir: &Path, base: u64) -> Result<Cut, Error> {
     let path = dir.join(log_name(base));
     let file = fs.open_existing(&path)?;
     let len = file.size()?;
@@ -222,7 +228,7 @@ fn repair_file_header<F: Fs>(fs: &F, dir: &Path, base: u64) -> Result<Repaired, 
     create(fs, &empty, base)?;
     fs.rename(&empty, &path)?;
     fs.sync_dir(dir)?;
-    Ok(Repaired {
+    Ok(Cut {
         offset: base,
         dropped: len,
         side_file: Some(SideFile {
@@ -232,36 +238,189 @@ fn repair_file_header<F: Fs>(fs: &F, dir: &Path, base: u64) -> Result<Repaired, 
     })
 }
 
+/// What parity did for one segment.
+#[derive(Default)]
+struct Protected {
+    /// The log offsets restored.
+    restored: Vec<Range<u64>>,
+    /// The bytes its parity says the segment's file had past where it now
+    /// ends, if parity could not give them back.
+    lost: u64,
+}
+
+/// Restores what it can of the segment at `base` from its parity, if it
+/// has parity that can be used: every block that fails to read, lies past
+/// the file's end or fails its CRC32C, in a row that has no more such
+/// blocks than parity blocks. The result is written to a new file and
+/// fsynced, and replaces the segment only once its records check over
+/// every restored block, and, if every block was restored, its CRC-64 is
+/// the file's: bytes that have not been checked are never put in place.
+/// Parity with damaged blocks of its own is removed if the segment is
+/// then intact, for `open` to write again.
+fn restore_from_parity<F: Fs>(fs: &F, dir: &Path, base: u64) -> Result<Protected, Error> {
+    let path = dir.join(log_name(base));
+    let parity_path = dir.join(parity_name(base));
+    let file = fs.open_existing(&path)?;
+    let size = file.size()?;
+    let parity = match fs.open_existing(&parity_path) {
+        Ok(parity) => parity,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Protected::default()),
+        Err(err) => return Err(err.into()),
+    };
+    // Parity `open` would remove: it can't say what the segment was.
+    let Ok(parity) = parity::read(parity, base) else {
+        return Ok(Protected::default());
+    };
+    let file_len = parity.shape.file_len;
+    if file_len < size {
+        return Ok(Protected::default());
+    }
+    let lost = file_len - size;
+    let found = parity.restore(&file);
+    if found.blocks.is_empty() {
+        if !found.damaged_data && found.damaged_parity {
+            log::warn!(
+                "removed the damaged parity of the segment at {base}; the next open writes it"
+            );
+            fs.remove(&parity_path)?;
+            fs.sync_dir(dir)?;
+        }
+        return Ok(Protected {
+            restored: Vec::new(),
+            lost,
+        });
+    }
+    let restore_path = dir.join(restore_name(base));
+    let restored_file = fs.open_or_create(&restore_path)?;
+    restored_file.set_len(0)?;
+    let written = parity.write_restored(&file, &found.blocks, &restored_file)?;
+    if written == parity::Written::Unreadable {
+        log::warn!(
+            "a block of the segment at {base} fails to read and its parity cannot restore it; moving the damage aside instead"
+        );
+        fs.remove(&restore_path)?;
+        return Ok(Protected {
+            restored: Vec::new(),
+            lost,
+        });
+    }
+    restored_file.sync()?;
+    let ranges = parity::block_ranges(found.blocks.keys().copied(), file_len);
+    let whole = written == parity::Written::Exact;
+    if !(whole || found.lost) || !checks(restored_file, base, file_len, &ranges)? {
+        log::warn!(
+            "the blocks restored for the segment at {base} from its parity do not check; moving the damage aside instead"
+        );
+        fs.remove(&restore_path)?;
+        return Ok(Protected {
+            restored: Vec::new(),
+            lost,
+        });
+    }
+    fs.rename(&restore_path, &path)?;
+    if found.damaged_parity && !found.lost {
+        fs.remove(&parity_path)?;
+    }
+    fs.sync_dir(dir)?;
+    log::warn!(
+        "restored {} blocks of the segment at {base} from its parity",
+        found.blocks.len()
+    );
+    let in_log = |at: u64| base + at.max(FILE_HEADER_LEN) - FILE_HEADER_LEN;
+    Ok(Protected {
+        restored: ranges
+            .iter()
+            .map(|r| in_log(r.start)..in_log(r.end))
+            .collect(),
+        lost: 0,
+    })
+}
+
+/// Whether `file`, a segment file at `base` of `file_len` bytes, has a
+/// valid file header and records that check from its start to past the
+/// end of every one of `ranges`, in file offsets.
+fn checks(
+    file: impl LogFile,
+    base: u64,
+    file_len: u64,
+    ranges: &[Range<u64>],
+) -> Result<bool, Error> {
+    if check_file_header(&file, base)? != FileHeader::Valid {
+        return Ok(false);
+    }
+    let segment = Segment::new(base, file, file_len - FILE_HEADER_LEN);
+    let checked_to = match scan_into(
+        &segment,
+        base,
+        segment.end(),
+        1 << 20,
+        &mut |_, _| {},
+        &mut |_| Ok(()),
+    ) {
+        Ok(()) => file_len,
+        Err(Error::Corruption { offset, .. } | Error::Unsupported { offset, .. }) => {
+            offset - base + FILE_HEADER_LEN
+        }
+        Err(_) => return Ok(false),
+    };
+    Ok(ranges.iter().all(|r| r.end <= checked_to))
+}
+
+/// The segment at `base` as its file is now.
+fn reopen<F: Fs>(fs: &F, dir: &Path, base: u64) -> Result<Segment<F::File>, Error> {
+    let file = fs.open_existing(&dir.join(log_name(base)))?;
+    let len = file.size()? - FILE_HEADER_LEN;
+    Ok(Segment::new(base, file, len))
+}
+
 impl<F: Fs> Store<F> {
     pub(crate) fn repair_in(fs: &F, dir: &Path) -> Result<Option<Repaired>, Error> {
         let _lock = fs.open_or_create(&dir.join(LOCK_FILE_NAME))?;
         lock(&_lock)?;
-        let segments = match open_segments(fs, dir) {
-            Err(
-                NotOpened::Failed(Error::Corruption {
-                    offset: base,
-                    reason: CorruptionReason::SegmentHeader | CorruptionReason::CutShort,
-                })
-                | NotOpened::UnreadableHeader(base, _),
-            ) => return repair_file_header(fs, dir, base).map(Some),
-            opened => opened?.segments,
+        let mut restored = Vec::new();
+        let segments = loop {
+            match open_segments(fs, dir) {
+                Err(
+                    NotOpened::Failed(Error::Corruption {
+                        offset: base,
+                        reason: CorruptionReason::SegmentHeader | CorruptionReason::CutShort,
+                    })
+                    | NotOpened::UnreadableHeader(base, _),
+                ) => {
+                    let protected = restore_from_parity(fs, dir, base)?;
+                    if protected.restored.is_empty() {
+                        let cut = repair_file_header(fs, dir, base)?;
+                        return Ok(Some(Repaired::new(restored, Some(cut))));
+                    }
+                    restored.extend(protected.restored);
+                }
+                opened => break opened?.segments,
+            }
         };
         let mut index = Index::new();
         let mut bad = None;
-        for (i, segment) in segments.iter().enumerate() {
-            let lost = lost_past_hint(fs, dir, segment)?;
-            if lost.is_some() {
-                remove_if_present(fs, &dir.join(hint_name(segment.base)))?;
-                fs.sync_dir(dir)?;
+        let newest = segments.len() - 1;
+        for (i, segment) in segments.into_iter().enumerate() {
+            let protected = restore_from_parity(fs, dir, segment.base)?;
+            let segment = if protected.restored.is_empty() {
+                segment
+            } else {
+                restored.extend(protected.restored);
+                reopen(fs, dir, segment.base)?
+            };
+            if bad.is_some() {
+                continue;
             }
-            let newest = i + 1 == segments.len();
+            let lost = lost_past_hint(fs, dir, &segment)?
+                .unwrap_or(0)
+                .max(protected.lost);
             let mut reading = Reading::from(segment.base);
             let damage = match scan(
-                segment,
+                &segment,
                 &mut index,
                 segment.base,
                 segment.end(),
-                newest,
+                i == newest,
                 &mut |scanned| {
                     reading.saw(&scanned);
                     Ok(())
@@ -270,57 +429,73 @@ impl<F: Fs> Store<F> {
                 Ok(_) => None,
                 Err(Error::Corruption { offset, .. }) => Some(offset),
                 Err(Error::Io(_)) => {
-                    damage_after_a_failed_read(segment, reading.at, segment.end())?
+                    damage_after_a_failed_read(&segment, reading.at, segment.end())?
                 }
                 Err(err) => return Err(err),
             };
-            if let Some(offset) = damage {
-                bad = Some((segment, offset, lost.unwrap_or(0)));
-                break;
+            if damage.is_some() || lost > 0 {
+                bad = Some((segment, damage, lost));
             }
-            if let Some(lost) = lost {
-                return Ok(Some(Repaired {
+        }
+        let cut = match bad {
+            None => None,
+            Some((segment, None, lost)) => {
+                remove_if_present(fs, &dir.join(hint_name(segment.base)))?;
+                remove_if_present(fs, &dir.join(parity_name(segment.base)))?;
+                fs.sync_dir(dir)?;
+                Some(Cut {
                     offset: segment.end(),
                     dropped: lost,
                     side_file: None,
-                }));
+                })
             }
-        }
-        let Some((segment, offset, lost)) = bad else {
-            return Ok(None);
+            Some((segment, Some(offset), lost)) => Some(cut_at(fs, dir, &segment, offset, lost)?),
         };
-        let len = segment.end();
-        let side_file = corrupt_name(dir, offset);
-        let unreadable = move_aside(
-            fs,
-            dir,
-            &side_file,
-            segment,
-            offset..len,
-            offset - segment.base + FILE_HEADER_LEN,
-            segment.base,
-        )?;
-        if !unreadable.is_empty() {
-            let in_log: Vec<_> = unreadable
-                .iter()
-                .map(|r| offset + r.start..offset + r.end)
-                .collect();
-            log::warn!(
-                "repair could not read log offsets {in_log:?}: saved them as zeros in {}",
-                side_file.display()
-            );
-        }
-        segment.set_len(offset)?;
-        segment.sync()?;
-        Ok(Some(Repaired {
-            offset,
-            dropped: len - offset + lost,
-            side_file: Some(SideFile {
-                path: side_file,
-                unreadable,
-            }),
-        }))
+        Ok((!restored.is_empty() || cut.is_some()).then(|| Repaired::new(restored, cut)))
     }
+}
+
+/// Moves the bytes of `segment` from the bad record at `offset` to its end
+/// to a side file, then truncates it there. `lost` bytes its hint or parity
+/// listed past its end were already gone.
+fn cut_at<F: Fs>(
+    fs: &F,
+    dir: &Path,
+    segment: &Segment<F::File>,
+    offset: u64,
+    lost: u64,
+) -> Result<Cut, Error> {
+    let len = segment.end();
+    let side_file = corrupt_name(dir, offset);
+    let unreadable = move_aside(
+        fs,
+        dir,
+        &side_file,
+        segment,
+        offset..len,
+        offset - segment.base + FILE_HEADER_LEN,
+        segment.base,
+    )?;
+    if !unreadable.is_empty() {
+        let in_log: Vec<_> = unreadable
+            .iter()
+            .map(|r| offset + r.start..offset + r.end)
+            .collect();
+        log::warn!(
+            "repair could not read log offsets {in_log:?}: saved them as zeros in {}",
+            side_file.display()
+        );
+    }
+    segment.set_len(offset)?;
+    segment.sync()?;
+    Ok(Cut {
+        offset,
+        dropped: len - offset + lost,
+        side_file: Some(SideFile {
+            path: side_file,
+            unreadable,
+        }),
+    })
 }
 
 /// The bytes past `segment`'s end that its hint lists, if a hint whose
