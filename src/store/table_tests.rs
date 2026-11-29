@@ -945,3 +945,52 @@ fn a_create_between_a_compactions_copy_and_its_repoint_takes_the_next_id() {
         store.verify().unwrap();
     }
 }
+
+#[test]
+fn a_named_tables_keys_read_back_through_a_hint() {
+    let fs = MemFs::new();
+    let store = open_with(&fs, small());
+    let a = store.table("a").unwrap();
+    a.set(key(b"k1"), value(&[1; 40])).unwrap();
+    a.set(key(b"k2"), value(&[2; 40])).unwrap();
+    store.set(key(b"z"), value(b"0")).unwrap();
+    let bases: Vec<u64> = store.segments().iter().map(|s| s.base).collect();
+    assert_eq!(bases, [0, 83, 207]);
+    drop(store);
+    let read = || fs.bytes_read(&Path::new("/db").join(log_name(83)));
+    let before = read();
+    let store = open_with(&fs, small());
+    // The segment's header: its hint holds the rest.
+    assert_eq!(read() - before, 17);
+    let a = store.table("a").unwrap();
+    assert_eq!(keys(a.iter()), [b"k1".to_vec(), b"k2".to_vec()]);
+    assert_eq!(get(&a, b"k2"), Some(vec![2; 40]));
+    assert_eq!(keys(store.iter()), [b"z".to_vec()]);
+    store.verify().unwrap();
+}
+
+/// Table 0's `[3, k]` and table 3's `k` have the same bytes on disk.
+#[test]
+fn a_carried_delete_is_of_its_own_table() {
+    let fs = MemFs::new();
+    let store = open_with(&fs, small());
+    let a = store.table("a").unwrap();
+    assert_eq!(a.id(), 3);
+    store.set(key(&[3, b'k']), value(&[0; 45])).unwrap();
+    a.set(key(b"k"), value(&[1; 44])).unwrap();
+    a.delete(key(b"k")).unwrap();
+    let deleted_in = store.active().base;
+    store.set(key(b"y"), value(&[0; 45])).unwrap();
+    store.set(key(b"z"), value(b"0")).unwrap();
+    clean_only(&store, deleted_in);
+    // `y`, and `a`'s Delete: the Set it hides is in a kept segment.
+    assert_eq!(store.segments().last().unwrap().len(), 65 + 21);
+    drop(store);
+    let store = open_with(&fs, small());
+    assert_eq!(get(&store.table("a").unwrap(), b"k"), None);
+    assert_eq!(
+        store.get(&key(&[3, b'k'])).unwrap().unwrap().as_bytes(),
+        [0; 45]
+    );
+    store.verify().unwrap();
+}

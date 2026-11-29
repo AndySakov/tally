@@ -6,6 +6,7 @@ use super::commit::{Did, Write};
 use super::transaction::{ExtractIf, Transaction, TxIter};
 use super::{Inner, Iter, Snapshot};
 use crate::fs::{Fs, OsFs};
+use crate::index::Tree;
 use crate::{Error, Key, Value};
 
 /// A named table of a store, from [`Store::table`](crate::Store::table):
@@ -237,11 +238,24 @@ impl<F: Fs> Inner<F> {
             unreachable!("a drop drops");
         };
         if let Some(tree) = dropped {
-            let segments = self.segments();
-            tree.for_each(|_, entry| self.died(&segments, entry.offset, entry.record_len()));
-            self.after_group();
+            self.count_dropped(&tree);
         }
         Ok(())
+    }
+
+    /// Counts every record a dropped table's `tree` pointed at as dead,
+    /// then wakes compaction if that makes it due.
+    pub(crate) fn count_dropped(&self, tree: &Tree) {
+        let segments = self.segments();
+        tree.for_each(|_, entry| self.died(&segments, entry.offset, entry.record_len()));
+        self.after_group();
+    }
+
+    /// A handle to the table with id `id`, for a test to read a snapshot
+    /// of a table it holds no handle to.
+    #[cfg(any(test, fuzzing))]
+    pub(crate) fn table_with_id(&self, id: u32) -> Table<'_, F> {
+        Table { store: self, id }
     }
 
     pub(crate) fn rename_table(&self, from: &[u8], to: &[u8]) -> Result<(), Error> {

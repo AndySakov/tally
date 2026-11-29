@@ -446,6 +446,12 @@ impl<'s, F: Fs> Transaction<'s, F> {
         }
     }
 
+    /// Table 0 as a named table's view, for a test to drive both alike.
+    #[cfg(any(test, fuzzing))]
+    pub(crate) fn table0<'t>(&'t mut self) -> super::TxTable<'t, 's, F> {
+        super::TxTable::new(self, 0)
+    }
+
     /// A view of `table` in this transaction: its reads are of `table` in
     /// this one's snapshot, and its writes commit with this one's. Panics
     /// if `table` is another store's.
