@@ -370,10 +370,15 @@ fn main() {
         return;
     }
     // harness = false: honour a `cargo test <filter>` that doesn't name us.
-    let filters: Vec<String> = std::env::args()
-        .skip(1)
-        .filter(|a| !a.starts_with('-'))
-        .collect();
+    let mut filters = Vec::new();
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--skip" {
+            args.next();
+        } else if !arg.starts_with('-') {
+            filters.push(arg);
+        }
+    }
     if !filters.is_empty() && !filters.iter().any(|f| "kill".contains(f.as_str())) {
         return;
     }
