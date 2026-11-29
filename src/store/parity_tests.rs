@@ -445,19 +445,25 @@ fn segments_waiting_for_parity_get_it_oldest_first() {
 }
 
 /// The store's thread writes parity, and a drop stops it partway: the next
-/// `open` removes what it wrote and writes it again.
+/// `open` removes what it wrote and writes it again. The drop waits for the
+/// thread to start on the parity: dropped before, the thread stops without
+/// creating the file.
 #[test]
 fn a_parity_cut_short_by_drop_is_removed_and_written_again_by_open() {
     let tmp = tempfile::tempdir().unwrap();
     let store = Store::open_with(tmp.path(), options(true)).unwrap();
-    store.on_phase(|inner, phase| {
+    let (started, protecting) = std::sync::mpsc::channel();
+    let started = Mutex::new(started);
+    store.on_phase(move |inner, phase| {
         if let Phase::Protecting(0) = phase {
             inner.ask_to_stop();
+            hold(&started).send(()).unwrap();
         }
     });
     for i in 0..295 {
         store.set(key(i), value(i)).unwrap();
     }
+    protecting.recv().unwrap();
     drop(store);
     let parity_path = tmp.path().join(parity_name(0));
     let left = std::fs::read(&parity_path).unwrap();
