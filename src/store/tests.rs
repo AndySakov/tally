@@ -25,7 +25,7 @@ use std::os::unix::fs::FileExt;
 
 use crate::mem_fs::{Cut, MemFs, Torn};
 use crate::record::tests::{DELETE_A, SET_A_HI};
-use crate::record::{encode, seal};
+use crate::record::{encode, mark_synced, seal};
 use crate::segment::segment_file;
 
 fn key(bytes: &[u8]) -> Key {
@@ -83,11 +83,14 @@ fn write_log_at(dir: &Path, offset: u64, bytes: &[u8]) {
     file.write_all_at(bytes, FILE_HEADER_LEN + offset).unwrap();
 }
 
-/// The records of `ops`, each on its own, the first at `start`.
+/// The records of `ops`, each on its own, the first at `start`, as
+/// `Sync::Always` writes them.
 fn encoded_at(start: u64, ops: &[Op]) -> Vec<u8> {
     let mut bytes = Vec::new();
     for op in ops {
-        encode_op(op, Place::Top, start + bytes.len() as u64, &mut bytes);
+        let at = bytes.len();
+        encode_op(op, Place::Top, start + at as u64, &mut bytes);
+        mark_synced(&mut bytes[at..], start + at as u64);
     }
     bytes
 }
@@ -107,6 +110,7 @@ fn batched_at(start: u64, ops: &[Op]) -> Vec<u8> {
     }
     let mut bytes = Vec::new();
     encode_batch(body.len() as u64, start, &mut bytes);
+    mark_synced(&mut bytes, start);
     bytes.extend(body);
     bytes
 }
@@ -223,10 +227,53 @@ fn a_record_whose_end_landed_without_its_start_is_a_torn_tail() {
     assert_eq!(torn_files(tmp.path())[0].1, torn);
 }
 
+/// `SET_A_HI`, then `DELETE_A` with its key flipped, then a Set of `b`
+/// written after them, synced as `Sync::Always` writes it if `synced`.
+fn damage_then_a_set(synced: bool) -> Vec<u8> {
+    let mut bytes = set_a_hi_then(&DELETE_A);
+    bytes[22 + HEADER_LEN] ^= 0x01;
+    let mut later = Vec::new();
+    encode(
+        &Record::Set {
+            key: key(b"b"),
+            value: value(b"2"),
+            compressed: false,
+        },
+        Place::Top,
+        42,
+        &mut later,
+    );
+    if synced {
+        mark_synced(&mut later, 42);
+    }
+    bytes.extend(later);
+    bytes
+}
+
 #[test]
-fn a_record_this_version_cannot_read_after_damage_keeps_the_damage_from_being_torn() {
+fn damage_before_records_never_synced_is_a_torn_tail_that_drops_them() {
+    let bytes = damage_then_a_set(false);
+    let tmp = store_with_log(&bytes);
+    let store = Store::open(tmp.path()).unwrap();
+    assert_eq!(store.get(&key(b"a")).unwrap(), Some(value(b"hi")));
+    assert_eq!(store.get(&key(b"b")).unwrap(), None);
+    assert_eq!(log_bytes(tmp.path()), SET_A_HI);
+    assert_eq!(torn_files(tmp.path())[0].1, bytes[22..]);
+}
+
+#[test]
+fn damage_before_a_synced_record_is_corruption() {
+    assert_open_fails_untouched(
+        &damage_then_a_set(true),
+        22,
+        CorruptionReason::PayloadChecksum,
+    );
+}
+
+#[test]
+fn a_synced_record_this_version_cannot_read_after_damage_keeps_the_damage_from_being_torn() {
     let mut unknown = encoded_at(42, &[set_record(b"b", b"2")]);
-    unknown[4] = 0x34;
+    unknown[4] = 0x3d;
     seal(&mut unknown[..HEADER_LEN], 42);
     let mut over_limit = encoded_at(42, &[set_record(b"b", b"2")]);
     over_limit[7..11].copy_from_slice(&u32::MAX.to_le_bytes());
@@ -1639,12 +1686,14 @@ fn a_new_segment_is_durably_listed_before_its_first_record_is_written() {
         torn: Torn::Nothing,
         entries: u16::MAX,
         whole: None,
+        blocks: None,
     };
     let durable = Cut {
         keep: 0,
         torn: Torn::Nothing,
         entries: 0,
         whole: None,
+        blocks: None,
     };
     let mut written = 0;
     for step in 1..=steps {
@@ -3098,6 +3147,7 @@ fn power_cut(fs: &MemFs) -> MemFs {
         torn: Torn::Nothing,
         entries: 0,
         whole: None,
+        blocks: None,
     };
     MemFs::after(&fs.disk(), nothing)
 }
@@ -3740,7 +3790,7 @@ fn a_read_that_finds_its_segment_removed_follows_the_key_to_its_copy() {
     store.compact().unwrap();
     assert_eq!(segment_bases(tmp.path()), [42]);
 
-    let (entry, segment) = store.locate(b"a", before).unwrap();
+    let (entry, segment) = store.locate(b"a", before).unwrap().unwrap();
     assert_eq!(
         entry,
         Entry {
@@ -3751,7 +3801,7 @@ fn a_read_that_finds_its_segment_removed_follows_the_key_to_its_copy() {
     );
     assert_eq!(segment.base, 42);
     store.delete(key(b"a")).unwrap();
-    assert!(store.locate(b"a", before).is_none());
+    assert!(store.locate(b"a", before).unwrap().is_none());
 }
 
 #[test]

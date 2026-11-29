@@ -20,7 +20,12 @@ const KIND: u8 = 0x03;
 
 /// Bits of the type byte this version never sets: a record with any of
 /// them was written by a newer one.
-const RESERVED: u8 = 0x3c;
+const RESERVED: u8 = 0x34;
+
+/// Set in the type byte of a record on its own whose segment was durable
+/// up to where it starts before it could be read in the log (DESIGN.md,
+/// Telling a torn tail from corruption).
+pub const SYNCED: u8 = 0x08;
 
 /// Set in the type byte of a record inside a batch, so a scan looking for
 /// where an append starts never takes one for it.
@@ -88,7 +93,11 @@ fn kind_of(type_byte: u8) -> Result<(Kind, Place, bool), DecodeError> {
         Place::Inner
     };
     let compressed = type_byte & COMPRESSED != 0;
-    if (kind == Kind::Batch && place == Place::Inner) || (compressed && kind != Kind::Set) {
+    let synced = type_byte & SYNCED != 0;
+    if (kind == Kind::Batch && place == Place::Inner)
+        || (compressed && kind != Kind::Set)
+        || (synced && place == Place::Inner)
+    {
         return Err(DecodeError::Corrupt(CorruptionReason::BadFlags));
     }
     Ok((kind, place, compressed))
@@ -324,9 +333,18 @@ fn encode_parts(fields: Fields, key: &[u8], value: &[u8], offset: u64, buf: &mut
 }
 
 /// Rewrites the header of a record already encoded so it belongs at
-/// `offset`, on its own in the log, as when compaction copies it.
+/// `offset`, on its own in the log, with `SYNCED`, as when compaction
+/// copies it into a file it fsyncs whole before renaming it in.
 pub fn move_header(header: &mut [u8; HEADER_LEN], offset: u64) {
-    header[4] &= !INNER;
+    header[4] = header[4] & !INNER | SYNCED;
+    seal(header, offset);
+}
+
+/// Sets `SYNCED` in the header that starts `record`, on its own at
+/// `offset`.
+pub fn mark_synced(record: &mut [u8], offset: u64) {
+    let header = &mut record[..HEADER_LEN];
+    header[4] |= SYNCED;
     seal(header, offset);
 }
 
@@ -349,6 +367,12 @@ pub fn starts_a_record(bytes: &[u8; HEADER_LEN], offset: u64) -> bool {
     bytes[4] != 0
         && bytes[4] & INNER == 0
         && bytes[..4] == header_checksum(bytes, offset).to_le_bytes()
+}
+
+/// `starts_a_record`, for a record carrying `SYNCED`: every byte before it
+/// was durable before it could be read.
+pub fn starts_a_synced_record(bytes: &[u8; HEADER_LEN], offset: u64) -> bool {
+    bytes[4] & SYNCED != 0 && starts_a_record(bytes, offset)
 }
 
 /// Checks the header checksum for a record at `offset`, then the type,
@@ -538,10 +562,11 @@ pub(crate) mod tests {
 
     // Computed independently of this crate, with Python implementations of
     // CRC32C and CRC-64/NVME checked against their standard test vectors.
-    /// `a` = `hi`, on its own at offset 0.
+    /// `a` = `hi`, on its own at offset 0, as tally writes it at the
+    /// start of a segment.
     pub(crate) const SET_A_HI: [u8; 22] = [
-        0x0c, 0x6a, 0x6d, 0x14, // header checksum, over the offset too
-        0x01, // type: Set
+        0x17, 0x19, 0x2e, 0x26, // header checksum, over the offset too
+        0x09, // type: Set, synced
         0x01, 0x00, // key_len: 1
         0x02, 0x00, 0x00, 0x00, // value_len: 2
         0x31, 0x8d, 0xe2, 0x77, 0x90, 0x61, 0xc1, 0x8f, // payload checksum
@@ -549,10 +574,11 @@ pub(crate) mod tests {
         0x68, 0x69, // value: "hi"
     ];
 
-    /// Delete `a`, on its own at offset 22, after `SET_A_HI`.
+    /// Delete `a`, on its own at offset 22, after `SET_A_HI`, as tally
+    /// writes it once `SET_A_HI` is durable.
     pub(crate) const DELETE_A: [u8; 20] = [
-        0x28, 0x2b, 0x47, 0x9d, // header checksum
-        0x02, // type: Delete
+        0x33, 0x58, 0x04, 0xaf, // header checksum
+        0x0a, // type: Delete, synced
         0x01, 0x00, // key_len: 1
         0x00, 0x00, 0x00, 0x00, // value_len: 0
         0x3c, 0xfc, 0xcb, 0xb4, 0x45, 0x84, 0x2f, 0x8c, // payload checksum
@@ -561,8 +587,8 @@ pub(crate) mod tests {
 
     /// At offset 0: a batch of `a` = `hi` then delete `a`.
     pub(crate) const BATCH_OF_SET_AND_DELETE: [u8; 69] = [
-        0x1a, 0x53, 0x97, 0xe4, // header checksum
-        0x03, // type: Batch
+        0x01, 0x20, 0xd4, 0xd6, // header checksum
+        0x0b, // type: Batch, synced
         0x00, 0x00, // key_len: 0
         0x08, 0x00, 0x00, 0x00, // value_len: 8
         0xc2, 0x34, 0xe0, 0x29, 0xd3, 0xef, 0xe5, 0x9a, // payload checksum
@@ -583,8 +609,8 @@ pub(crate) mod tests {
     /// is an LZ4 block written by hand: a literal `a`, a match of 14 at
     /// offset 1, then five literals.
     pub(crate) const SET_A_COMPRESSED: [u8; 35] = [
-        0x3a, 0xc9, 0xfe, 0xa3, // header checksum
-        0x81, // type: Set, compressed
+        0x21, 0xba, 0xbd, 0x91, // header checksum
+        0x89, // type: Set, compressed, synced
         0x01, 0x00, // key_len: 1
         0x0f, 0x00, 0x00, 0x00, // value_len: 15, as stored
         0x0d, 0x57, 0xee, 0xbc, 0xd1, 0x36, 0x02, 0x9c, // payload checksum
@@ -631,11 +657,15 @@ pub(crate) mod tests {
         encode(&set(b"a", b"hi"), Place::Top, 0, &mut buf);
         encode(&Record::Delete { key: key(b"a") }, Place::Top, 22, &mut buf);
         assert_eq!(buf[0], 0xaa, "encode appends");
+        assert_eq!(buf[1 + 4], 0x01, "encode writes no SYNCED");
+        mark_synced(&mut buf[1..], 0);
+        mark_synced(&mut buf[23..], 22);
         assert_eq!(buf[1..23], SET_A_HI);
         assert_eq!(buf[23..], DELETE_A);
 
         let mut batch = Vec::new();
         encode(&Record::Batch { body_len: 42 }, Place::Top, 0, &mut batch);
+        mark_synced(&mut batch, 0);
         encode(&set(b"a", b"hi"), Place::Inner, 27, &mut batch);
         encode(
             &Record::Delete { key: key(b"a") },
@@ -652,6 +682,7 @@ pub(crate) mod tests {
             compressed: true,
         };
         encode(&record, Place::Top, 0, &mut compressed);
+        mark_synced(&mut compressed, 0);
         assert_eq!(compressed, SET_A_COMPRESSED);
         let h = decode_header(header(&SET_A_COMPRESSED), 0).unwrap();
         assert!(h.fields().compressed);
@@ -736,11 +767,16 @@ pub(crate) mod tests {
             (header_with(0x81, 1, 5), corrupt(CorruptionReason::BadFlags)),
             (header_with(0x00, 1, 2), corrupt(CorruptionReason::ZeroType)),
             (header_with(0x80, 1, 6), corrupt(CorruptionReason::ZeroType)),
+            (header_with(0x08, 1, 2), corrupt(CorruptionReason::ZeroType)),
             (header_with(0x3c, 1, 2), unknown(0x3c)),
+            (header_with(0x34, 1, 2), unknown(0x34)),
             (header_with(0x10, 1, 2), unknown(0x10)),
             (header_with(0x84, 1, 6), unknown(0x84)),
             (header_with(0x05, 1, 2), unknown(0x05)),
-            (header_with(0x09, 1, 2), unknown(0x09)),
+            (header_with(0x0d, 1, 2), unknown(0x0d)),
+            (header_with(0x49, 1, 2), corrupt(CorruptionReason::BadFlags)),
+            (header_with(0x4a, 1, 0), corrupt(CorruptionReason::BadFlags)),
+            (header_with(0xc9, 1, 6), corrupt(CorruptionReason::BadFlags)),
             (header_with(0x11, 1, 2), unknown(0x11)),
             (header_with(0x21, 1, 2), unknown(0x21)),
             (header_with(0x31, 1, 2), unknown(0x31)),
@@ -772,6 +808,10 @@ pub(crate) mod tests {
                 expected,
                 "{bytes:02x?}"
             );
+        }
+        for (byte, key_len, value_len) in [(0x09, 1, 2), (0x0a, 1, 0), (0x0b, 0, 8), (0x89, 1, 6)] {
+            let header = decode_header(&header_with(byte, key_len, value_len), 0).unwrap();
+            assert_eq!(header.fields().place, Place::Top, "{byte:02x}");
         }
         let at_the_limits = header_with(0x01, MAX_KEY_LEN as u16, MAX_VALUE_LEN as u32);
         assert!(decode_header(&at_the_limits, 0).is_ok());

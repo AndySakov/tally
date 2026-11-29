@@ -4,7 +4,8 @@
 //! on a CRC match, or to take the bytes as a value and write it compressed.
 //!
 //! Must never panic, and anything that decodes must re-encode, at the same
-//! offset and place, to exactly the bytes it came from. A compressed value
+//! offset and place, and with `SYNCED` if it had it, to exactly the bytes
+//! it came from. A compressed value
 //! that decompresses is within the limit, and a value written compressed
 //! decodes and decompresses back to itself.
 
@@ -12,7 +13,8 @@
 
 use libfuzzer_sys::fuzz_target;
 use tally::fuzz::{
-    HEADER_LEN, Place, Record, compress, decode_header, decode_payload, decompress, encode, seal,
+    HEADER_LEN, Place, Record, SYNCED, compress, decode_header, decode_payload, decompress, encode,
+    mark_synced, seal,
 };
 use tally::{Compression, Key, Value};
 
@@ -87,6 +89,9 @@ fuzz_target!(|data: &[u8]| {
 
     let mut again = Vec::new();
     encode(&record, header.fields().place, offset, &mut again);
+    if bytes[4] & SYNCED != 0 {
+        mark_synced(&mut again, offset);
+    }
     assert_eq!(again, bytes[..header.record_len() as usize]);
 
     if let Record::Set {

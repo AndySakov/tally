@@ -8,11 +8,14 @@
 //!   units, truncates the log after the last one, and saves the bytes it
 //!   cut, unless they are all zeros.
 //! - Bytes changed or zeroed: the first unit they changed is damaged. If a
-//!   later unit's header is intact, `open` fails with corruption at the
-//!   damaged unit and leaves the log alone: its header checksum if the
-//!   first changed record changed in its first 19 bytes, else its payload
-//!   checksum. Otherwise the damage is a torn tail, which `open` truncates
-//!   and saves like a cut one.
+//!   later unit carrying `SYNCED` has its header intact, `open` fails with
+//!   corruption at the damaged unit and leaves the log alone: its header
+//!   checksum if the first changed record changed in its first 19 bytes,
+//!   else its payload checksum. Otherwise the damage is a torn tail, which
+//!   `open` truncates and saves like a cut one, with every unit after it.
+//!
+//! Each unit carries `SYNCED` unless `unsynced` says otherwise, as one
+//! written after a sync, or by `Sync::Always`, does.
 
 #![no_main]
 
@@ -21,7 +24,7 @@ use std::path::Path;
 
 use arbitrary::Arbitrary;
 use libfuzzer_sys::fuzz_target;
-use tally::fuzz::{HEADER_LEN, Place, Record, encode, segment_file};
+use tally::fuzz::{HEADER_LEN, Place, Record, encode, mark_synced, segment_file};
 use tally::{CorruptionReason, Error, Key, Store, Value};
 
 #[derive(Arbitrary, Debug)]
@@ -50,6 +53,8 @@ enum Damage {
 struct Input {
     ops: Vec<Op>,
     damage: Damage,
+    /// Bit `i % 64` set: unit `i` does not carry `SYNCED`.
+    unsynced: u64,
 }
 
 type State = HashMap<u8, Vec<u8>>;
@@ -59,6 +64,7 @@ struct Unit {
     start: usize,
     end: usize,
     records: Vec<(usize, usize)>,
+    synced: bool,
 }
 
 fn key(k: u8) -> Key {
@@ -140,10 +146,15 @@ fuzz_target!(|input: Input| {
                 records
             }
         };
+        let synced = input.unsynced & (1 << (units.len() % 64)) == 0;
+        if synced {
+            mark_synced(&mut log[start..], start as u64);
+        }
         units.push(Unit {
             start,
             end: log.len(),
             records,
+            synced,
         });
         states.push(state.clone());
     }
@@ -236,7 +247,7 @@ fn damaged(units: &[Unit], original: &[u8], log: &[u8], states: &mut Vec<State>)
             len: log.len(),
         };
     };
-    let header_intact = |u: &Unit| !changed((u.start, u.start + HEADER_LEN));
+    let header_intact = |u: &Unit| u.synced && !changed((u.start, u.start + HEADER_LEN));
     if !units[u + 1..].iter().any(header_intact) {
         return Expect::Opens {
             state: states.swap_remove(u),

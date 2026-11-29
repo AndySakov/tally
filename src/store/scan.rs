@@ -10,6 +10,7 @@ use crate::fs::{LogFile, buffer_for};
 use crate::index::{Entry, Index};
 use crate::record::{
     HEADER_LEN, Header, IndexOp, Place, check_payload, decode_header, index_op, starts_a_record,
+    starts_a_synced_record,
 };
 use crate::{CorruptionReason, Error};
 
@@ -45,11 +46,19 @@ pub(super) const WINDOW: usize = 1 << 16;
 
 const SCAN_BUFFER: usize = 1 << 20;
 
+/// Where a scan's records end, and how many valid records on their own it
+/// found past that in a torn tail: written, never synced, and cut.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Scan {
+    pub end: u64,
+    pub dropped: u64,
+}
+
 /// Applies the records from `start` to `len` to `index`, and returns where
 /// they end. In the newest segment, damage at an offset after which no
-/// record on its own starts is a torn tail: the bytes of an append a crash
-/// cut short, in any order. The scan returns where it starts. Any other
-/// damage is an error at its offset. A batch is applied only once all of
+/// record on its own carrying `SYNCED` starts is a torn tail: the bytes of
+/// appends not yet synced when a crash cut them short, in any order. The
+/// scan ends where it starts. Any other damage is an error at its offset. A batch is applied only once all of
 /// it has been read and checked, and an error inside one is reported at
 /// its start, so `repair` moves the whole batch. From `PARALLEL_SCAN_FROM`
 /// bytes, the index takes the records a window at a time on up to
@@ -63,40 +72,72 @@ pub(super) fn scan(
     len: u64,
     newest: bool,
     record: &mut impl FnMut(Scanned) -> Result<(), Error>,
-) -> Result<u64, Error> {
+) -> Result<Scan, Error> {
     let threads = threads_for(len - start, PARALLEL_SCAN_FROM);
-    match scan_on(file, index, start, len, threads, record) {
-        Err(Error::Corruption { offset, .. })
-            if newest && !record_starts_after(file, offset, len)? =>
-        {
-            Ok(offset)
-        }
-        result => result.map(|()| len),
+    let scanned = scan_on(file, index, start, len, threads, record);
+    if let Err(Error::Corruption { offset, .. }) = scanned
+        && newest
+        && let Some(dropped) = torn_after(file, offset, len)?
+    {
+        return Ok(Scan {
+            end: offset,
+            dropped,
+        });
     }
+    scanned.map(|()| Scan {
+        end: len,
+        dropped: 0,
+    })
 }
 
-/// Whether a record on its own starts after `offset` and before `len`, by
-/// its header checksum alone: if one does, the damage at `offset` is in
-/// the middle of the log, not the end of it. A record this version can't
-/// read counts, so a newer version's records are never cut. Records inside
-/// a batch don't, so the bytes of a batch a crash tore never look like a
-/// later append.
-fn record_starts_after(file: &impl LogFile, offset: u64, len: u64) -> io::Result<bool> {
+/// `None` if a record on its own carrying `SYNCED` starts after `offset`
+/// and before `len`, by its header checksum alone: every byte before it was
+/// durable, so the damage at `offset` is corruption. Its kind, lengths and
+/// reserved bits don't matter, so a newer version's synced records are
+/// never cut. Records inside a batch never carry it, so the bytes of a
+/// batch a crash tore never look like a later append. Otherwise the count
+/// of valid records on their own after `offset`, which the cut drops.
+fn torn_after(file: &impl LogFile, offset: u64, len: u64) -> io::Result<Option<u64>> {
     const CHUNK: u64 = 1 << 20;
     let mut buf = Vec::new();
     let mut start = offset + 1;
+    let mut valid = 0;
     while len.saturating_sub(start) >= HEADER_LEN as u64 {
         let n = (len - start).min(CHUNK + HEADER_LEN as u64 - 1) as usize;
         buf.resize(n, 0);
         file.read_exact_at(&mut buf, start)?;
         for (i, window) in buf.windows(HEADER_LEN).enumerate() {
-            if starts_a_record(window.try_into().unwrap(), start + i as u64) {
-                return Ok(true);
+            let window = window.try_into().unwrap();
+            let at = start + i as u64;
+            if starts_a_synced_record(window, at) {
+                return Ok(None);
+            }
+            if starts_a_record(window, at) && is_valid(file, window, at, len)? {
+                valid += 1;
             }
         }
         start += (n - HEADER_LEN + 1) as u64;
     }
-    Ok(false)
+    Ok(Some(valid))
+}
+
+/// Whether the record whose header is `header`, at `offset`, decodes and
+/// its payload checks before `len`.
+fn is_valid(
+    file: &impl LogFile,
+    header: &[u8; HEADER_LEN],
+    offset: u64,
+    len: u64,
+) -> io::Result<bool> {
+    let Ok(header) = decode_header(header, offset) else {
+        return Ok(false);
+    };
+    if len - offset < header.record_len() {
+        return Ok(false);
+    }
+    let mut payload = vec![0u8; header.payload_len()];
+    file.read_exact_at(&mut payload, offset + HEADER_LEN as u64)?;
+    Ok(check_payload(header, &payload).is_ok())
 }
 
 /// On more than one thread, this one reads while another applies what it

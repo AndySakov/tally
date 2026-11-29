@@ -256,7 +256,7 @@ fn try_load<F: Fs>(
                 Err(err) => hint_not_written(segment.base, &err),
             }
         }
-        let end = scan(
+        let scanned = scan(
             &*segment,
             &mut index,
             hinted,
@@ -282,6 +282,7 @@ fn try_load<F: Fs>(
                 Ok(())
             },
         )?;
+        let end = scanned.end;
         match writer.take() {
             Some(hint) if end == len => {
                 if i == newest {
@@ -300,10 +301,14 @@ fn try_load<F: Fs>(
             let saved = save_torn(fs, dir, &*segment, end, len)?;
             segment.set_len(end)?;
             segment.file.sync()?;
-            segment.set_len_written(end - segment.base);
+            segment.set_len_synced(end - segment.base);
+            let dropped = match scanned.dropped {
+                0 => String::new(),
+                n => format!(", with {n} valid records written after it that were never synced"),
+            };
             match saved {
                 Some(path) => log::warn!(
-                    "truncated a torn tail at offset {end}: moved {} bytes to {}",
+                    "truncated a torn tail at offset {end}: moved {} bytes to {}{dropped}",
                     len - end,
                     path.display()
                 ),

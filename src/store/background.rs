@@ -141,7 +141,16 @@ impl<F: Fs> Inner<F> {
     /// finishes otherwise. Parity it is writing stops within the MiB or
     /// chunk at hand, leaving a file the next `open` removes and writes
     /// again.
-    pub(super) fn stop_background(&self) {
+    /// Stops the store's threads, the timer's and the compaction's, and
+    /// waits for them.
+    pub(super) fn stop_threads(&self) {
+        if let Some(timer) = &self.timer {
+            timer.stop();
+        }
+        self.stop_background();
+    }
+
+    fn stop_background(&self) {
         let Some(background) = &self.background else {
             return;
         };
@@ -286,5 +295,19 @@ impl<F: Fs> Inner<F> {
     #[cfg(test)]
     pub(crate) fn fs(&self) -> &F {
         &self.fs
+    }
+
+    /// Whether every write acknowledged so far is durable.
+    #[cfg(test)]
+    pub(crate) fn is_synced(&self) -> bool {
+        let active = self.active();
+        self.sync == crate::Sync::Always
+            || (self.writable().is_ok() && active.synced() >= active.len())
+    }
+
+    /// Fsyncs of the log's segments that returned.
+    #[cfg(test)]
+    pub(crate) fn log_syncs(&self) -> u64 {
+        self.log_syncs.load(Ordering::Relaxed)
     }
 }

@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 /// How `Store::open_with` sets up the store.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -20,6 +22,9 @@ pub struct Options {
     /// reopened with another setting and reads every value it holds. The
     /// default is [`Compression::None`].
     pub compression: Compression,
+    /// When a write's group is fsynced (DESIGN.md, Sync modes). The
+    /// default is [`Sync::Always`].
+    pub sync: Sync,
 }
 
 impl Default for Options {
@@ -29,7 +34,41 @@ impl Default for Options {
             segment_bytes: 256 << 20,
             parity: true,
             compression: Compression::None,
+            sync: Sync::Always,
         }
+    }
+}
+
+/// When writes are fsynced. In every mode a group of writes is one
+/// `write` call, never held in a buffer in user space, so a write survives
+/// the death of its process as soon as it returns, and after a power cut
+/// `open` returns the writes of a prefix of the groups in commit order,
+/// holding every group acknowledged before the last sync that returned.
+/// Only how long a write can be lost to a power cut differs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Sync {
+    /// A write returns once its group is fsynced, so it survives a power
+    /// cut once it returns. Reads never see a write that is not durable.
+    #[default]
+    Always,
+    /// A write returns once its group is written. A thread of the store's
+    /// own, `tally-sync`, fsyncs once the oldest unsynced write is this
+    /// old, so a write survives a power cut at most this long, plus the
+    /// wait for the writer and one fsync, after it returns. It does no
+    /// fsync while nothing is unsynced. Built by [`Sync::every`], which
+    /// refuses zero.
+    #[non_exhaustive]
+    Every(Duration),
+    /// A write returns once its group is written. It survives a power cut
+    /// once a later `Store::sync`, `Store::close`, segment roll or
+    /// compaction returns.
+    Never,
+}
+
+impl Sync {
+    /// `Every(interval)`, or `None` for a zero `interval`.
+    pub fn every(interval: Duration) -> Option<Sync> {
+        (!interval.is_zero()).then_some(Sync::Every(interval))
     }
 }
 
@@ -184,6 +223,16 @@ mod tests {
         let stalls = auto.with_stalls(40, 40).unwrap();
         assert_eq!((stalls.slow_percent(), stalls.stop_percent()), (40, 40));
         assert_eq!(stalls.dead_percent(), 40);
+    }
+
+    #[test]
+    fn every_refuses_a_zero_interval() {
+        assert_eq!(Sync::every(Duration::ZERO), None);
+        assert_eq!(
+            Sync::every(Duration::from_millis(5)),
+            Some(Sync::Every(Duration::from_millis(5)))
+        );
+        assert_eq!(Options::default().sync, Sync::Always);
     }
 
     #[test]

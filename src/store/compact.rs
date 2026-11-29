@@ -19,7 +19,7 @@ use crate::hint;
 use crate::index::Entry;
 use crate::manifest;
 use crate::options::AutoCompact;
-use crate::record::{Fields, IndexOp, Kind, Op, Place, encode_op, move_header};
+use crate::record::{Fields, IndexOp, Kind, Op, Place, encode_op, mark_synced, move_header};
 use crate::segment::{Segment, compact_name, create, hint_name, log_name};
 use crate::{CorruptionReason, Error, Key};
 
@@ -188,12 +188,16 @@ impl<F: Fs> Inner<F> {
         // so the newest segment never holds more than one append that a
         // crash could tear. An empty one never does: once a write has
         // started a segment past it, nothing would remove it.
+        // The segment the copy goes after takes no write once the offsets
+        // are reserved, and must be durable before the copy is in the log.
+        let before = segments.last().expect("there is always a segment");
         let copied = self
             .copy_live(&segments, base, &copy_path, &hint_path, &chosen)
             .and_then(|copied| {
                 if let Some(copied) = &copied
                     && copied.written > 0
                 {
+                    self.sync_segment(&self.writer(), before)?;
                     self.fs.rename(&copy_path, &self.dir.join(log_name(base)))?;
                 }
                 Ok(copied)
@@ -240,7 +244,7 @@ impl<F: Fs> Inner<F> {
             release();
             return Err(self.poison(err));
         }
-        output.set_len_written(written);
+        output.set_len_synced(written);
         output.add_dead(carried);
         output.set_carried(carried, carried_against);
         let output = Arc::new(output);
@@ -272,6 +276,9 @@ impl<F: Fs> Inner<F> {
             // durable: the manifest must not list it. A write poisons the
             // store under the writer lock, so it has by now.
             self.writable()?;
+            // What made the cleaned segments' records dead is in the index,
+            // and must be durable before they go.
+            self.sync_active(&writing)?;
             if let Err(err) = manifest::write(&self.fs, &self.dir, &bases) {
                 return Err(self.poison(err));
             }
@@ -345,6 +352,10 @@ impl<F: Fs> Inner<F> {
             // does not wait for their removals.
             let writing = self.writer();
             self.writable()?;
+            if listed.is_none() {
+                // The first list without them: the copy held nothing.
+                self.sync_active(&writing)?;
+            }
             let kept: Vec<_> = self
                 .segments()
                 .iter()
@@ -488,12 +499,10 @@ impl<F: Fs> Inner<F> {
         for key in carry {
             let op = Op::Delete { key };
             hint.push(op.fields(), op.key().as_bytes())?;
-            encode_op(
-                &op,
-                Place::Top,
-                base + written + buffer.len() as u64,
-                &mut buffer,
-            );
+            let at = buffer.len();
+            let offset = base + written + at as u64;
+            encode_op(&op, Place::Top, offset, &mut buffer);
+            mark_synced(&mut buffer[at..], offset);
             carried += op.fields().record_len();
         }
         output.write_all_at(&buffer, base + written)?;

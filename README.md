@@ -1,7 +1,7 @@
 # tally
 
-A crash-safe, log-structured key-value store in Rust, written from scratch. A write returns `Ok` only after its
-record is fsynced. No acknowledged write was lost in 1,000 runs killed with `kill -9`, or in a simulated power
+A crash-safe, log-structured key-value store in Rust, written from scratch. By default a write returns `Ok` only
+after its record is fsynced. No acknowledged write was lost in 1,000 runs killed with `kill -9`, or in a simulated power
 cut before every disk operation of a workload, across about 37.9 million possible disk states, 2,330,567 more of a
 workload that writes parity, and about 17.7 million more of the same workload with values compressed.
 
@@ -11,7 +11,7 @@ v1 is done. tally is an embedded library for one process, shared by its threads:
 
 - an append-only log split into segment files, with an in-memory index of 16 bytes per key;
 - writes of one record, or of a batch that applies all or nothing, each with one fsync, shared by writes from
-  other threads that arrive while it waits;
+  other threads that arrive while it waits, or, if asked, fsynced on a timer or only on `sync`;
 - reads that take no lock while they read, alongside writes and compaction;
 - recovery from torn tails on `open`, which saves what it cuts, `repair` for any other damage, and `verify` to check
   every record;
@@ -72,6 +72,35 @@ options.parity = false; // on ZFS or a checksummed mirror; default on
 options.compression = Compression::Lz4; // default None
 let store = Store::open_with("data", options)?;
 ```
+
+### Sync modes
+
+`options.sync` says when a write is fsynced:
+
+| Mode | A write returns `Ok` once | It survives a power cut once |
+| --- | --- | --- |
+| `Sync::Always` (default) | it is fsynced | it returns |
+| `Sync::every(d)` | it is written to the file | a fsync on a thread of the store's own, `tally-sync`, returns: at most `d`, plus the wait for the writer and one fsync, after it returned |
+| `Sync::Never` | it is written to the file | a later `sync`, `close`, segment roll or compaction returns |
+
+```rust
+use std::time::Duration;
+use tally::{Options, Store, Sync};
+
+let mut options = Options::default();
+options.sync = Sync::every(Duration::from_millis(100)).unwrap(); // or Sync::Never
+let store = Store::open_with("data", options)?;
+store.set(key, value)?; // written, not yet fsynced
+store.sync()?; // every write acknowledged before it is durable
+store.close()?; // syncs, stops the store's threads, returns the sync's error
+```
+
+In every mode a write is one `write` call, never held in a buffer of the process, so it survives `kill -9` once it
+returns. After a power cut, `open` returns a prefix of the writes in the order they were made, holding every one
+acknowledged before the last sync that returned, and never reports a crash as corruption. Outside `Always`, a read
+can see a write a power cut then takes. `Every` does no fsync while nothing is unsynced. Dropping a store syncs it
+and logs a failure. A failed fsync poisons the store: the writes since the last sync are gone, and a `get` of one
+returns `Error::Poisoned` until a reopen, which gives the store as of that sync.
 
 With `Compression::Lz4`, a write stores each value compressed with LZ4 when that takes fewer bytes, and `get`
 returns it whole. Each record says whether its value is compressed, so a store can be reopened with another

@@ -14,7 +14,7 @@ use crate::fs::{Fs, LogFile, OsFs};
 use crate::hint;
 use crate::index::{Entry, Index};
 use crate::manifest;
-use crate::options::{AutoCompact, Compression, Options};
+use crate::options::{AutoCompact, Compression, Options, Sync as SyncMode};
 use crate::record::{Fields, HEADER_LEN, Record, decode_header, decode_payload, decompress};
 use crate::segment::{Segment, active_hint_name, create, log_name, parity_name};
 use crate::{Batch, CorruptionReason, Error, Key, Value};
@@ -26,6 +26,7 @@ mod open;
 mod protect;
 mod repair;
 mod scan;
+mod timer;
 
 use background::Background;
 #[cfg(test)]
@@ -35,6 +36,7 @@ use commit::Queue;
 pub(crate) use commit::Write;
 use open::{Opened, load, open_segments};
 use scan::scan;
+use timer::Timer;
 
 /// The one-file log of tally before segments, which this version refuses.
 pub(crate) const LOG_FILE_NAME: &str = "tally.log";
@@ -166,6 +168,10 @@ pub struct Inner<F: Fs> {
     parity: bool,
     /// How writes compress values (`Options::compression`).
     compression: Compression,
+    /// When writes are fsynced (`Options::sync`).
+    sync: SyncMode,
+    /// `Sync::Every`'s thread, on a store with threads.
+    timer: Option<Timer>,
     /// Sealed segments waiting for their parity, by base: the oldest is
     /// written first.
     unprotected: Mutex<BTreeMap<u64, Arc<Segment<F::File>>>>,
@@ -184,6 +190,10 @@ pub struct Inner<F: Fs> {
     /// Appends fsynced, for tests of group commit.
     #[cfg(test)]
     commits: AtomicU64,
+    /// Fsyncs of the log's segments that returned, for tests of the sync
+    /// modes.
+    #[cfg(test)]
+    log_syncs: AtomicU64,
     /// Called at each phase of a compaction, for tests that write or wait
     /// in the middle of one.
     #[cfg(test)]
@@ -387,6 +397,9 @@ fn push_entry<F: Fs>(
     Ok(())
 }
 
+/// An index entry and the segment holding the record it points at.
+type Located<L> = (Entry, Arc<Segment<L>>);
+
 fn active_hint_file<F: Fs>(fs: &F, dir: &Path, base: u64) -> io::Result<F::File> {
     let file = fs.open_or_create(&dir.join(active_hint_name(base)))?;
     file.set_len(0)?;
@@ -446,6 +459,13 @@ impl<F: Fs> Store<F> {
                 .spawn(move || store.run_in_background())?;
             background.started(thread);
             inner.wake_protector();
+        }
+        if let Some(timer) = &inner.timer {
+            let store = Arc::clone(&inner);
+            let thread = thread::Builder::new()
+                .name("tally-sync".into())
+                .spawn(move || store.run_timer())?;
+            timer.started(thread);
         }
         Ok(Store { inner })
     }
@@ -544,17 +564,39 @@ impl<F: Fs> Store<F> {
     pub fn stalls(&self) -> Stalls {
         self.inner.stalls()
     }
+
+    /// Makes every write acknowledged before the call durable: fsyncs the
+    /// active segment if it holds writes that are not, under the writer
+    /// lock, so writes that arrive meanwhile wait behind it. Returns at once
+    /// with `Sync::Always`, where every write already is. A failed fsync
+    /// poisons the store and returns the error; the writes since the last
+    /// sync that returned are gone, and a `get` of one returns `Poisoned`.
+    pub fn sync(&self) -> Result<(), Error> {
+        self.inner.sync()
+    }
+
+    /// Syncs, as `sync` does, then stops the store's threads and releases
+    /// its lock, and returns the sync's error.
+    pub fn close(self) -> Result<(), Error> {
+        let synced = self.inner.sync();
+        self.inner.stop_threads();
+        synced
+    }
 }
 
-/// Stops the store's thread and waits for it, after the compaction it is
-/// running stops or, once its copy has a segment's name, finishes, and
-/// partway through the parity it is writing, which the next `open` removes
-/// and writes again (DESIGN.md, When it runs). Every write is durable before
-/// it returns, so this adds nothing to durability; it is so the lock is free
-/// once the store is.
+/// Syncs as `sync` does, logging a failure, then stops the store's threads
+/// and waits for them, after the compaction it is running stops or, once
+/// its copy has a segment's name, finishes, and partway through the parity
+/// it is writing, which the next `open` removes and writes again (DESIGN.md,
+/// When it runs). The lock is free once the store is.
 impl<F: Fs> Drop for Store<F> {
     fn drop(&mut self) {
-        self.inner.stop_background();
+        if self.inner.writable().is_ok()
+            && let Err(err) = self.inner.sync()
+        {
+            log::error!("could not sync the store as it closed: {err}");
+        }
+        self.inner.stop_threads();
     }
 }
 
@@ -617,6 +659,11 @@ impl<F: Fs> Inner<F> {
                 .then(Background::default),
             parity: options.parity,
             compression: options.compression,
+            sync: options.sync,
+            timer: match options.sync {
+                SyncMode::Every(interval) if background => Some(Timer::new(interval)),
+                _ => None,
+            },
             unprotected: Mutex::default(),
             queue: Mutex::default(),
             committed: Condvar::new(),
@@ -625,6 +672,8 @@ impl<F: Fs> Inner<F> {
             poisoned: AtomicBool::new(false),
             #[cfg(test)]
             commits: AtomicU64::new(0),
+            #[cfg(test)]
+            log_syncs: AtomicU64::new(0),
             #[cfg(test)]
             between: std::sync::OnceLock::new(),
         };
@@ -730,11 +779,10 @@ impl<F: Fs> Inner<F> {
     }
 
     pub(crate) fn get(&self, key: &Key) -> Result<Option<Value>, Error> {
-        let Some((entry, segment)) = self
-            .index
-            .get(key.as_bytes())
-            .and_then(|entry| self.locate(key.as_bytes(), entry))
-        else {
+        let Some(entry) = self.index.get(key.as_bytes()) else {
+            return Ok(None);
+        };
+        let Some((entry, segment)) = self.locate(key.as_bytes(), entry)? else {
             return Ok(None);
         };
         match load_indexed(&*segment, &entry)? {
@@ -763,15 +811,26 @@ impl<F: Fs> Inner<F> {
     /// The segment holding the record `entry`, read from the index for
     /// `key`, points at. If a compaction moved the key and removed that
     /// segment since, the entry the index has now and its segment, or
-    /// `None` if the key is no longer live.
-    fn locate(&self, key: &[u8], mut entry: Entry) -> Option<(Entry, Arc<Segment<F::File>>)> {
+    /// `None` if the key is no longer live. `Poisoned` for an entry past
+    /// the end of the log, which a failed fsync cut back to what was
+    /// synced.
+    fn locate(
+        &self,
+        key: &[u8],
+        mut entry: Entry,
+    ) -> Result<Option<Located<F::File>>, Error> {
         loop {
             let segments = self.segments();
             if let Some(segment) = holding(&segments, entry.offset) {
-                return Some((entry, Arc::clone(segment)));
+                return Ok(Some((entry, Arc::clone(segment))));
             }
-            let moved = self.index.get(key)?;
-            assert_ne!(moved, entry, "an index entry points outside the log");
+            let Some(moved) = self.index.get(key) else {
+                return Ok(None);
+            };
+            if moved == entry {
+                self.writable()?;
+                panic!("an index entry points outside the log");
+            }
             entry = moved;
         }
     }
@@ -803,7 +862,8 @@ impl<F: Fs> Inner<F> {
                     }
                     Ok(())
                 },
-            )?;
+            )?
+            .end;
             if end != segment.end() {
                 return Err(mismatch(end));
             }
@@ -835,5 +895,7 @@ impl<F: Fs> Inner<F> {
 mod compression_tests;
 #[cfg(test)]
 mod parity_tests;
+#[cfg(test)]
+mod sync_tests;
 #[cfg(test)]
 mod tests;

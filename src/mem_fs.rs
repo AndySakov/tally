@@ -11,6 +11,15 @@
 //! changes to each name in order. Directories themselves are created
 //! durable only by a sync of their parent.
 //!
+//! `with_blocks(b)` also cuts each file's writes since its last sync, up to
+//! a pending truncate, into blocks of `b` bytes aligned to the file, and a
+//! cut can land any set of them, each whole with its newest bytes or not at
+//! all. A block that does not land keeps the synced bytes, or zeros past the
+//! synced length. With at most 10 blocks every set is tried; with more,
+//! every prefix, every prefix plus one later block, and every set missing
+//! one block. Files land the same set in lockstep, by its place in that
+//! order, or all of their writes if they have fewer sets.
+//!
 //! `limit_free_space` makes the disk fill up: a write that doesn't fit
 //! lands what does and fails with `StorageFull`, as a full disk does, and
 //! truncating a file frees what it cut. `fail_truncates` makes every
@@ -80,6 +89,8 @@ pub(crate) struct Disk {
     /// Changes to `files` since `durable_files`, oldest first.
     entry_changes: Vec<EntryChange>,
     inodes: Vec<Inode>,
+    /// The block size of `MemFs::with_blocks`, if the disk has one.
+    blocks: Option<usize>,
 }
 
 /// What a power cut keeps of each file's pending changes, and of the
@@ -95,6 +106,9 @@ pub(crate) struct Cut {
     /// The file at this index in the disk's inodes lands all its pending
     /// changes, whatever `keep` says: nothing orders writes across files.
     pub whole: Option<usize>,
+    /// On a disk with blocks: this set of each file's unsynced blocks
+    /// lands, in place of `keep`, `torn` and `whole`.
+    pub blocks: Option<usize>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -117,6 +131,7 @@ impl Disk {
             durable_files: BTreeMap::new(),
             entry_changes: Vec::new(),
             inodes: Vec::new(),
+            blocks: None,
         }
     }
 
@@ -149,8 +164,23 @@ impl Disk {
     /// zeros; each with every set of entry changes that can land.
     pub(crate) fn cuts(&self) -> Vec<Cut> {
         let landings = self.entry_landings();
+        let sets = self.blocks.map_or(0, |b| {
+            self.inodes
+                .iter()
+                .map(|inode| block_sets(inode.blocks(b).1))
+                .max()
+                .unwrap_or(0)
+        });
+        let in_blocks = (0..sets).map(|set| Cut {
+            keep: 0,
+            torn: Torn::Nothing,
+            entries: 0,
+            whole: None,
+            blocks: Some(set),
+        });
         self.file_cuts()
             .into_iter()
+            .chain(in_blocks)
             .flat_map(|cut| landings.iter().map(move |&entries| Cut { entries, ..cut }))
             .collect()
     }
@@ -169,6 +199,7 @@ impl Disk {
                 torn: Torn::Nothing,
                 entries: 0,
                 whole: None,
+                blocks: None,
             });
             let next_write = self
                 .inodes
@@ -190,6 +221,7 @@ impl Disk {
                         torn,
                         entries: 0,
                         whole: None,
+                        blocks: None,
                     });
                 }
                 cuts.push(Cut {
@@ -197,6 +229,7 @@ impl Disk {
                     torn: Torn::Zeros(len),
                     entries: 0,
                     whole: None,
+                    blocks: None,
                 });
             }
         }
@@ -211,6 +244,7 @@ impl Disk {
                         torn,
                         entries: 0,
                         whole: Some(i),
+                        blocks: None,
                     });
                 }
             }
@@ -225,6 +259,9 @@ impl Disk {
             .iter()
             .enumerate()
             .map(|(i, inode)| {
+                if let (Some(set), Some(b)) = (cut.blocks, self.blocks) {
+                    return inode.landing(b, set);
+                }
                 let keep = if cut.whole == Some(i) {
                     inode.pending.len()
                 } else {
@@ -294,6 +331,7 @@ impl Disk {
             files,
             entry_changes: Vec::new(),
             inodes,
+            blocks: self.blocks,
         }
     }
 
@@ -304,6 +342,86 @@ impl Disk {
             Err(ErrorKind::NotFound.into())
         }
     }
+}
+
+impl Inode {
+    /// Its contents once its writes up to the first pending truncate land,
+    /// and the first and the number of the `b`-byte blocks, aligned to the
+    /// file, those writes touch.
+    fn blocks(&self, b: usize) -> (usize, usize, Vec<u8>) {
+        let mut data = self.synced.clone();
+        let mut first = usize::MAX;
+        let mut end = 0;
+        for change in &self.pending {
+            let Change::Write { offset, bytes } = change else {
+                break;
+            };
+            if !bytes.is_empty() {
+                first = first.min(*offset as usize / b);
+                end = end.max((*offset as usize + bytes.len()).div_ceil(b));
+            }
+            apply(&mut data, change);
+        }
+        (first, end.saturating_sub(first), data)
+    }
+
+    /// The inode after a cut lands set `set` of its blocks of `b` bytes, in
+    /// the order `block_sets` counts them, or all of them past the last.
+    fn landing(&self, b: usize, set: usize) -> Inode {
+        let (first, n, run) = self.blocks(b);
+        let landed = block_set(n, set).unwrap_or_else(|| vec![true; n]);
+        let mut data = self.synced.clone();
+        for (k, _) in landed.iter().enumerate().filter(|(_, landed)| **landed) {
+            let start = (first + k) * b;
+            let end = ((first + k + 1) * b).min(run.len());
+            if data.len() < end {
+                data.resize(end, 0);
+            }
+            data[start..end].copy_from_slice(&run[start..end]);
+        }
+        Inode {
+            synced: data.clone(),
+            data,
+            pending: Vec::new(),
+        }
+    }
+}
+
+/// How many sets of `n` blocks a cut tries, besides none and all.
+fn block_sets(n: usize) -> usize {
+    if n <= 10 {
+        (1usize << n).saturating_sub(2)
+    } else {
+        big_block_sets(n).len()
+    }
+}
+
+/// Set `i` of `n` blocks, if `i < block_sets(n)`: whether each lands.
+fn block_set(n: usize, i: usize) -> Option<Vec<bool>> {
+    if n <= 10 {
+        let mask = i + 1;
+        return (mask + 1 < 1 << n).then(|| (0..n).map(|k| mask & (1 << k) != 0).collect());
+    }
+    big_block_sets(n).into_iter().nth(i)
+}
+
+/// For more than 10 blocks: every prefix, every prefix plus one later
+/// block, and every set missing one block, besides none and all.
+fn big_block_sets(n: usize) -> Vec<Vec<bool>> {
+    let mut sets = BTreeSet::new();
+    for k in 0..n {
+        let prefix: Vec<bool> = (0..n).map(|i| i < k).collect();
+        for j in k..n {
+            let mut set = prefix.clone();
+            set[j] = true;
+            sets.insert(set);
+        }
+        sets.insert(prefix);
+        sets.insert((0..n).map(|i| i != k).collect());
+    }
+    sets.remove(&vec![false; n]);
+    sets.remove(&vec![true; n]);
+    sets.into_iter().collect()
 }
 
 fn apply(data: &mut Vec<u8>, change: &Change) {
@@ -369,6 +487,15 @@ impl MemFs {
     /// An empty disk holding only the root directory `/`.
     pub fn new() -> MemFs {
         MemFs::on(Disk::new())
+    }
+
+    /// `new`, with a file's unsynced writes landing as any set of blocks
+    /// of `b` bytes.
+    pub(crate) fn with_blocks(b: usize) -> MemFs {
+        MemFs::on(Disk {
+            blocks: Some(b),
+            ..Disk::new()
+        })
     }
 
     /// The disk `snapshot` leaves after power fails at it and comes back.
@@ -995,6 +1122,85 @@ mod tests {
                 (b"\0".to_vec(), b"3".to_vec()),
             ]
         );
+    }
+
+    /// What the block cuts of `fs`'s disk leave in `/a`, each once.
+    fn block_landings(fs: &MemFs) -> Vec<Vec<u8>> {
+        let disk = fs.disk();
+        let mut landed: Vec<Vec<u8>> = disk
+            .cuts()
+            .into_iter()
+            .filter(|cut| cut.blocks.is_some())
+            .map(|cut| MemFs::after(&disk, cut).read(Path::new("/a")).unwrap())
+            .collect();
+        landed.sort();
+        landed.dedup();
+        landed
+    }
+
+    #[test]
+    fn unsynced_blocks_land_as_any_set() {
+        let fs = MemFs::with_blocks(2);
+        let a = fs.open_or_create(Path::new("/a")).unwrap();
+        a.write_all_at(b"abc", 0).unwrap();
+        a.sync().unwrap();
+        fs.sync_dir(Path::new("/")).unwrap();
+        a.write_all_at(b"de", 3).unwrap();
+        a.write_all_at(b"fgh", 5).unwrap();
+        assert_eq!(
+            block_landings(&fs),
+            [
+                b"abc   gh".to_vec(),
+                b"abc ef".to_vec(),
+                b"abc efgh".to_vec(),
+                b"abcd".to_vec(),
+                b"abcd  gh".to_vec(),
+                b"abcdef".to_vec(),
+            ]
+        );
+    }
+
+    #[test]
+    fn more_than_ten_blocks_land_as_prefixes_with_one_more_or_all_but_one() {
+        assert_eq!(block_sets(10), 1022);
+        let n = 12;
+        let sets: Vec<Vec<bool>> = (0..block_sets(n))
+            .map(|i| block_set(n, i).unwrap())
+            .collect();
+        assert_eq!(block_set(n, sets.len()), None);
+        let prefix = |k: usize| (0..n).map(|i| i < k).collect::<Vec<_>>();
+        let mut expected = BTreeSet::new();
+        for k in 1..n {
+            expected.insert(prefix(k));
+        }
+        for k in 0..n {
+            for j in k + 1..n {
+                let mut set = prefix(k);
+                set[j] = true;
+                expected.insert(set);
+            }
+            expected.insert((0..n).map(|i| i != k).collect());
+        }
+        expected.remove(&vec![true; n]);
+        assert_eq!(sets.len(), expected.len());
+        assert_eq!(sets.into_iter().collect::<BTreeSet<_>>(), expected);
+    }
+
+    #[test]
+    fn a_disk_with_blocks_keeps_them_after_a_cut() {
+        let fs = MemFs::with_blocks(2);
+        let a = fs.open_or_create(Path::new("/a")).unwrap();
+        fs.sync_dir(Path::new("/")).unwrap();
+        a.write_all_at(b"ab", 0).unwrap();
+        let disk = fs.disk();
+        let cut = disk.cuts()[0];
+        let after = MemFs::after(&disk, cut);
+        after
+            .open_or_create(Path::new("/a"))
+            .unwrap()
+            .write_all_at(b"abcd", 0)
+            .unwrap();
+        assert!(after.disk().cuts().iter().any(|cut| cut.blocks.is_some()));
     }
 
     #[test]

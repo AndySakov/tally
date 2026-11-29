@@ -23,7 +23,7 @@ mod store;
 pub use batch::Batch;
 pub use error::{CorruptionReason, Error, Field, UnsupportedReason};
 pub use kv::{Key, MAX_KEY_LEN, MAX_VALUE_LEN, Value};
-pub use options::{AutoCompact, Compression, Options};
+pub use options::{AutoCompact, Compression, Options, Sync};
 pub use store::{Cut, Repaired, SideFile, Stalls, Store};
 
 /// The codec and the model, for the fuzz targets in `fuzz/`. Only built under cargo-fuzz.
@@ -33,8 +33,8 @@ pub mod fuzz {
     pub use crate::mem_fs::MemFs;
     pub use crate::model::{Model, Op, options};
     pub use crate::record::{
-        HEADER_LEN, Place, Record, compress, decode_header, decode_payload, decompress, encode,
-        seal,
+        HEADER_LEN, Place, Record, SYNCED, compress, decode_header, decode_payload, decompress,
+        encode, mark_synced, seal,
     };
     pub use crate::segment::segment_file;
 

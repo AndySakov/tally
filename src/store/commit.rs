@@ -14,7 +14,10 @@ use crate::fs::{Fs, LogFile};
 use crate::hint;
 use crate::index::{Entry, Index};
 use crate::manifest;
-use crate::record::{BATCH_PAYLOAD_LEN, Fields, Op, Place, encode_batch, encode_op, record_len};
+use crate::options::Sync as SyncMode;
+use crate::record::{
+    BATCH_PAYLOAD_LEN, Fields, Op, Place, encode_batch, encode_op, mark_synced, record_len,
+};
 use crate::segment::{Segment, active_hint_name, create, hint_name, log_name};
 use crate::{Batch, Compression, Error, Key, Value};
 
@@ -159,6 +162,9 @@ impl<F: Fs> Inner<F> {
         self.writable()?;
         let segments = self.segments();
         let sealed = Arc::clone(segments.last().expect("there is always a segment"));
+        // Nothing orders writes to two files: the next segment's records
+        // must not land while this one's tail does not.
+        self.sync_segment(writing, &sealed)?;
         let path = self.dir.join(log_name(base));
         let segment = match create(&self.fs, &path, base) {
             Ok(segment) => segment,
@@ -232,6 +238,59 @@ impl<F: Fs> Inner<F> {
         }
     }
 
+    /// Makes every write acknowledged so far durable (DESIGN.md, `Store::sync`).
+    pub(crate) fn sync(&self) -> Result<(), Error> {
+        if self.sync == SyncMode::Always {
+            return Ok(());
+        }
+        let writing = self.writer();
+        self.writable()?;
+        self.sync_active(&writing)
+    }
+
+    /// Fsyncs the active segment if it holds bytes that are not durable.
+    pub(super) fn sync_active(&self, writing: &Writing) -> Result<(), Error> {
+        self.sync_segment(writing, &self.active())
+    }
+
+    /// Fsyncs `segment` if it holds bytes that are not durable, and raises
+    /// its synced length to its length. A failure poisons the store.
+    pub(super) fn sync_segment(
+        &self,
+        writing: &Writing,
+        segment: &Arc<Segment<F::File>>,
+    ) -> Result<(), Error> {
+        let len = segment.len();
+        if segment.synced() >= len {
+            return Ok(());
+        }
+        if let Err(err) = segment.file.sync() {
+            return Err(self.failed_sync(segment, err));
+        }
+        #[cfg(test)]
+        self.log_syncs.fetch_add(1, Ordering::Relaxed);
+        segment.set_synced(len);
+        if let Some(timer) = &self.timer
+            && Arc::ptr_eq(segment, &self.active())
+        {
+            timer.synced(writing);
+        }
+        Ok(())
+    }
+
+    /// After a failed fsync of `segment`: cuts it back to what was synced
+    /// and fsyncs that, so pages Linux marked clean can't read back after a
+    /// reopen, and poisons the store. Index entries past the cut then read
+    /// as `Poisoned`.
+    fn failed_sync(&self, segment: &Segment<F::File>, err: io::Error) -> Error {
+        let synced = segment.synced();
+        let _ = segment
+            .set_len(segment.base + synced)
+            .and_then(|()| segment.sync());
+        segment.set_len_written(synced);
+        self.poison(err)
+    }
+
     /// Adds an entry to the active segment's hint for each record of a
     /// group now durable in `active`: a Batch record first if `framed`,
     /// and then the records of `ops`, inside it if so.
@@ -263,8 +322,9 @@ impl<F: Fs> Inner<F> {
         }
     }
 
-    /// Appends the records of `ops` in one write and fsyncs it, and
-    /// returns where each landed. One record is written on its own, and
+    /// Appends the records of `ops` in one write and, with `Sync::Always`,
+    /// fsyncs it, and returns where each landed. The first record carries
+    /// `SYNCED` if the segment is durable up to where it starts. One record is written on its own, and
     /// more inside a Batch record, so a crash keeps all of them or none;
     /// the Batch header counts as dead. Starts a new segment first if the
     /// active one is full, so an append never spans two, or past the
@@ -302,25 +362,42 @@ impl<F: Fs> Inner<F> {
             encode_batch(buffer.len() as u64 - frame_len, start, &mut frame);
             buffer[..frame.len()].copy_from_slice(&frame);
         }
+        if start == active.synced_end() {
+            mark_synced(&mut buffer, start);
+        }
         if let Err(err) = active.write_all_at(&buffer, start) {
-            if let Err(truncate) = active.set_len(start).and_then(|()| active.sync()) {
-                self.poison(truncate);
+            match active.set_len(start).and_then(|()| active.sync()) {
+                Ok(()) => active.set_synced(active.len()),
+                Err(truncate) => {
+                    self.poison(truncate);
+                }
             }
             return Err(err.into());
         }
-        let started = Instant::now();
-        if let Err(err) = active.file.sync() {
-            // Linux can mark the pages clean while reads still see them, so
-            // a reopen would take the group as written and a later fsync
-            // would not write it, leaving a hole before later writes.
-            let _ = active.set_len(start).and_then(|()| active.sync());
-            return Err(self.poison(err));
+        let len = active.len() + buffer.len() as u64;
+        if self.sync == SyncMode::Always {
+            let started = Instant::now();
+            if let Err(err) = active.file.sync() {
+                // Linux can mark the pages clean while reads still see
+                // them, so a reopen would take the group as written and a
+                // later fsync would not write it, leaving a hole before
+                // later writes.
+                return Err(self.failed_sync(&active, err));
+            }
+            let took = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            self.last_sync_nanos.store(took, Ordering::Relaxed);
+            #[cfg(test)]
+            {
+                self.commits.fetch_add(1, Ordering::Relaxed);
+                self.log_syncs.fetch_add(1, Ordering::Relaxed);
+            }
+            active.set_len_synced(len);
+        } else {
+            active.set_len_written(len);
+            if let Some(timer) = &self.timer {
+                timer.unsynced(writing);
+            }
         }
-        let took = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
-        self.last_sync_nanos.store(took, Ordering::Relaxed);
-        #[cfg(test)]
-        self.commits.fetch_add(1, Ordering::Relaxed);
-        active.set_len_written(active.len() + buffer.len() as u64);
         active.add_dead(frame_len);
         self.hint_group(writing, &active, ops, framed);
         Ok(offsets)
@@ -389,10 +466,11 @@ impl<F: Fs> Inner<F> {
     /// Waits, as the leader, for the queue to hold as many writes as the
     /// last group took, or for a share of the last fsync's time, whichever
     /// comes first. Waits not at all if the last group was one write: a
-    /// writer alone is written at once.
+    /// writer alone is written at once. Nor without `Sync::Always`: there
+    /// is no fsync to share.
     fn fill<'q>(&self, mut queue: MutexGuard<'q, Queue>) -> MutexGuard<'q, Queue> {
         let want = queue.last_group;
-        if want <= 1 || queue.waiting.len() >= want {
+        if self.sync != SyncMode::Always || want <= 1 || queue.waiting.len() >= want {
             return queue;
         }
         let wait = self.last_sync_nanos.load(Ordering::Relaxed) / 100 * GROUP_WAIT_PERCENT;
