@@ -23,7 +23,7 @@ use crate::segment::{
     FILE_HEADER_LEN, hint_name, log_name, parity_name, parse_parity_name, segment_file,
 };
 use crate::store::{LOG_FILE_NAME, Phase};
-use crate::{AutoCompact, Error, Key, Options, Repaired, SideFile, Store, Value};
+use crate::{AutoCompact, Compression, Error, Key, Options, Repaired, SideFile, Store, Value};
 
 const DIR: &str = "/db";
 
@@ -34,6 +34,7 @@ fn options() -> Options {
         parity: false,
         auto_compact: AutoCompact::new(50, 0),
         segment_bytes: 64,
+        ..Options::default()
     }
 }
 
@@ -502,6 +503,23 @@ fn no_acknowledged_write_is_lost_to_a_power_cut_at_any_step() {
     println!("power cut: {checked} disks checked");
 }
 
+/// With values compressed: the workload's runs of one byte are stored
+/// compressed, its short values raw.
+#[test]
+fn no_acknowledged_write_is_lost_to_a_power_cut_at_any_step_with_compression() {
+    let mut ops = workload();
+    ops.push(Op::Compact);
+    let mut plans = vec![Plan::new(); ops.len()];
+    plans[ops.len() - 1] = during_compaction();
+    let compressing = Options {
+        compression: Compression::Lz4,
+        ..options()
+    };
+    let checked = cut_at_every_step(&ops, &plans, hint::spill_at(), compressing);
+    assert!(checked > 50, "only {checked} disks checked");
+    println!("power cut, compression: {checked} disks checked");
+}
+
 /// With an active segment's hint in a file of its own from its first entry
 /// (the 5-byte prefix and a 9-byte entry), written at every second entry
 /// after, and the rest written when the segment seals.
@@ -695,11 +713,17 @@ fn random_workloads_lose_no_acknowledged_write_to_a_power_cut() {
                         .enumerate()
                         .filter(|(_, p)| !p.is_empty())
                         .collect();
-                    for (segment_bytes, dead_percent) in [(64, 50), (40, 30), (200, 50)] {
+                    for (segment_bytes, dead_percent, compression) in [
+                        (64, 50, Compression::None),
+                        (40, 30, Compression::None),
+                        (200, 50, Compression::None),
+                        (64, 50, Compression::Lz4),
+                    ] {
                         let options = Options {
                             parity: false,
                             auto_compact: AutoCompact::new(dead_percent, 0),
                             segment_bytes,
+                            compression,
                         };
                         let fault = fault.and_then(|fault| {
                             fault.among(cut_workload(&ops, &plans, None, options, 0).calls)
@@ -719,6 +743,7 @@ fn random_workloads_lose_no_acknowledged_write_to_a_power_cut() {
                             let place = format!(
                                 "TALLY_POWER_CUT_SEED={seed} TALLY_POWER_CUT_SEEDS=1, \
                                  {segment_bytes}-byte segments at {dead_percent}% dead, \
+                                 {compression:?}, \
                                  fault: {fault:?}, cut before step {step}"
                             );
                             let cuts = panic::catch_unwind(AssertUnwindSafe(|| snapshot.cuts()))
@@ -760,6 +785,7 @@ fn log_with_a_corrupt_middle() -> Vec<u8> {
         Record::Set {
             key: Key::try_from(&b"a"[..]).unwrap(),
             value: Value::try_from(&b"hi"[..]).unwrap(),
+            compressed: false,
         },
         Record::Delete {
             key: Key::try_from(&b"a"[..]).unwrap(),
@@ -767,6 +793,7 @@ fn log_with_a_corrupt_middle() -> Vec<u8> {
         Record::Set {
             key: Key::try_from(&b"b"[..]).unwrap(),
             value: Value::try_from(&b"2"[..]).unwrap(),
+            compressed: false,
         },
     ];
     let mut bytes = Vec::new();
@@ -856,6 +883,7 @@ fn a_power_cut_while_repairing_a_segment_header_never_loses_a_byte() {
         let record = Record::Set {
             key: Key::try_from(k).unwrap(),
             value: Value::try_from(v).unwrap(),
+            compressed: false,
         };
         encode(&record, Place::Top, at, &mut bytes);
         bytes
@@ -932,6 +960,7 @@ fn what_open_reads_survives_a_power_cut() {
         &Record::Set {
             key: key(2),
             value: Value::try_from(&b"unsynced"[..]).unwrap(),
+            compressed: false,
         },
         Place::Top,
         end - FILE_HEADER_LEN,
@@ -965,6 +994,7 @@ fn a_hint_repair_removes_stays_removed_after_a_power_cut() {
         parity: false,
         auto_compact: None,
         segment_bytes: 40,
+        ..Options::default()
     };
     let fs = MemFs::new();
     let store = Store::open_in(fs.clone(), dir, rolls_at_40).unwrap();
@@ -1031,6 +1061,7 @@ fn a_power_cut_while_repair_restores_from_parity_never_loses_a_byte() {
         parity: true,
         auto_compact: None,
         segment_bytes: 40,
+        ..Options::default()
     };
     let fs = MemFs::new();
     let store = Store::open_in(fs.clone(), dir, with_parity).unwrap();

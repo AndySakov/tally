@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use crate::fs::{Fs, LogFile};
 use crate::segment::parse_log_name;
 use crate::store::{Inner, Write};
-use crate::{AutoCompact, Batch, Error, Key, Options, Store, Value};
+use crate::{AutoCompact, Batch, Compression, Error, Key, Options, Store, Value};
 
 /// Keys a thread's operations reach. Few, so overwrites, deletes of live
 /// keys and deletes of missing keys all happen often.
@@ -44,6 +44,20 @@ const KEY_LEN: u64 = 2;
 const HEADER_LEN: u64 = 19;
 const BATCH_LEN: u64 = HEADER_LEN + 8;
 const FILE_HEADER_LEN: u64 = 17;
+/// A compressed value's codec byte and length.
+const COMPRESSED_PREFIX_LEN: u64 = 5;
+
+/// The bytes `v` takes in its record: an LZ4 block and its prefix, if
+/// `compression` is on and that is shorter, else `v` itself.
+fn stored_len(compression: Compression, v: &[u8]) -> u64 {
+    let raw = v.len() as u64;
+    match compression {
+        Compression::Lz4 => {
+            raw.min(COMPRESSED_PREFIX_LEN + lz4_flex::block::compress(v).len() as u64)
+        }
+        _ => raw,
+    }
+}
 
 fn value(v: &[u8]) -> Value {
     Value::try_from(v).unwrap()
@@ -63,7 +77,11 @@ fn batch(t: u8, changes: &[Change]) -> Batch {
 /// Applies `changes`, written with one append, to `state`. Returns how
 /// many bytes of log they take: a delete of a key that isn't live writes
 /// nothing, and more than one record goes inside a Batch record.
-fn apply<'c>(state: &mut State, changes: impl IntoIterator<Item = &'c Change>) -> u64 {
+fn apply<'c>(
+    state: &mut State,
+    changes: impl IntoIterator<Item = &'c Change>,
+    compression: Compression,
+) -> u64 {
     let mut bytes = 0;
     let mut records = 0;
     for (k, v) in changes {
@@ -71,7 +89,7 @@ fn apply<'c>(state: &mut State, changes: impl IntoIterator<Item = &'c Change>) -
         let len = match v {
             Some(v) => {
                 state.insert(k, v.clone());
-                v.len() as u64
+                stored_len(compression, v)
             }
             None if state.remove(&k).is_some() => 0,
             None => continue,
@@ -86,17 +104,24 @@ fn apply<'c>(state: &mut State, changes: impl IntoIterator<Item = &'c Change>) -
 }
 
 /// Bytes of record the live keys of `state` take.
-pub fn live_len(state: &State) -> u64 {
+pub fn live_len(state: &State, compression: Compression) -> u64 {
     state
         .values()
-        .map(|v| HEADER_LEN + KEY_LEN + v.len() as u64)
+        .map(|v| HEADER_LEN + KEY_LEN + stored_len(compression, v))
         .sum()
 }
 
 /// Runs `op` against `store` as thread `t` and applies it to `state`,
 /// checking that a `Get` reads what `state` holds. Returns the bytes of log
-/// it wrote. The caller does `Reopen`.
-pub fn run<F: Fs>(store: &Inner<F>, t: u8, state: &mut State, op: &Op) -> u64 {
+/// it wrote, with values compressed by `compression`. The caller does
+/// `Reopen`.
+pub fn run<F: Fs>(
+    store: &Inner<F>,
+    t: u8,
+    state: &mut State,
+    op: &Op,
+    compression: Compression,
+) -> u64 {
     if let Op::Get(k) = op {
         let got = store.get(&key(t, *k)).unwrap();
         assert_eq!(
@@ -108,7 +133,7 @@ pub fn run<F: Fs>(store: &Inner<F>, t: u8, state: &mut State, op: &Op) -> u64 {
         return 0;
     }
     write(store, t, op).unwrap();
-    apply(state, &changes(op))
+    apply(state, &changes(op), compression)
 }
 
 /// Runs `op`, a write or `Compact`, against `store` as thread `t`. A group
@@ -122,7 +147,7 @@ pub fn write<F: Fs>(store: &Inner<F>, t: u8, op: &Op) -> Result<(), Error> {
         Op::Group(writes) => {
             let group: Vec<Write> = writes
                 .iter()
-                .map(|w| Write::Batch(batch(t, w).ops))
+                .map(|w| Write::Batch(batch(t, w).ops).compress(store.compression()))
                 .collect();
             let results = store.commit(&group);
             assert!(
@@ -150,7 +175,7 @@ pub fn changes(op: &Op) -> Vec<Change> {
 pub fn check<F: Fs>(store: &Inner<F>, t: u8, state: &State) {
     let mut state = state.clone();
     for k in 0..KEY_SPACE {
-        run(store, t, &mut state, &Op::Get(k));
+        run(store, t, &mut state, &Op::Get(k), Compression::None);
     }
 }
 
@@ -162,6 +187,16 @@ pub fn options(auto: bool) -> Options {
         parity: auto,
         segment_bytes: 100,
         auto_compact: auto.then(|| AutoCompact::new(50, 0)).flatten(),
+        ..Options::default()
+    }
+}
+
+/// [`options`], with values compressed with LZ4.
+#[cfg(test)]
+pub fn compressing(auto: bool) -> Options {
+    Options {
+        compression: Compression::Lz4,
+        ..options(auto)
     }
 }
 
@@ -196,15 +231,17 @@ impl<F: Fs + Clone> Model<F> {
             self.reopen();
         } else {
             let store = self.store.as_ref().expect("open between steps");
-            let wrote = run(store, 0, &mut self.state, op);
+            let compression = self.options.compression;
+            let wrote = run(store, 0, &mut self.state, op, compression);
             self.log_len = match op {
-                Op::Compact => live_len(&self.state),
+                Op::Compact => live_len(&self.state, compression),
                 _ => self.log_len + wrote,
             };
         }
         let on_disk = self.on_disk();
+        let live = live_len(&self.state, self.options.compression);
         if self.options.auto_compact.is_some() {
-            assert!(on_disk >= live_len(&self.state), "{on_disk} bytes of log");
+            assert!(on_disk >= live, "{on_disk} bytes of log");
         } else {
             assert_eq!(on_disk, self.log_len);
         }
@@ -255,24 +292,49 @@ mod tests {
     use super::*;
     use crate::fs::OsFs;
 
-    fn changes() -> impl Strategy<Value = Vec<Change>> {
-        let value = prop::collection::vec(any::<u8>(), 1..64);
-        prop::collection::vec((0..KEY_SPACE / 2, prop::option::of(value)), 0..6)
+    fn random() -> BoxedStrategy<Vec<u8>> {
+        prop::collection::vec(any::<u8>(), 1..64).boxed()
+    }
+
+    /// Random bytes, which LZ4 cannot shrink, or a run of one byte, which
+    /// it can from 17 bytes.
+    fn compressible() -> BoxedStrategy<Vec<u8>> {
+        prop_oneof![
+            random(),
+            (any::<u8>(), 1..64usize).prop_map(|(b, n)| vec![b; n]),
+        ]
+        .boxed()
+    }
+
+    fn changes(value: fn() -> BoxedStrategy<Vec<u8>>) -> impl Strategy<Value = Vec<Change>> {
+        prop::collection::vec((0..KEY_SPACE / 2, prop::option::of(value())), 0..6)
     }
 
     /// Keys from half the key space, so they collide more.
-    fn op() -> impl Strategy<Value = Op> {
+    fn op_of(value: fn() -> BoxedStrategy<Vec<u8>>) -> impl Strategy<Value = Op> {
         let key = 0..KEY_SPACE / 2;
-        let value = || prop::collection::vec(any::<u8>(), 1..64);
         prop_oneof![
             4 => (key.clone(), value()).prop_map(|(k, v)| Op::Set(k, v)),
             3 => key.clone().prop_map(Op::Get),
             2 => key.prop_map(Op::Delete),
             1 => Just(Op::Reopen),
             1 => Just(Op::Compact),
-            2 => changes().prop_map(Op::Batch),
-            1 => prop::collection::vec(changes(), 1..4).prop_map(Op::Group),
+            2 => changes(value).prop_map(Op::Batch),
+            1 => prop::collection::vec(changes(value), 1..4).prop_map(Op::Group),
         ]
+    }
+
+    fn op() -> impl Strategy<Value = Op> {
+        op_of(random)
+    }
+
+    fn matches_a_map(options: Options, ops: &[Op]) {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut model = Model::new(OsFs, tmp.path(), options);
+        for op in ops {
+            model.step(op);
+        }
+        model.finish();
     }
 
     /// The cases an earlier model test shrank failures to, before its
@@ -311,9 +373,9 @@ mod tests {
     /// Each thread has keys and a map of its own. A reopen in a thread
     /// becomes a compaction, since the threads share the store, and
     /// automatic compaction runs on the store's thread.
-    fn threads_match(auto: bool, ops: &[Vec<Op>]) {
+    fn threads_match(options: Options, ops: &[Vec<Op>]) {
         let tmp = tempfile::tempdir().unwrap();
-        let store = Store::open_in_background(OsFs, tmp.path(), options(auto)).unwrap();
+        let store = Store::open_in_background(OsFs, tmp.path(), options).unwrap();
         let states: Vec<State> = thread::scope(|scope| {
             let threads: Vec<_> = ops
                 .iter()
@@ -328,7 +390,7 @@ mod tests {
                             } else {
                                 op
                             };
-                            run(store, t as u8, &mut state, op);
+                            run(store, t as u8, &mut state, op, options.compression);
                         }
                         state
                     })
@@ -343,7 +405,7 @@ mod tests {
         assert_eq!(store.len(), live);
         store.verify().unwrap();
         drop(store);
-        let store = Store::open_in_background(OsFs, tmp.path(), options(auto)).unwrap();
+        let store = Store::open_in_background(OsFs, tmp.path(), options).unwrap();
         for (t, state) in states.iter().enumerate() {
             check(&store, t as u8, state);
         }
@@ -356,7 +418,7 @@ mod tests {
     #[test]
     fn threads_match_their_maps_in_the_case_once_shrunk_to() {
         threads_match(
-            true,
+            options(true),
             &[
                 vec![
                     Op::Get(2),
@@ -532,7 +594,26 @@ mod tests {
             auto in any::<bool>(),
             ops in prop::collection::vec(prop::collection::vec(op(), 1..30), THREADS as usize),
         ) {
-            threads_match(auto, &ops);
+            threads_match(options(auto), &ops);
+        }
+
+        #[test]
+        fn a_compressing_store_matches_a_map(
+            auto in any::<bool>(),
+            ops in prop::collection::vec(op_of(compressible), 1..40),
+        ) {
+            matches_a_map(compressing(auto), &ops);
+        }
+
+        #[test]
+        fn threads_on_one_compressing_store_match_their_own_maps(
+            auto in any::<bool>(),
+            ops in prop::collection::vec(
+                prop::collection::vec(op_of(compressible), 1..30),
+                THREADS as usize,
+            ),
+        ) {
+            threads_match(compressing(auto), &ops);
         }
     }
 }

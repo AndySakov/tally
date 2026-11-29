@@ -64,6 +64,13 @@ pub enum CorruptionReason {
     /// whose blocks are damaged, and the next `open` writes it again.
     /// Reported at the segment's base.
     Parity,
+    /// A compressed value whose record passed its checksums does not
+    /// decompress to the length it gives.
+    Decompress,
+    /// A record's type byte has a flag its kind cannot have, such as
+    /// compressed on a Delete or inside a batch on a Batch, or a compressed
+    /// value too short for its codec byte and length, or of length zero.
+    BadFlags,
 }
 
 impl Display for CorruptionReason {
@@ -90,6 +97,8 @@ impl Display for CorruptionReason {
             ),
             CorruptionReason::Manifest => write!(f, "the manifest is damaged"),
             CorruptionReason::Parity => write!(f, "a sealed segment's parity is damaged"),
+            CorruptionReason::Decompress => write!(f, "compressed value does not decompress"),
+            CorruptionReason::BadFlags => write!(f, "record flags do not fit its type"),
         }
     }
 }
@@ -97,6 +106,9 @@ impl Display for CorruptionReason {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnsupportedReason {
     UnknownType(u8),
+    /// A compressed value's codec byte names a codec this build does not
+    /// have: a newer version's, or one left out of this build.
+    UnknownCodec(u8),
     /// A segment file this version can't read, or a `tally.log`: written
     /// by another version of tally, or not tally's.
     OtherFormat,
@@ -111,6 +123,9 @@ impl Display for UnsupportedReason {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             UnsupportedReason::UnknownType(byte) => write!(f, "unknown record type {:#04x}", byte),
+            UnsupportedReason::UnknownCodec(byte) => {
+                write!(f, "value compressed with unknown codec {:#04x}", byte)
+            }
             UnsupportedReason::OtherFormat => {
                 write!(
                     f,

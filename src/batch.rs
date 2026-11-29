@@ -14,7 +14,11 @@ impl Batch {
     }
 
     pub fn set(&mut self, key: Key, value: Value) -> &mut Batch {
-        self.ops.push(Op::Set { key, value });
+        self.ops.push(Op::Set {
+            key,
+            value,
+            compressed: false,
+        });
         self
     }
 
