@@ -64,6 +64,9 @@ pub(crate) enum Phase {
     Renamed,
     /// The copies are durable under the segment's name, and in the list.
     Copied,
+    /// Before each run of leaves a repoint points at the copies, holding
+    /// nothing, so writes go on.
+    Repointing,
     /// The index points at the copies; the cleaned segments are still there.
     Repointed,
     /// The cleaned segments are out of the list; their files are still there.

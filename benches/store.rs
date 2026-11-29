@@ -186,27 +186,57 @@ fn concurrent_set(c: &mut Criterion) {
 }
 
 fn get(c: &mut Criterion) {
-    const N: u64 = 10_000;
     let mut group = c.benchmark_group("get");
     group.throughput(Throughput::Elements(1));
+    for n in [10_000u64, 1_000_000] {
+        let tmp = tempfile::tempdir().unwrap();
+        let value_len = if n > 10_000 { 100 } else { VALUE_LEN };
+        write_fixture(tmp.path(), n, value_len);
+        let store = Store::open(tmp.path()).unwrap();
+        let keys: Vec<Key> = (0..n).map(key).collect();
 
+        // A stride coprime to n visits every key, not just neighbours.
+        let mut i = 0usize;
+        let hit = format!("hit, {value_len}B value, warm cache");
+        group.bench_with_input(BenchmarkId::new(hit, n), &n, |b, _| {
+            b.iter(|| {
+                i = (i + 7919) % keys.len();
+                black_box(store.get(&keys[i]).unwrap())
+            })
+        });
+
+        // Shares its first 8 bytes with every key, as a key of a
+        // prefixed table would.
+        let missing = Key::try_from(&b"key-0000absent"[..]).unwrap();
+        group.bench_with_input(BenchmarkId::new("miss", n), &n, |b, _| {
+            b.iter(|| black_box(store.get(&missing).unwrap()))
+        });
+    }
+    group.finish();
+}
+
+/// Reading 1,000 keys in order, against 1,000 `get`s of the same keys.
+fn range(c: &mut Criterion) {
+    const N: u64 = 100_000;
+    let mut group = c.benchmark_group("range");
+    group.throughput(Throughput::Elements(1_000));
     let tmp = tempfile::tempdir().unwrap();
-    write_fixture(tmp.path(), N, VALUE_LEN);
+    write_fixture(tmp.path(), N, 100);
     let store = Store::open(tmp.path()).unwrap();
-    let keys: Vec<Key> = (0..N).map(key).collect();
-
-    // A stride coprime to N visits every key, not just neighbours.
-    let mut i = 0usize;
-    group.bench_function("hit, 1KiB value, warm cache", |b| {
+    let (from, to) = (key_bytes(50_000), key_bytes(51_000));
+    group.bench_function("1,000 keys, 100B values", |b| {
         b.iter(|| {
-            i = (i + 7919) % keys.len();
-            black_box(store.get(&keys[i]).unwrap())
+            let read = store.range(from.as_bytes()..to.as_bytes());
+            assert_eq!(read.map(Result::unwrap).count(), 1_000);
         })
     });
-
-    let missing = Key::try_from(&b"absent"[..]).unwrap();
-    group.bench_function("miss", |b| {
-        b.iter(|| black_box(store.get(&missing).unwrap()))
+    let keys: Vec<Key> = (50_000..51_000).map(key).collect();
+    group.bench_function("1,000 gets, 100B values", |b| {
+        b.iter(|| {
+            for key in &keys {
+                black_box(store.get(key).unwrap());
+            }
+        })
     });
     group.finish();
 }
@@ -284,5 +314,14 @@ fn write(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, set, concurrent_set, write, get, open, compact);
+criterion_group!(
+    benches,
+    set,
+    concurrent_set,
+    write,
+    get,
+    range,
+    open,
+    compact
+);
 criterion_main!(benches);

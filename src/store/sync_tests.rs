@@ -208,6 +208,44 @@ fn a_failed_sync_poisons_reads_of_what_it_lost_and_a_reopen_has_the_last_sync() 
 }
 
 #[test]
+fn a_snapshot_reads_what_a_failed_sync_lost_as_poisoned_and_the_rest_as_it_was() {
+    let fs = MemFs::new();
+    let store = open_on(&fs, SyncMode::Never);
+    store.set(key(b"a"), value(b"1")).unwrap();
+    store.set(key(b"c"), value(b"1")).unwrap();
+    store.sync().unwrap();
+    let synced = store.snapshot();
+    store.set(key(b"a"), value(b"2")).unwrap();
+    store.set(key(b"b"), value(b"2")).unwrap();
+    let unsynced = store.snapshot();
+    fs.fail_one_sync_after(0);
+    assert!(matches!(store.sync(), Err(Error::Io(_))));
+    fs.fail_syncs(false);
+
+    let read = |snapshot: &Snapshot<MemFs>, k: &[u8]| {
+        Ok(snapshot.get(&key(k))?.map(|v| v.as_bytes().to_vec()))
+    };
+    assert!(matches!(read(&unsynced, b"a"), Err(Error::Poisoned)));
+    assert!(matches!(read(&unsynced, b"b"), Err(Error::Poisoned)));
+    assert_eq!(read(&unsynced, b"c").unwrap(), Some(b"1".to_vec()));
+    let items: Vec<_> = unsynced
+        .iter()
+        .map(|item| item.map(|(k, v)| (k.as_bytes().to_vec(), v.as_bytes().to_vec())))
+        .collect();
+    assert!(matches!(
+        items[..2],
+        [Err(Error::Poisoned), Err(Error::Poisoned)]
+    ));
+    assert_eq!(items[2].as_ref().unwrap(), &(b"c".to_vec(), b"1".to_vec()));
+    assert_eq!(items.len(), 3);
+    assert_eq!(read(&synced, b"a").unwrap(), Some(b"1".to_vec()));
+    assert_eq!(read(&synced, b"b").unwrap(), None);
+    drop(store);
+    assert!(matches!(read(&unsynced, b"a"), Err(Error::Poisoned)));
+    assert_eq!(read(&synced, b"a").unwrap(), Some(b"1".to_vec()));
+}
+
+#[test]
 fn a_roll_syncs_the_segment_it_seals_before_the_next_exists() {
     let fs = MemFs::new();
     let options = Options {

@@ -1,0 +1,197 @@
+//! Snapshots and ranges (DESIGN.md, Snapshots).
+
+use std::iter::FusedIterator;
+use std::ops::{Bound, RangeBounds};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use super::{Inner, Segments, holding, read_set};
+use crate::fs::{Fs, OsFs};
+use crate::index::{Entry, Tree};
+use crate::{Error, Key, Value};
+
+/// The store as it was at one moment: every write that returned before
+/// [`Store::snapshot`](crate::Store::snapshot) was called, and none that
+/// starts after it. The writes of a group, a batch's among them, are in
+/// it all or not at all.
+///
+/// Taking one is O(1). It holds the index as it was and the segment files
+/// that index points into, open, so it reads the same values after a
+/// compaction has removed them, and after the store is dropped. A file
+/// removed while a snapshot holds it keeps its disk space until the
+/// snapshot, and every clone of it, is dropped. It holds no lock: writes,
+/// compaction and other snapshots go on.
+///
+/// On the real file system it is `Send` and `Sync`, and cloning it is
+/// O(1).
+pub struct Snapshot<F: Fs = OsFs> {
+    tree: Tree,
+    segments: Segments<F::File>,
+    poisoned: Arc<AtomicBool>,
+}
+
+impl<F: Fs> Clone for Snapshot<F> {
+    fn clone(&self) -> Self {
+        Snapshot {
+            tree: self.tree.clone(),
+            segments: Arc::clone(&self.segments),
+            poisoned: Arc::clone(&self.poisoned),
+        }
+    }
+}
+
+/// `bound` with its key copied.
+fn owned<K: AsRef<[u8]>>(bound: Bound<&K>) -> Bound<Box<[u8]>> {
+    bound.map(|key| Box::from(key.as_ref()))
+}
+
+fn as_ref(bound: &Bound<Box<[u8]>>) -> Bound<&[u8]> {
+    bound.as_ref().map(|key| &**key)
+}
+
+impl<F: Fs> Snapshot<F> {
+    /// The value `key` had, or `None` if it wasn't live. Read and checked
+    /// as [`Store::get`](crate::Store::get) reads one. `Poisoned` for a
+    /// write a failed sync has since cut from the log.
+    pub fn get(&self, key: &Key) -> Result<Option<Value>, Error> {
+        let Some(entry) = self.tree.get(key.as_bytes()) else {
+            return Ok(None);
+        };
+        self.read(&entry, key.as_bytes())
+            .map(|(_, value)| Some(value))
+    }
+
+    /// The live keys within `range` and their values, in byte order of
+    /// the keys, from either end. A bound need not be a valid key. A
+    /// range whose start is past its end holds nothing.
+    pub fn range<K: AsRef<[u8]>, R: RangeBounds<K>>(&self, range: R) -> Iter<F> {
+        self.iter_from(owned(range.start_bound()), owned(range.end_bound()))
+    }
+
+    /// Every live key and its value, in byte order of the keys.
+    pub fn iter(&self) -> Iter<F> {
+        self.iter_from(Bound::Unbounded, Bound::Unbounded)
+    }
+
+    /// How many keys were live.
+    #[expect(clippy::len_without_is_empty)]
+    pub fn len(&self) -> u64 {
+        self.tree.len()
+    }
+
+    fn iter_from(&self, lower: Bound<Box<[u8]>>, upper: Bound<Box<[u8]>>) -> Iter<F> {
+        Iter {
+            snapshot: self.clone(),
+            lower,
+            upper,
+            front: Vec::new(),
+            back: Vec::new(),
+        }
+    }
+
+    /// The Set record of `key` that `entry` points at. The snapshot holds
+    /// every segment its index points into, so an entry no segment holds
+    /// lies past where a failed sync cut its segment back.
+    fn read(&self, entry: &Entry, key: &[u8]) -> Result<(Key, Value), Error> {
+        let Some(segment) = holding(&self.segments, entry.offset) else {
+            if self.poisoned.load(Ordering::Acquire) {
+                return Err(Error::Poisoned);
+            }
+            panic!("a snapshot's entry points outside its segments");
+        };
+        read_set(&**segment, entry, key)
+    }
+}
+
+/// The keys and values of a range of a [`Snapshot`], in byte order of the
+/// keys, from either end. Each value is read from the log and checked as
+/// it is yielded, as [`Store::get`](crate::Store::get) reads one. An error
+/// is about that key alone: iteration goes on with the next.
+pub struct Iter<F: Fs = OsFs> {
+    snapshot: Snapshot<F>,
+    /// Keys left from the front are past this, and from the back below
+    /// `upper`: each moves past every key yielded from its end.
+    lower: Bound<Box<[u8]>>,
+    upper: Bound<Box<[u8]>>,
+    /// The rest of a leaf read from the front, least last, and from the
+    /// back, greatest last. Either may hold keys the other end has since
+    /// yielded, which the bound it moved stops.
+    front: Vec<(Box<[u8]>, Entry)>,
+    back: Vec<(Box<[u8]>, Entry)>,
+}
+
+fn below(key: &[u8], upper: &Bound<Box<[u8]>>) -> bool {
+    match upper {
+        Bound::Unbounded => true,
+        Bound::Included(upper) => key <= upper,
+        Bound::Excluded(upper) => key < upper,
+    }
+}
+
+fn above(key: &[u8], lower: &Bound<Box<[u8]>>) -> bool {
+    match lower {
+        Bound::Unbounded => true,
+        Bound::Included(lower) => key >= lower,
+        Bound::Excluded(lower) => key > lower,
+    }
+}
+
+impl<F: Fs> Iterator for Iter<F> {
+    type Item = Result<(Key, Value), Error>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.front.is_empty() {
+            let tree = &self.snapshot.tree;
+            tree.fill_front(as_ref(&self.lower), as_ref(&self.upper), &mut self.front);
+            self.front.reverse();
+        }
+        let (key, entry) = self.front.pop()?;
+        if !below(&key, &self.upper) {
+            self.front.clear();
+            return None;
+        }
+        let read = self.snapshot.read(&entry, &key);
+        self.lower = Bound::Excluded(key);
+        Some(read)
+    }
+}
+
+impl<F: Fs> DoubleEndedIterator for Iter<F> {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        if self.back.is_empty() {
+            let tree = &self.snapshot.tree;
+            tree.fill_back(as_ref(&self.lower), as_ref(&self.upper), &mut self.back);
+            self.back.reverse();
+        }
+        let (key, entry) = self.back.pop()?;
+        if !above(&key, &self.lower) {
+            self.back.clear();
+            return None;
+        }
+        let read = self.snapshot.read(&entry, &key);
+        self.upper = Bound::Excluded(key);
+        Some(read)
+    }
+}
+
+impl<F: Fs> FusedIterator for Iter<F> {}
+
+impl<F: Fs> Inner<F> {
+    /// The index as last published and the segments it points into, taken
+    /// under the index's read lock. Segments leave the list only once a
+    /// published index no longer points into them, and no index can be
+    /// published while the lock is held, so the list holds every one this
+    /// index points into.
+    pub(crate) fn snapshot(&self) -> Snapshot<F> {
+        let tree = self.tree();
+        Snapshot {
+            tree: tree.clone(),
+            segments: self.segments(),
+            poisoned: Arc::clone(&self.poisoned),
+        }
+    }
+
+    pub(crate) fn range<K: AsRef<[u8]>, R: RangeBounds<K>>(&self, range: R) -> Iter<F> {
+        self.snapshot().range(range)
+    }
+}

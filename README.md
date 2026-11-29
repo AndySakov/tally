@@ -9,7 +9,8 @@ workload that writes parity, and 17,699,965 more of the same workload with value
 
 v1 is done. tally is an embedded library for one process, shared by its threads:
 
-- an append-only log split into segment files, with an in-memory index of 16 bytes per key;
+- an append-only log split into segment files, with an in-memory index of the keys in byte order;
+- range scans from either end, and snapshots that cost O(1) and read alongside writes and compaction;
 - writes of one record, or of a batch that applies all or nothing, each with one fsync, shared by writes from
   other threads that arrive while it waits, or, if asked, fsynced on a timer or only on `sync`;
 - reads that take no lock while they read, alongside writes and compaction;
@@ -47,6 +48,25 @@ fn main() -> Result<(), tally::Error> {
 
 Keys are 1 byte to 1 KiB and values 1 byte to 16 MiB. `Key::try_from` and `Value::try_from` refuse anything
 else, so `set` never sees invalid input. A second `open` of the same directory fails with `Error::Locked`.
+
+Keys are in byte order. `range` and `iter` read the live keys from either end, as of the moment they are called,
+and `snapshot` keeps that moment to read later. A snapshot is two `Arc` clones and holds no lock: writes and
+compaction go on, and it holds all of a batch or none of it.
+
+```rust
+let snapshot = store.snapshot();
+store.set(Key::try_from(&b"user:44"[..])?, Value::try_from(&b"Edsger"[..])?)?;
+let users: Vec<_> = snapshot.range(&b"user:"[..]..&b"user;"[..]).rev().collect::<Result<_, _>>()?;
+assert_eq!(users.len(), 1); // user:43; user:44 came after the snapshot
+assert_eq!(store.range(&b"user:"[..]..&b"user;"[..]).count(), 2);
+```
+
+A snapshot holds open the segment files its index points into, so it reads the same values after compaction has
+removed them, and after the store is dropped. That relies on POSIX unlink semantics: a removed file stays readable
+until its last descriptor closes. Windows is not supported, since an open handle blocks deletion there. The cost is
+disk space: as in LMDB, where a long read transaction keeps freed pages from reuse and the file grows, a segment
+compaction removes keeps its space until every snapshot holding it, and every iterator taken from one, is dropped.
+Hold snapshots briefly on a store that is compacting.
 
 Every method takes `&self`. To use a store from several threads, put it in an `Arc`: writes that arrive
 together share one fsync. If an fsync fails, that write returns the error and every later write returns
@@ -186,9 +206,9 @@ Each layer below was checked by breaking the code on purpose and watching it fai
   run on the same directory. Every other run, four threads share the store, each with keys of its own, and half the runs use `SyncMode::Never`
   or `SyncMode::every(1 ms)`. Every acknowledged operation must survive. CI runs 1,000 runs on Linux. Making `set` update the
   index without writing the record fails it.
-- **Model test** (`src/model.rs`): random sets, gets, deletes, batches, groups, compactions and reopens against a
-  `BTreeMap`, with 100-byte segments and, in half the cases, automatic compaction with no floor, checking every read
-  and the log's length. A second test runs four threads on one store, each against its own map, with compactions between them. The same broken
+- **Model test** (`src/model.rs`): random sets, gets, deletes, batches, groups, compactions, reopens, ranges and
+  snapshots against a `BTreeMap`, with 100-byte segments and, in half the cases, automatic compaction with no floor,
+  checking every read and the log's length, and every snapshot after every later step against the map as it was. A second test runs four threads on one store, each against its own map, with compactions between them. The same broken
   `set` fails it, and so does dropping the Delete records compaction must keep. Both run again with values
   compressed.
 - **Fuzzing** (`fuzz/`): `decode` on arbitrary bytes at arbitrary offsets, `open` on cut, changed and zeroed logs, `hint` on damaged hint files,
