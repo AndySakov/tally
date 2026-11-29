@@ -84,8 +84,8 @@ parity files behind as it compacts, and a later `repair` could restore from them
 
 ## Numbers
 
-Criterion on an M1 Pro running macOS, where `sync_all` is `F_FULLFSYNC` and flushes the drive's cache, measured on
-2026-11-25.
+Criterion on an M1 Pro running macOS, where `sync_all` is `F_FULLFSYNC` and flushes the drive's cache, measured
+from 2026-11-25 to 2026-11-26.
 
 | Operation | Time |
 | --- | --- |
