@@ -24,6 +24,7 @@ fn options(parity: bool) -> Options {
         auto_compact: None,
         segment_bytes: 300_000,
         parity,
+        ..Options::default()
     }
 }
 

@@ -19,7 +19,7 @@ use crate::fs::{Fs, LogFile};
 /// under a CRC32C.
 pub(crate) const FILE_HEADER_LEN: u64 = 17;
 const MAGIC: &[u8; 4] = b"TLYS";
-const VERSION: u8 = 3;
+const VERSION: u8 = 4;
 
 fn file_header(base: u64) -> [u8; FILE_HEADER_LEN as usize] {
     let mut header = [0u8; FILE_HEADER_LEN as usize];
@@ -297,9 +297,9 @@ mod tests {
     /// Computed independently of this crate, with a Python CRC32C.
     const HEADER_AT_100: [u8; 17] = [
         0x54, 0x4c, 0x59, 0x53, // "TLYS"
-        0x03, // version
+        0x04, // version
         0x64, 0, 0, 0, 0, 0, 0, 0, // base: 100
-        0x8c, 0xde, 0x35, 0x8d, // CRC32C of the 13 bytes before
+        0x96, 0x10, 0x55, 0x4a, // CRC32C of the 13 bytes before
     ];
 
     #[test]
@@ -337,7 +337,7 @@ mod tests {
             check_file_header(&fs.open_existing(Path::new("/s")).unwrap(), base).unwrap()
         };
         let mut with_records = HEADER_AT_100.to_vec();
-        with_records.push(0x31);
+        with_records.push(0x01);
         assert_eq!(check(&with_records, 100), FileHeader::Valid);
         assert_eq!(check(&with_records, 0), FileHeader::Damaged);
         assert_eq!(check(&HEADER_AT_100[..9], 100), FileHeader::Torn);

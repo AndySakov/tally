@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 
 use arbitrary::Arbitrary;
 use libfuzzer_sys::fuzz_target;
-use tally::{Key, Options, Store, Value};
+use tally::{Compression, Key, Options, Store, Value};
 
 #[derive(Arbitrary, Debug)]
 struct Damage {
@@ -28,6 +28,9 @@ struct Damage {
 
 #[derive(Arbitrary, Debug)]
 struct Input {
+    /// Values compressed with LZ4, each a run of one byte broken every 16
+    /// bytes, so that it compresses and the sets still fill segments.
+    compress: bool,
     sets: Vec<(u8, u16, u8)>,
     damage: Vec<Damage>,
 }
@@ -51,10 +54,18 @@ fuzz_target!(|input: Input| {
     let mut options = Options::default();
     options.auto_compact = None;
     options.segment_bytes = 8 << 10;
+    if input.compress {
+        options.compression = Compression::Lz4;
+    }
     let store = tally::fuzz::open_inline(dir.path(), options).unwrap();
     let mut written: HashMap<u8, Vec<Vec<u8>>> = HashMap::new();
     for (k, len, byte) in input.sets.into_iter().take(200) {
-        let value = vec![byte; usize::from(len % 3000) + 1];
+        let mut value = vec![byte; usize::from(len % 3000) + 1];
+        if input.compress {
+            for (i, b) in value.iter_mut().enumerate().step_by(16) {
+                *b = i as u8;
+            }
+        }
         store
             .set(key(k), Value::try_from(&value[..]).unwrap())
             .unwrap();

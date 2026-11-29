@@ -18,7 +18,7 @@ pub(crate) const MANIFEST_NAME: &str = "tally.manifest";
 /// Where a new manifest is written before it is renamed over the old one.
 pub(crate) const NEW_MANIFEST_NAME: &str = "tally.manifest.new";
 const MAGIC: &[u8; 4] = b"TLYM";
-const VERSION: u8 = 3;
+const VERSION: u8 = 4;
 const PREFIX_LEN: u64 = 13;
 const CHECKSUM_LEN: u64 = 4;
 
@@ -111,11 +111,11 @@ mod tests {
     /// Computed independently of this crate, with a Python CRC32C.
     const BASES_0_AND_21: [u8; 33] = [
         0x54, 0x4c, 0x59, 0x4d, // "TLYM"
-        0x03, // version
+        0x04, // version
         2, 0, 0, 0, 0, 0, 0, 0, // count
         0, 0, 0, 0, 0, 0, 0, 0, // 0
         21, 0, 0, 0, 0, 0, 0, 0, // 21
-        0x97, 0x8d, 0xc9, 0xa4, // CRC32C of the 29 bytes before
+        0x44, 0xff, 0x47, 0x6e, // CRC32C of the 29 bytes before
     ];
 
     fn read_bytes(bytes: &[u8]) -> Result<Option<Vec<u64>>, Error> {
@@ -154,7 +154,7 @@ mod tests {
         }
         assert!(damaged(&BASES_0_AND_21[..32]));
         assert!(damaged(b""));
-        let none = [0x54, 0x4c, 0x59, 0x4d, 3, 0, 0, 0, 0, 0, 0, 0, 0];
+        let none = [0x54, 0x4c, 0x59, 0x4d, 4, 0, 0, 0, 0, 0, 0, 0, 0];
         assert!(damaged(
             &[&none[..], &crc32c::crc32c(&none).to_le_bytes()].concat()
         ));
@@ -165,7 +165,7 @@ mod tests {
     #[test]
     fn a_manifest_of_another_version_is_refused() {
         let mut bytes = BASES_0_AND_21;
-        bytes[4] = 4;
+        bytes[4] = 3;
         assert!(matches!(
             read_bytes(&bytes),
             Err(Error::Unsupported {

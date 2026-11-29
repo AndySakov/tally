@@ -42,7 +42,7 @@ fn value(len: usize) -> Value {
 fn encode_set(out: &mut Vec<u8>, key: &[u8], value: &[u8]) {
     let offset = out.len() as u64;
     let mut header = [0u8; 19];
-    header[4] = 0x31;
+    header[4] = 0x01;
     header[5..7].copy_from_slice(&(key.len() as u16).to_le_bytes());
     header[7..11].copy_from_slice(&(value.len() as u32).to_le_bytes());
     let mut digest = crc_fast::Digest::new(crc_fast::CrcAlgorithm::Crc64Nvme);
@@ -66,8 +66,8 @@ fn write_fixture(dir: &Path, n: u64, value_len: usize) {
     for i in 0..n {
         encode_set(&mut out, key_bytes(i).as_bytes(), &value_bytes);
     }
-    // Magic, version 3, base 0, and the CRC32C of those 13 bytes.
-    let mut file = b"TLYS\x03".to_vec();
+    // Magic, version 4, base 0, and the CRC32C of those 13 bytes.
+    let mut file = b"TLYS\x04".to_vec();
     file.extend_from_slice(&0u64.to_le_bytes());
     file.extend_from_slice(&crc32c::crc32c(&file).to_le_bytes());
     file.extend_from_slice(&out);

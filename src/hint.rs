@@ -25,7 +25,7 @@ use crate::fs::{LogFile, buffer_for};
 use crate::record::{FIELDS_LEN, Fields, Kind, decode_fields};
 
 const MAGIC: &[u8; 4] = b"TLYH";
-const VERSION: u8 = 3;
+const VERSION: u8 = 4;
 const PREFIX_LEN: u64 = 5;
 const TRAILER_LEN: u64 = 24;
 const FLUSH_AT: usize = 1 << 20;
@@ -337,6 +337,7 @@ mod tests {
             place,
             key_len: key.len() as u16,
             value_len,
+            compressed: false,
         };
         (fields, key.to_vec())
     }
@@ -377,14 +378,29 @@ mod tests {
     #[test]
     fn the_bytes_of_a_two_entry_hint() {
         let bytes = write(&[set(b"a", 2), set(b"bc", 1)], 22 + 22);
-        let mut expected = b"TLYH\x03".to_vec();
-        expected.extend_from_slice(&[0x31, 1, 0, 2, 0, 0, 0, b'a']);
-        expected.extend_from_slice(&[0x31, 2, 0, 1, 0, 0, 0, b'b', b'c']);
+        let mut expected = b"TLYH\x04".to_vec();
+        expected.extend_from_slice(&[0x01, 1, 0, 2, 0, 0, 0, b'a']);
+        expected.extend_from_slice(&[0x01, 2, 0, 1, 0, 0, 0, b'b', b'c']);
         expected.extend_from_slice(&2u64.to_le_bytes());
         expected.extend_from_slice(&44u64.to_le_bytes());
         // CRC-64/NVME of the bytes above, computed in Python.
-        expected.extend_from_slice(&0xc347098e2db51f9c_u64.to_le_bytes());
+        expected.extend_from_slice(&0x71b92f9b95b812f4_u64.to_le_bytes());
         assert_eq!(bytes, expected);
+    }
+
+    #[test]
+    fn the_bytes_of_a_compressed_entry() {
+        let (mut fields, key) = set(b"a", 15);
+        fields.compressed = true;
+        let bytes = write(&[(fields, key.clone())], 35);
+        let mut expected = b"TLYH\x04".to_vec();
+        expected.extend_from_slice(&[0x81, 1, 0, 15, 0, 0, 0, b'a']);
+        expected.extend_from_slice(&1u64.to_le_bytes());
+        expected.extend_from_slice(&35u64.to_le_bytes());
+        // CRC-64/NVME of the bytes above, computed in Python.
+        expected.extend_from_slice(&0x155882d4f7f40ce0_u64.to_le_bytes());
+        assert_eq!(bytes, expected);
+        assert_eq!(read(&bytes), Ok(vec![(fields, key, 0)]));
     }
 
     #[test]
@@ -401,14 +417,14 @@ mod tests {
             placed(Kind::Set, Place::Inner, b"b", 1),
         ];
         let bytes = write(&entries, 27 + 20 + 21);
-        let mut expected = b"TLYH\x03".to_vec();
-        expected.extend_from_slice(&[0x33, 0, 0, 8, 0, 0, 0]);
-        expected.extend_from_slice(&[0x72, 1, 0, 0, 0, 0, 0, b'a']);
-        expected.extend_from_slice(&[0x71, 1, 0, 1, 0, 0, 0, b'b']);
+        let mut expected = b"TLYH\x04".to_vec();
+        expected.extend_from_slice(&[0x03, 0, 0, 8, 0, 0, 0]);
+        expected.extend_from_slice(&[0x42, 1, 0, 0, 0, 0, 0, b'a']);
+        expected.extend_from_slice(&[0x41, 1, 0, 1, 0, 0, 0, b'b']);
         expected.extend_from_slice(&1u64.to_le_bytes());
         expected.extend_from_slice(&68u64.to_le_bytes());
         // CRC-64/NVME of the bytes above, computed in Python.
-        expected.extend_from_slice(&0x17b5baa2420c2382_u64.to_le_bytes());
+        expected.extend_from_slice(&0xda161daa03c89bfc_u64.to_le_bytes());
         assert_eq!(bytes, expected);
         assert_eq!(read(&bytes), Ok(at(&entries, &[0, 27, 47])));
     }
@@ -448,27 +464,31 @@ mod tests {
     #[test]
     fn a_hint_from_another_version_is_rejected() {
         let mut bytes = write(&[set(b"a", 2)], 22);
-        bytes[4] = 2;
+        bytes[4] = 3;
         reseal(&mut bytes);
         assert_eq!(read(&bytes), Err(Invalid::new("not a tally hint file")));
     }
 
     #[test]
     fn an_entry_that_breaks_a_record_rule_is_rejected() {
-        // Zero, unknown and older types, a Delete with a value, a Batch with
-        // a key, a batch inside a batch, an empty key, a key over the limit.
-        let bad: [&[u8]; 8] = [
+        // A zero type, reserved bits, a type of the version before, a
+        // Delete with a value, a Batch with a key, a batch inside a batch, a
+        // compressed Delete, a compressed value too short for its prefix,
+        // an empty key, a key over the limit.
+        let bad: [&[u8]; 10] = [
             &[0x00, 1, 0, 2, 0, 0, 0, b'a'],
-            &[0x39, 1, 0, 2, 0, 0, 0, b'a'],
-            &[0x11, 1, 0, 2, 0, 0, 0, b'a'],
-            &[0x32, 1, 0, 2, 0, 0, 0, b'a'],
-            &[0x33, 1, 0, 8, 0, 0, 0, b'a'],
-            &[0x73, 0, 0, 8, 0, 0, 0],
-            &[0x31, 0, 0, 2, 0, 0, 0],
-            &[0x31, 0x01, 0x04, 2, 0, 0, 0],
+            &[0x05, 1, 0, 2, 0, 0, 0, b'a'],
+            &[0x31, 1, 0, 2, 0, 0, 0, b'a'],
+            &[0x02, 1, 0, 2, 0, 0, 0, b'a'],
+            &[0x03, 1, 0, 8, 0, 0, 0, b'a'],
+            &[0x43, 0, 0, 8, 0, 0, 0],
+            &[0x82, 1, 0, 0, 0, 0, 0, b'a'],
+            &[0x81, 1, 0, 5, 0, 0, 0, b'a'],
+            &[0x01, 0, 0, 2, 0, 0, 0],
+            &[0x01, 0x01, 0x04, 2, 0, 0, 0],
         ];
         for entry in bad {
-            let mut bytes = b"TLYH\x03".to_vec();
+            let mut bytes = b"TLYH\x04".to_vec();
             bytes.extend_from_slice(entry);
             bytes.extend_from_slice(&[0; 24]);
             reseal(&mut bytes);

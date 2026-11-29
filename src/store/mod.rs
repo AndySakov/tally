@@ -14,8 +14,8 @@ use crate::fs::{Fs, LogFile, OsFs};
 use crate::hint;
 use crate::index::{Entry, Index};
 use crate::manifest;
-use crate::options::{AutoCompact, Options};
-use crate::record::{Fields, HEADER_LEN, Record, decode_header, decode_payload};
+use crate::options::{AutoCompact, Compression, Options};
+use crate::record::{Fields, HEADER_LEN, Record, decode_header, decode_payload, decompress};
 use crate::segment::{Segment, active_hint_name, create, log_name, parity_name};
 use crate::{Batch, CorruptionReason, Error, Key, Value};
 
@@ -161,6 +161,8 @@ pub struct Inner<F: Fs> {
     background: Option<Background>,
     /// Whether sealed segments get parity (`Options::parity`).
     parity: bool,
+    /// How writes compress values (`Options::compression`).
+    compression: Compression,
     /// Sealed segments waiting for their parity, by base: the oldest is
     /// written first.
     unprotected: Mutex<BTreeMap<u64, Arc<Segment<F::File>>>>,
@@ -509,8 +511,9 @@ impl<F: Fs> Store<F> {
         self.inner.compact()
     }
 
-    /// Reads every record in the log, checking both checksums of each, and
-    /// checks that they describe exactly the index in memory. `open` skips
+    /// Reads every record in the log, checking both checksums of each and
+    /// that each compressed value decompresses, and checks that they
+    /// describe exactly the index in memory. `open` skips
     /// the checksums of records a hint covers (DESIGN.md, Hint file); this
     /// is the full check, on demand. Reads the whole log and holds two
     /// sorted lists of 16 bytes per live key while it compares them. Then
@@ -601,6 +604,7 @@ impl<F: Fs> Inner<F> {
             background: (background && (options.auto_compact.is_some() || options.parity))
                 .then(Background::default),
             parity: options.parity,
+            compression: options.compression,
             unprotected: Mutex::default(),
             queue: Mutex::default(),
             committed: Condvar::new(),
@@ -725,7 +729,14 @@ impl<F: Fs> Inner<F> {
             Record::Set {
                 key: stored_key,
                 value,
-            } if *key == stored_key => Ok(Some(value)),
+                compressed,
+            } if *key == stored_key => {
+                if !compressed {
+                    return Ok(Some(value));
+                }
+                let value = decompress(value.as_bytes()).map_err(|err| err.at(entry.offset))?;
+                Ok(Some(value))
+            }
             Record::Set { .. } => Err(Error::Corruption {
                 offset: entry.offset,
                 reason: CorruptionReason::KeyMismatch,
@@ -772,7 +783,14 @@ impl<F: Fs> Inner<F> {
                 segment.base,
                 segment.end(),
                 false,
-                &mut |_| Ok(()),
+                &mut |read| {
+                    let fields = read.header.fields();
+                    if fields.compressed {
+                        let value = &read.payload[usize::from(fields.key_len)..];
+                        decompress(value).map_err(|err| err.at(read.offset))?;
+                    }
+                    Ok(())
+                },
             )?;
             if end != segment.end() {
                 return Err(mismatch(end));
@@ -801,6 +819,8 @@ impl<F: Fs> Inner<F> {
     }
 }
 
+#[cfg(test)]
+mod compression_tests;
 #[cfg(test)]
 mod parity_tests;
 #[cfg(test)]

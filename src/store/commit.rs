@@ -14,11 +14,9 @@ use crate::fs::{Fs, LogFile};
 use crate::hint;
 use crate::index::{Entry, Index};
 use crate::manifest;
-use crate::record::{
-    BATCH_PAYLOAD_LEN, Fields, Kind, Op, Place, encode_batch, encode_op, record_len,
-};
+use crate::record::{BATCH_PAYLOAD_LEN, Fields, Op, Place, encode_batch, encode_op, record_len};
 use crate::segment::{Segment, active_hint_name, create, hint_name, log_name};
-use crate::{Batch, Error, Key, Value};
+use crate::{Batch, Compression, Error, Key, Value};
 
 /// A write a caller asked for: one operation, or a batch.
 pub(crate) enum Write {
@@ -31,6 +29,18 @@ impl Write {
         match self {
             Write::One(op) => std::slice::from_ref(op),
             Write::Batch(ops) => ops,
+        }
+    }
+
+    /// Each Set's value compressed with `compression`, where that stores
+    /// it in fewer bytes. Done on the writer's thread before it queues, so
+    /// a leader never compresses another thread's values.
+    pub(crate) fn compress(self, compression: Compression) -> Write {
+        match self {
+            Write::One(op) => Write::One(op.compress(compression)),
+            Write::Batch(ops) => {
+                Write::Batch(ops.into_iter().map(|op| op.compress(compression)).collect())
+            }
         }
     }
 
@@ -233,13 +243,7 @@ impl<F: Fs> Inner<F> {
         let mut push =
             |fields, key: &[u8]| push_entry(&self.fs, &self.dir, active.base, writer, fields, key);
         let (place, mut pushed) = if framed {
-            let batch = Fields {
-                kind: Kind::Batch,
-                place: Place::Top,
-                key_len: 0,
-                value_len: BATCH_PAYLOAD_LEN,
-            };
-            (Place::Inner, push(batch, &[]))
+            (Place::Inner, push(Fields::batch(Place::Top), &[]))
         } else {
             (Place::Top, Ok(()))
         };
@@ -323,14 +327,19 @@ impl<F: Fs> Inner<F> {
     }
 
     pub(crate) fn set(&self, key: Key, value: Value) -> Result<(), Error> {
-        self.submit(Write::One(Op::Set { key, value }))
+        let op = Op::Set {
+            key,
+            value,
+            compressed: false,
+        };
+        self.submit(Write::One(op).compress(self.compression))
     }
 
     pub(crate) fn write(&self, batch: Batch) -> Result<(), Error> {
         if batch.is_empty() {
             return Ok(());
         }
-        self.submit(Write::Batch(batch.ops))
+        self.submit(Write::Batch(batch.ops).compress(self.compression))
     }
 
     pub(crate) fn delete(&self, key: Key) -> Result<(), Error> {
@@ -400,6 +409,13 @@ impl<F: Fs> Inner<F> {
                 .0;
         }
         queue
+    }
+
+    /// How `set` and `write` compress values, for tests that commit groups
+    /// themselves.
+    #[cfg(any(test, fuzzing))]
+    pub(crate) fn compression(&self) -> Compression {
+        self.compression
     }
 
     /// Writes `writes` as one group and returns each one's result, in order,

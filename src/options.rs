@@ -15,6 +15,11 @@ pub struct Options {
     /// as ZFS; parity already written is still used by `repair` and
     /// removed with its segment.
     pub parity: bool,
+    /// How writes compress the values they store (DESIGN.md, Compression).
+    /// Each record says how its own value is stored, so a store can be
+    /// reopened with another setting and reads every value it holds. The
+    /// default is [`Compression::None`].
+    pub compression: Compression,
 }
 
 impl Default for Options {
@@ -23,8 +28,21 @@ impl Default for Options {
             auto_compact: Some(AutoCompact::default()),
             segment_bytes: 256 << 20,
             parity: true,
+            compression: Compression::None,
         }
     }
+}
+
+/// The codec a write compresses each value with. A value is stored
+/// compressed only if that takes fewer bytes, so an empty or incompressible
+/// one is stored as it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum Compression {
+    #[default]
+    None,
+    /// LZ4's block format, from `lz4_flex`, in Rust.
+    Lz4,
 }
 
 /// Compact once dead bytes, those of overwritten values and of Delete

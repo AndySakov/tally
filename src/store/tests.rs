@@ -752,6 +752,7 @@ fn set_record(k: &[u8], v: &[u8]) -> Op {
     Op::Set {
         key: key(k),
         value: value(v),
+        compressed: false,
     }
 }
 
@@ -988,6 +989,7 @@ fn segmented(segment_bytes: u64) -> Options {
         parity: false,
         auto_compact: None,
         segment_bytes,
+        ..Options::default()
     }
 }
 
@@ -1095,6 +1097,7 @@ fn a_copy_of_carried_deletes_is_not_cleaned_again_while_they_are_needed() {
         parity: false,
         auto_compact: AutoCompact::new(25, 0),
         segment_bytes: 1,
+        ..Options::default()
     };
     let store = Store::open_in(OsFs, tmp.path(), options).unwrap();
     put(&store, b"d", b"4");
@@ -1290,6 +1293,7 @@ fn automatic_compaction_leaves_segments_without_dead_bytes() {
         parity: false,
         auto_compact: AutoCompact::new(50, 0),
         segment_bytes: 1,
+        ..Options::default()
     };
     let store = Store::open_in(OsFs, tmp.path(), options).unwrap();
     put(&store, b"a", b"1");
@@ -1580,6 +1584,56 @@ fn a_directory_from_before_segments_is_refused() {
     assert_eq!(fs::read(tmp.path().join(LOG_FILE_NAME)).unwrap(), SET_A_HI);
 }
 
+/// A v1 store of `a` = `hi`: a segment of version 3 holding a record of
+/// type 0x31, and a manifest of version 3 listing it, written by hand.
+const V1_SEGMENT: [u8; 39] = [
+    0x54, 0x4c, 0x59, 0x53, // "TLYS"
+    0x03, // version
+    0, 0, 0, 0, 0, 0, 0, 0, // base: 0
+    0x4a, 0xf2, 0x28, 0xbb, // CRC32C of the 13 bytes before
+    0x56, 0x40, 0xe6, 0xb9, // header checksum
+    0x31, // type: Set, in v1
+    0x01, 0x00, 0x02, 0x00, 0x00, 0x00, // key_len 1, value_len 2
+    0x31, 0x8d, 0xe2, 0x77, 0x90, 0x61, 0xc1, 0x8f, // payload checksum
+    0x61, 0x68, 0x69, // "a", "hi"
+];
+
+const V1_MANIFEST: [u8; 25] = [
+    0x54, 0x4c, 0x59, 0x4d, // "TLYM"
+    0x03, // version
+    1, 0, 0, 0, 0, 0, 0, 0, // count
+    0, 0, 0, 0, 0, 0, 0, 0, // base: 0
+    0xea, 0x28, 0x98, 0x76, // CRC32C of the 21 bytes before
+];
+
+#[test]
+fn a_v1_segment_or_manifest_is_refused_and_left_as_it_is() {
+    let refused = |dir: &Path| {
+        assert!(matches!(
+            Store::open(dir),
+            Err(Error::Unsupported {
+                offset: 0,
+                reason: UnsupportedReason::OtherFormat
+            })
+        ));
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    fs::write(tmp.path().join(log_name(0)), V1_SEGMENT).unwrap();
+    refused(tmp.path());
+    assert_eq!(fs::read(tmp.path().join(log_name(0))).unwrap(), V1_SEGMENT);
+
+    fs::write(tmp.path().join(manifest::MANIFEST_NAME), V1_MANIFEST).unwrap();
+    refused(tmp.path());
+
+    let tmp = tempfile::tempdir().unwrap();
+    write_segment(tmp.path(), 0, &SET_A_HI);
+    fs::write(tmp.path().join(manifest::MANIFEST_NAME), V1_MANIFEST).unwrap();
+    refused(tmp.path());
+    let manifest = tmp.path().join(manifest::MANIFEST_NAME);
+    assert_eq!(fs::read(manifest).unwrap(), V1_MANIFEST);
+    assert_eq!(segment_records(tmp.path(), 0), SET_A_HI);
+}
+
 #[test]
 fn a_segment_without_this_versions_header_is_refused() {
     let tmp = tempfile::tempdir().unwrap();
@@ -1834,14 +1888,9 @@ fn corruption_inside_a_batch_is_reported_and_repaired_at_the_batch() {
 fn a_batch_inside_a_batch_or_a_record_past_its_end_is_corrupt() {
     let mut nested = Vec::new();
     encode_batch(48, 0, &mut nested);
-    encode(
-        &Record::Batch { body_len: 21 },
-        Place::Inner,
-        27,
-        &mut nested,
-    );
+    encode(&Record::Batch { body_len: 21 }, Place::Top, 27, &mut nested);
     encode_op(&set_record(b"a", b"1"), Place::Inner, 54, &mut nested);
-    assert_eq!(nested[27 + 4], 0x73);
+    assert_eq!(nested[27 + 4], 0x03);
     let mut short = Vec::new();
     encode_batch(10, 0, &mut short);
     encode_op(&set_record(b"a", b"1"), Place::Inner, 27, &mut short);
@@ -2044,12 +2093,14 @@ fn log_of_many_windows() -> (Vec<u8>, u64) {
             let set = Op::Set {
                 key: k(i),
                 value: value(b"batched"),
+                compressed: false,
             };
             batched_at(at, &[set, Op::Delete { key: k(i + 1) }])
         } else {
             let set = Op::Set {
                 key: k(i),
                 value: value(&i.to_le_bytes()),
+                compressed: false,
             };
             encoded_at(at, &[set])
         };
@@ -2227,7 +2278,7 @@ fn a_second_compaction_replaces_the_hint() {
 /// A hint's bytes, from its `entries`, Set count, log length and `crc`,
 /// computed in Python.
 fn hint_bytes(entries: &[&[u8]], count: u64, log_len: u64, crc: u64) -> Vec<u8> {
-    let mut bytes = b"TLYH\x03".to_vec();
+    let mut bytes = b"TLYH\x04".to_vec();
     for entry in entries {
         bytes.extend_from_slice(entry);
     }
@@ -2276,22 +2327,22 @@ fn open_writes_a_hint_for_each_sealed_segment_it_reads() {
         fs::read(tmp.path().join(hint_name(0))).unwrap(),
         hint_bytes(
             &[
-                &[0x33, 0, 0, 8, 0, 0, 0],
-                &[0x71, 1, 0, 1, 0, 0, 0, b'a'],
-                &[0x71, 1, 0, 1, 0, 0, 0, b'b'],
+                &[0x03, 0, 0, 8, 0, 0, 0],
+                &[0x41, 1, 0, 1, 0, 0, 0, b'a'],
+                &[0x41, 1, 0, 1, 0, 0, 0, b'b']
             ],
             2,
             69,
-            0xe65a_6aef_8722_6c39
+            0x2bf9_cde7_c6e6_d447
         )
     );
     assert_eq!(
         fs::read(tmp.path().join(hint_name(69))).unwrap(),
         hint_bytes(
-            &[&[0x32, 1, 0, 0, 0, 0, 0, b'a']],
+            &[&[0x02, 1, 0, 0, 0, 0, 0, b'a']],
             0,
             20,
-            0xc49e_1846_0308_4f35
+            0xe8f9_60ee_b8a9_8c84
         )
     );
 
@@ -2327,13 +2378,13 @@ fn open_extends_a_hint_that_covers_only_the_start_of_a_sealed_segment() {
         fs::read(tmp.path().join(hint_name(43))).unwrap(),
         hint_bytes(
             &[
-                &[0x31, 1, 0, 2, 0, 0, 0, b'a'],
-                &[0x31, 1, 0, 1, 0, 0, 0, b'b'],
-                &[0x31, 1, 0, 1, 0, 0, 0, b'c'],
+                &[0x01, 1, 0, 2, 0, 0, 0, b'a'],
+                &[0x01, 1, 0, 1, 0, 0, 0, b'b'],
+                &[0x01, 1, 0, 1, 0, 0, 0, b'c']
             ],
             3,
             64,
-            0x92a6_b3e1_11e1_5f58
+            0xa793_a12f_6749_e334
         )
     );
 
@@ -2416,7 +2467,7 @@ fn a_hint_cut_short_by_a_full_disk_is_replaced_by_the_next_open() {
 
     fs.limit_free_space(Some(10));
     let store = open_on(&fs, segmented(1));
-    assert_eq!(fs.read(&hint).unwrap(), b"TLYH\x03\x31\x01\x00\x01\x00");
+    assert_eq!(fs.read(&hint).unwrap(), b"TLYH\x04\x01\x01\x00\x01\x00");
     assert_eq!(get_on(&store, b"a").as_deref(), Some(&b"1"[..]));
     assert_eq!(get_on(&store, b"b").as_deref(), Some(&b"2"[..]));
     drop(store);
@@ -2426,10 +2477,10 @@ fn a_hint_cut_short_by_a_full_disk_is_replaced_by_the_next_open() {
     assert_eq!(
         fs.read(&hint).unwrap(),
         hint_bytes(
-            &[&[0x31, 1, 0, 1, 0, 0, 0, b'a']],
+            &[&[0x01, 1, 0, 1, 0, 0, 0, b'a']],
             1,
             21,
-            0x3efb_41cb_e0ab_bf21
+            0x129c_3963_5b0a_7c90
         )
     );
     assert_eq!(get_on(&store, b"a").as_deref(), Some(&b"1"[..]));
@@ -2457,7 +2508,7 @@ fn a_hint_extension_cut_short_by_a_full_disk_is_replaced_by_the_next_open() {
     let cut = fs.read(&hint).unwrap();
     assert_eq!(cut.len(), 5 + 16 + 24);
     assert_eq!(cut[..21], compacted[..21]);
-    assert_eq!(cut[21..29], [0x31, 1, 0, 1, 0, 0, 0, b'c']);
+    assert_eq!(cut[21..29], [0x01, 1, 0, 1, 0, 0, 0, b'c']);
     assert_eq!(get_on(&store, b"c").as_deref(), Some(&b"3"[..]));
     drop(store);
 
@@ -2467,13 +2518,13 @@ fn a_hint_extension_cut_short_by_a_full_disk_is_replaced_by_the_next_open() {
         fs.read(&hint).unwrap(),
         hint_bytes(
             &[
-                &[0x31, 1, 0, 2, 0, 0, 0, b'a'],
-                &[0x31, 1, 0, 1, 0, 0, 0, b'b'],
-                &[0x31, 1, 0, 1, 0, 0, 0, b'c'],
+                &[0x01, 1, 0, 2, 0, 0, 0, b'a'],
+                &[0x01, 1, 0, 1, 0, 0, 0, b'b'],
+                &[0x01, 1, 0, 1, 0, 0, 0, b'c']
             ],
             3,
             64,
-            0x92a6_b3e1_11e1_5f58
+            0xa793_a12f_6749_e334
         )
     );
     for (k, v) in [(b"a", &b"hi"[..]), (b"b", b"2"), (b"c", b"3"), (b"d", b"4")] {
@@ -2922,6 +2973,7 @@ fn an_open_whose_compaction_poisons_the_store_fails() {
         parity: false,
         auto_compact: AutoCompact::new(50, 0),
         segment_bytes: 1 << 20,
+        ..Options::default()
     };
     let store = open_on(
         &fs,
@@ -3232,12 +3284,12 @@ fn a_write_that_fails_never_reaches_the_hint_its_segment_seals_with() {
         fs.read(&Path::new("/db").join(hint_name(0))).unwrap(),
         hint_bytes(
             &[
-                &[0x31, 1, 0, 1, 0, 0, 0, b'a'],
-                &[0x31, 1, 0, 1, 0, 0, 0, b'c'],
+                &[0x01, 1, 0, 1, 0, 0, 0, b'a'],
+                &[0x01, 1, 0, 1, 0, 0, 0, b'c']
             ],
             2,
             42,
-            0x1fd8_1702_1f07_f7d9
+            0x3e8f_205f_046b_2470
         )
     );
     drop(store);
@@ -3367,12 +3419,12 @@ fn a_compaction_seals_the_segment_its_copy_goes_after() {
         fs.read(&dir.join(hint_name(42))).unwrap(),
         hint_bytes(
             &[
-                &[0x31, 1, 0, 1, 0, 0, 0, b'a'],
-                &[0x31, 1, 0, 1, 0, 0, 0, b'c'],
+                &[0x01, 1, 0, 1, 0, 0, 0, b'a'],
+                &[0x01, 1, 0, 1, 0, 0, 0, b'c']
             ],
             2,
             42,
-            0x1fd8_1702_1f07_f7d9
+            0x3e8f_205f_046b_2470
         )
     );
     drop(store);
@@ -3405,12 +3457,12 @@ fn a_hint_cut_short_by_a_full_disk_is_dropped_and_the_next_segment_gets_one() {
         fs.read(&dir.join(hint_name(42))).unwrap(),
         hint_bytes(
             &[
-                &[0x31, 1, 0, 1, 0, 0, 0, b'c'],
-                &[0x31, 1, 0, 1, 0, 0, 0, b'd'],
+                &[0x01, 1, 0, 1, 0, 0, 0, b'c'],
+                &[0x01, 1, 0, 1, 0, 0, 0, b'd']
             ],
             2,
             42,
-            0xe4e8_f4f5_5de6_5024
+            0xc5bf_c3a8_468a_838d
         )
     );
     drop(store);
@@ -4832,6 +4884,7 @@ fn carried_rewrites(dead_percent: u8, n: usize) -> usize {
         parity: false,
         auto_compact: AutoCompact::new(dead_percent, 0),
         segment_bytes: 1,
+        ..Options::default()
     };
     let store = Store::open_in(OsFs, tmp.path(), options).unwrap();
     let mut seen: std::collections::BTreeSet<u64> = segment_bases(tmp.path()).into_iter().collect();

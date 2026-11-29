@@ -75,6 +75,7 @@ fn record(op: Inner, state: &mut State) -> Option<Record> {
             Some(Record::Set {
                 key: key(k),
                 value: v,
+                compressed: false,
             })
         }
         Inner::Delete { key: k } => {

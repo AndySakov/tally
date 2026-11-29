@@ -4,7 +4,9 @@ use crc_fast::CrcAlgorithm;
 use crc32c::{crc32c, crc32c_append};
 
 use crate::error::DecodeError;
-use crate::{CorruptionReason, Field, Key, MAX_KEY_LEN, MAX_VALUE_LEN, UnsupportedReason, Value};
+use crate::{
+    Compression, CorruptionReason, Field, Key, MAX_KEY_LEN, MAX_VALUE_LEN, UnsupportedReason, Value,
+};
 
 /// Header checksum, type byte, key length, value length, payload checksum.
 pub const HEADER_LEN: usize = 4 + 1 + 2 + 4 + 8;
@@ -13,18 +15,35 @@ pub const HEADER_LEN: usize = 4 + 1 + 2 + 4 + 8;
 /// that belong to the batch.
 pub const BATCH_PAYLOAD_LEN: u32 = 8;
 
-/// The high nibble of every type byte this format writes.
-const FORMAT: u8 = 0x30;
+/// The bits of the type byte that give the record's kind.
+const KIND: u8 = 0x03;
+
+/// Bits of the type byte this version never sets: a record with any of
+/// them was written by a newer one.
+const RESERVED: u8 = 0x3c;
 
 /// Set in the type byte of a record inside a batch, so a scan looking for
 /// where an append starts never takes one for it.
 const INNER: u8 = 0x40;
 
+/// Set in the type byte of a Set record whose value is stored compressed:
+/// a codec byte, the value's length (u32), then the codec's bytes.
+pub const COMPRESSED: u8 = 0x80;
+
+/// The codec byte of a value in LZ4's block format. 0 and 2 to 255 are
+/// reserved.
+const LZ4: u8 = 1;
+
+/// The codec byte and the value's length, before the codec's bytes.
+const COMPRESSED_PREFIX_LEN: usize = 1 + 4;
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Record {
+    /// `value` as stored: compressed if `compressed`.
     Set {
         key: Key,
         value: Value,
+        compressed: bool,
     },
     Delete {
         key: Key,
@@ -51,24 +70,34 @@ pub enum Place {
     Inner,
 }
 
-fn kind_of(type_byte: u8) -> Result<(Kind, Place), DecodeError> {
-    match type_byte {
-        0 => Err(DecodeError::Corrupt(CorruptionReason::ZeroType)),
-        0x31 => Ok((Kind::Set, Place::Top)),
-        0x32 => Ok((Kind::Delete, Place::Top)),
-        0x33 => Ok((Kind::Batch, Place::Top)),
-        0x71 => Ok((Kind::Set, Place::Inner)),
-        0x72 => Ok((Kind::Delete, Place::Inner)),
-        0x73 => Err(DecodeError::Corrupt(CorruptionReason::BadBatch)),
-        byte => Err(DecodeError::Unsupported(UnsupportedReason::UnknownType(
-            byte,
-        ))),
+fn kind_of(type_byte: u8) -> Result<(Kind, Place, bool), DecodeError> {
+    let kind = match type_byte & KIND {
+        0 => return Err(DecodeError::Corrupt(CorruptionReason::ZeroType)),
+        1 => Kind::Set,
+        2 => Kind::Delete,
+        _ => Kind::Batch,
+    };
+    if type_byte & RESERVED != 0 {
+        return Err(DecodeError::Unsupported(UnsupportedReason::UnknownType(
+            type_byte,
+        )));
     }
+    let place = if type_byte & INNER == 0 {
+        Place::Top
+    } else {
+        Place::Inner
+    };
+    let compressed = type_byte & COMPRESSED != 0;
+    if (kind == Kind::Batch && place == Place::Inner) || (compressed && kind != Kind::Set) {
+        return Err(DecodeError::Corrupt(CorruptionReason::BadFlags));
+    }
+    Ok((kind, place, compressed))
 }
 
-fn type_byte(kind: Kind, place: Place) -> u8 {
+fn type_byte(kind: Kind, place: Place, compressed: bool) -> u8 {
     let inner = if place == Place::Inner { INNER } else { 0 };
-    FORMAT | inner | kind as u8
+    let compressed = if compressed { COMPRESSED } else { 0 };
+    inner | compressed | kind as u8
 }
 
 /// A decoded header. If one exists, its checksum was valid at its offset
@@ -97,14 +126,45 @@ impl Header {
 /// A Set or Delete, as a caller writes it.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Op {
-    Set { key: Key, value: Value },
-    Delete { key: Key },
+    /// `value` as it will be stored: compressed if `compressed`.
+    Set {
+        key: Key,
+        value: Value,
+        compressed: bool,
+    },
+    Delete {
+        key: Key,
+    },
 }
 
 impl Op {
     pub fn key(&self) -> &Key {
         let (Op::Set { key, .. } | Op::Delete { key }) = self;
         key
+    }
+
+    /// A Set's value compressed with `compression`, if that stores it in
+    /// fewer bytes.
+    pub fn compress(self, compression: Compression) -> Op {
+        match self {
+            Op::Set {
+                key,
+                value,
+                compressed: false,
+            } => match compress(compression, value.as_bytes()) {
+                Some(stored) => Op::Set {
+                    key,
+                    value: Value::try_from(&stored[..]).expect("shorter than a value"),
+                    compressed: true,
+                },
+                None => Op::Set {
+                    key,
+                    value,
+                    compressed: false,
+                },
+            },
+            op => op,
+        }
     }
 
     fn value(&self) -> &[u8] {
@@ -125,22 +185,83 @@ impl Op {
             key_len: u16::try_from(self.key().as_bytes().len())
                 .expect("Key guarantees len fits u16"),
             value_len: u32::try_from(self.value().len()).expect("Value guarantees len fits u32"),
+            compressed: matches!(
+                self,
+                Op::Set {
+                    compressed: true,
+                    ..
+                }
+            ),
         }
     }
+}
+
+/// `value` as a compressed value, `None` if that would not be shorter.
+pub fn compress(compression: Compression, value: &[u8]) -> Option<Vec<u8>> {
+    let (codec, bytes) = match compression {
+        Compression::None => return None,
+        Compression::Lz4 => (LZ4, lz4_flex::block::compress(value)),
+    };
+    if COMPRESSED_PREFIX_LEN + bytes.len() >= value.len() {
+        return None;
+    }
+    let mut stored = Vec::with_capacity(COMPRESSED_PREFIX_LEN + bytes.len());
+    stored.push(codec);
+    stored.extend_from_slice(
+        &u32::try_from(value.len())
+            .expect("Value guarantees len fits u32")
+            .to_le_bytes(),
+    );
+    stored.extend_from_slice(&bytes);
+    Some(stored)
+}
+
+/// The value a compressed value holds, checking its length before it
+/// allocates. Its record's checksum passed, so a codec that fails on it is
+/// corruption; a codec this build lacks, or a length over the limit, is a
+/// newer version's.
+pub fn decompress(stored: &[u8]) -> Result<Value, DecodeError> {
+    let Some((prefix, bytes)) = stored.split_first_chunk::<COMPRESSED_PREFIX_LEN>() else {
+        return Err(DecodeError::Corrupt(CorruptionReason::BadFlags));
+    };
+    let codec = prefix[0];
+    if codec != LZ4 {
+        return Err(DecodeError::Unsupported(UnsupportedReason::UnknownCodec(
+            codec,
+        )));
+    }
+    let len = u32::from_le_bytes(prefix[1..].try_into().unwrap()) as usize;
+    if len == 0 {
+        return Err(DecodeError::Corrupt(CorruptionReason::BadFlags));
+    }
+    if len > MAX_VALUE_LEN {
+        return Err(DecodeError::Unsupported(UnsupportedReason::OverLimit {
+            field: Field::Value,
+            len,
+            max: MAX_VALUE_LEN,
+        }));
+    }
+    let mut value = vec![0u8; len];
+    if lz4_flex::block::decompress_into(bytes, &mut value).ok() != Some(len) {
+        return Err(DecodeError::Corrupt(CorruptionReason::Decompress));
+    }
+    Ok(Value::try_from(&value[..]).expect("checked against the limit"))
 }
 
 /// Appends the record of `op`, to be written at log offset `offset` in
 /// `place`, to `buf`.
 pub fn encode_op(op: &Op, place: Place, offset: u64, buf: &mut Vec<u8>) {
-    let kind = op.fields().kind;
-    encode_parts(kind, place, op.key().as_bytes(), op.value(), offset, buf);
+    let fields = Fields {
+        place,
+        ..op.fields()
+    };
+    encode_parts(fields, op.key().as_bytes(), op.value(), offset, buf);
 }
 
 /// Appends a Batch record whose body is the next `body_len` bytes.
 pub fn encode_batch(body_len: u64, offset: u64, buf: &mut Vec<u8>) {
     encode_parts(
-        Kind::Batch,
-        Place::Top,
+        Fields::batch(Place::Top),
         &[],
         &body_len.to_le_bytes(),
         offset,
@@ -152,21 +273,34 @@ pub fn encode_batch(body_len: u64, offset: u64, buf: &mut Vec<u8>) {
 /// only at the top.
 #[cfg(any(test, fuzzing))]
 pub fn encode(record: &Record, place: Place, offset: u64, buf: &mut Vec<u8>) {
+    let fields = |kind, key: &Key, value: &[u8], compressed| Fields {
+        kind,
+        place,
+        key_len: u16::try_from(key.as_bytes().len()).expect("Key guarantees len fits u16"),
+        value_len: u32::try_from(value.len()).expect("Value guarantees len fits u32"),
+        compressed,
+    };
     match record {
-        Record::Set { key, value } => encode_parts(
-            Kind::Set,
-            place,
+        Record::Set {
+            key,
+            value,
+            compressed,
+        } => encode_parts(
+            fields(Kind::Set, key, value.as_bytes(), *compressed),
             key.as_bytes(),
             value.as_bytes(),
             offset,
             buf,
         ),
-        Record::Delete { key } => {
-            encode_parts(Kind::Delete, place, key.as_bytes(), &[], offset, buf)
-        }
+        Record::Delete { key } => encode_parts(
+            fields(Kind::Delete, key, &[], false),
+            key.as_bytes(),
+            &[],
+            offset,
+            buf,
+        ),
         Record::Batch { body_len } => encode_parts(
-            Kind::Batch,
-            place,
+            Fields::batch(place),
             &[],
             &body_len.to_le_bytes(),
             offset,
@@ -175,28 +309,11 @@ pub fn encode(record: &Record, place: Place, offset: u64, buf: &mut Vec<u8>) {
     }
 }
 
-fn encode_parts(
-    kind: Kind,
-    place: Place,
-    key: &[u8],
-    value: &[u8],
-    offset: u64,
-    buf: &mut Vec<u8>,
-) {
+fn encode_parts(fields: Fields, key: &[u8], value: &[u8], offset: u64, buf: &mut Vec<u8>) {
     let start = buf.len();
     buf.reserve(HEADER_LEN + key.len() + value.len());
     buf.extend_from_slice(&[0; 4]);
-    buf.push(type_byte(kind, place));
-    buf.extend_from_slice(
-        &u16::try_from(key.len())
-            .expect("Key guarantees len fits u16")
-            .to_le_bytes(),
-    );
-    buf.extend_from_slice(
-        &u32::try_from(value.len())
-            .expect("Value guarantees len fits u32")
-            .to_le_bytes(),
-    );
+    buf.extend_from_slice(&fields.to_bytes());
     buf.extend_from_slice(&[0; 8]);
     buf.extend_from_slice(key);
     buf.extend_from_slice(value);
@@ -258,12 +375,25 @@ pub struct Fields {
     pub place: Place,
     pub key_len: u16,
     pub value_len: u32,
+    /// A Set whose value is stored compressed.
+    pub compressed: bool,
 }
 
 impl Fields {
+    /// A Batch record's, at `place`.
+    pub fn batch(place: Place) -> Fields {
+        Fields {
+            kind: Kind::Batch,
+            place,
+            key_len: 0,
+            value_len: BATCH_PAYLOAD_LEN,
+            compressed: false,
+        }
+    }
+
     pub fn to_bytes(self) -> [u8; FIELDS_LEN] {
         let mut bytes = [0u8; FIELDS_LEN];
-        bytes[0] = type_byte(self.kind, self.place);
+        bytes[0] = type_byte(self.kind, self.place, self.compressed);
         bytes[1..3].copy_from_slice(&self.key_len.to_le_bytes());
         bytes[3..].copy_from_slice(&self.value_len.to_le_bytes());
         bytes
@@ -285,7 +415,7 @@ pub fn record_len(key_len: u16, value_len: u32) -> u64 {
 
 /// Checks a type and lengths against the limits and the record rules.
 pub fn decode_fields(bytes: &[u8; FIELDS_LEN]) -> Result<Fields, DecodeError> {
-    let (kind, place) = kind_of(bytes[0])?;
+    let (kind, place, compressed) = kind_of(bytes[0])?;
     let key_len = u16::from_le_bytes([bytes[1], bytes[2]]);
     let value_len = u32::from_le_bytes(bytes[3..].try_into().unwrap());
     let fields = Fields {
@@ -293,6 +423,7 @@ pub fn decode_fields(bytes: &[u8; FIELDS_LEN]) -> Result<Fields, DecodeError> {
         place,
         key_len,
         value_len,
+        compressed,
     };
     if kind == Kind::Batch {
         if key_len != 0 || value_len != BATCH_PAYLOAD_LEN {
@@ -320,6 +451,9 @@ pub fn decode_fields(bytes: &[u8; FIELDS_LEN]) -> Result<Fields, DecodeError> {
     if kind == Kind::Delete && value_len != 0 {
         return Err(DecodeError::Corrupt(CorruptionReason::DeleteWithValue));
     }
+    if compressed && (value_len as usize) <= COMPRESSED_PREFIX_LEN {
+        return Err(DecodeError::Corrupt(CorruptionReason::BadFlags));
+    }
     Ok(fields)
 }
 
@@ -333,6 +467,7 @@ pub fn decode_payload(header: Header, payload: &[u8]) -> Result<Record, DecodeEr
             key: Key::try_from(key).expect("decode_header checked key_len"),
             value: Value::try_from(&payload[usize::from(header.fields.key_len)..])
                 .expect("decode_header checked value_len"),
+            compressed: header.fields.compressed,
         },
         IndexOp::Delete { key } => Record::Delete {
             key: Key::try_from(key).expect("decode_header checked key_len"),
@@ -405,8 +540,8 @@ pub(crate) mod tests {
     // CRC32C and CRC-64/NVME checked against their standard test vectors.
     /// `a` = `hi`, on its own at offset 0.
     pub(crate) const SET_A_HI: [u8; 22] = [
-        0x56, 0x40, 0xe6, 0xb9, // header checksum, over the offset too
-        0x31, // type: Set
+        0x0c, 0x6a, 0x6d, 0x14, // header checksum, over the offset too
+        0x01, // type: Set
         0x01, 0x00, // key_len: 1
         0x02, 0x00, 0x00, 0x00, // value_len: 2
         0x31, 0x8d, 0xe2, 0x77, 0x90, 0x61, 0xc1, 0x8f, // payload checksum
@@ -416,8 +551,8 @@ pub(crate) mod tests {
 
     /// Delete `a`, on its own at offset 22, after `SET_A_HI`.
     pub(crate) const DELETE_A: [u8; 20] = [
-        0x72, 0x01, 0xcc, 0x30, // header checksum
-        0x32, // type: Delete
+        0x28, 0x2b, 0x47, 0x9d, // header checksum
+        0x02, // type: Delete
         0x01, 0x00, // key_len: 1
         0x00, 0x00, 0x00, 0x00, // value_len: 0
         0x3c, 0xfc, 0xcb, 0xb4, 0x45, 0x84, 0x2f, 0x8c, // payload checksum
@@ -426,22 +561,38 @@ pub(crate) mod tests {
 
     /// At offset 0: a batch of `a` = `hi` then delete `a`.
     pub(crate) const BATCH_OF_SET_AND_DELETE: [u8; 69] = [
-        0x40, 0x79, 0x1c, 0x49, // header checksum
-        0x33, // type: Batch
+        0x1a, 0x53, 0x97, 0xe4, // header checksum
+        0x03, // type: Batch
         0x00, 0x00, // key_len: 0
         0x08, 0x00, 0x00, 0x00, // value_len: 8
         0xc2, 0x34, 0xe0, 0x29, 0xd3, 0xef, 0xe5, 0x9a, // payload checksum
         0x2a, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // body_len: 42
-        0xb3, 0xe7, 0x74, 0x54, // header checksum, at offset 27
-        0x71, // type: Set, inside a batch
+        0xe9, 0xcd, 0xff, 0xf9, // header checksum, at offset 27
+        0x41, // type: Set, inside a batch
         0x01, 0x00, 0x02, 0x00, 0x00, 0x00, // key_len 1, value_len 2
         0x31, 0x8d, 0xe2, 0x77, 0x90, 0x61, 0xc1, 0x8f, // payload checksum
         0x61, 0x68, 0x69, // "a", "hi"
-        0xac, 0xcf, 0x98, 0x62, // header checksum, at offset 49
-        0x72, // type: Delete, inside a batch
+        0xf6, 0xe5, 0x13, 0xcf, // header checksum, at offset 49
+        0x42, // type: Delete, inside a batch
         0x01, 0x00, 0x00, 0x00, 0x00, 0x00, // key_len 1, value_len 0
         0x3c, 0xfc, 0xcb, 0xb4, 0x45, 0x84, 0x2f, 0x8c, // payload checksum
         0x61, // "a"
+    ];
+
+    /// `a` = 20 bytes of `a`, compressed, on its own at offset 0. The value
+    /// is an LZ4 block written by hand: a literal `a`, a match of 14 at
+    /// offset 1, then five literals.
+    pub(crate) const SET_A_COMPRESSED: [u8; 35] = [
+        0x3a, 0xc9, 0xfe, 0xa3, // header checksum
+        0x81, // type: Set, compressed
+        0x01, 0x00, // key_len: 1
+        0x0f, 0x00, 0x00, 0x00, // value_len: 15, as stored
+        0x0d, 0x57, 0xee, 0xbc, 0xd1, 0x36, 0x02, 0x9c, // payload checksum
+        0x61, // key: "a"
+        0x01, // codec: LZ4
+        0x14, 0x00, 0x00, 0x00, // raw_len: 20
+        0x1a, 0x61, 0x01, 0x00, // 1 literal "a", a match of 14 at offset 1
+        0x50, 0x61, 0x61, 0x61, 0x61, 0x61, // 5 literals "aaaaa"
     ];
 
     fn key(bytes: &[u8]) -> Key {
@@ -456,6 +607,7 @@ pub(crate) mod tests {
         Record::Set {
             key: key(k),
             value: value(v),
+            compressed: false,
         }
     }
 
@@ -492,6 +644,21 @@ pub(crate) mod tests {
             &mut batch,
         );
         assert_eq!(batch, BATCH_OF_SET_AND_DELETE);
+
+        let mut compressed = Vec::new();
+        let record = Record::Set {
+            key: key(b"a"),
+            value: value(&SET_A_COMPRESSED[HEADER_LEN + 1..]),
+            compressed: true,
+        };
+        encode(&record, Place::Top, 0, &mut compressed);
+        assert_eq!(compressed, SET_A_COMPRESSED);
+        let h = decode_header(header(&SET_A_COMPRESSED), 0).unwrap();
+        assert!(h.fields().compressed);
+        assert_eq!(
+            decode_payload(h, &SET_A_COMPRESSED[HEADER_LEN..]),
+            Ok(record)
+        );
     }
 
     #[test]
@@ -503,7 +670,8 @@ pub(crate) mod tests {
                 kind: Kind::Set,
                 place: Place::Top,
                 key_len: 1,
-                value_len: 2
+                value_len: 2,
+                compressed: false,
             }
         );
         assert_eq!(h.record_len(), 22);
@@ -552,22 +720,34 @@ pub(crate) mod tests {
     fn decode_header_rejects_what_breaks_a_rule() {
         let corrupt = |reason| Err(DecodeError::Corrupt(reason));
         let unsupported = |reason| Err(DecodeError::Unsupported(reason));
+        let unknown = |byte| unsupported(UnsupportedReason::UnknownType(byte));
         let cases = [
-            (header_with(0x31, 0, 2), corrupt(CorruptionReason::EmptyKey)),
+            (header_with(0x01, 0, 2), corrupt(CorruptionReason::EmptyKey)),
             (
-                header_with(0x32, 1, 1),
+                header_with(0x02, 1, 1),
                 corrupt(CorruptionReason::DeleteWithValue),
             ),
-            (header_with(0x33, 1, 8), corrupt(CorruptionReason::BadBatch)),
-            (header_with(0x33, 0, 9), corrupt(CorruptionReason::BadBatch)),
-            (header_with(0x73, 0, 8), corrupt(CorruptionReason::BadBatch)),
+            (header_with(0x03, 1, 8), corrupt(CorruptionReason::BadBatch)),
+            (header_with(0x03, 0, 9), corrupt(CorruptionReason::BadBatch)),
+            (header_with(0x43, 0, 8), corrupt(CorruptionReason::BadFlags)),
+            (header_with(0x82, 1, 0), corrupt(CorruptionReason::BadFlags)),
+            (header_with(0x83, 0, 8), corrupt(CorruptionReason::BadFlags)),
+            (header_with(0xc2, 1, 0), corrupt(CorruptionReason::BadFlags)),
+            (header_with(0x81, 1, 5), corrupt(CorruptionReason::BadFlags)),
             (header_with(0x00, 1, 2), corrupt(CorruptionReason::ZeroType)),
+            (header_with(0x80, 1, 6), corrupt(CorruptionReason::ZeroType)),
+            (header_with(0x3c, 1, 2), corrupt(CorruptionReason::ZeroType)),
+            (header_with(0x05, 1, 2), unknown(0x05)),
+            (header_with(0x09, 1, 2), unknown(0x09)),
+            (header_with(0x11, 1, 2), unknown(0x11)),
+            (header_with(0x21, 1, 2), unknown(0x21)),
+            (header_with(0x31, 1, 2), unknown(0x31)),
+            (header_with(0x32, 1, 0), unknown(0x32)),
+            (header_with(0x33, 0, 8), unknown(0x33)),
+            (header_with(0x71, 1, 2), unknown(0x71)),
+            (header_with(0x86, 1, 0), unknown(0x86)),
             (
-                header_with(0x11, 1, 2),
-                unsupported(UnsupportedReason::UnknownType(0x11)),
-            ),
-            (
-                header_with(0x31, MAX_KEY_LEN as u16 + 1, 2),
+                header_with(0x01, MAX_KEY_LEN as u16 + 1, 2),
                 unsupported(UnsupportedReason::OverLimit {
                     field: Field::Key,
                     len: MAX_KEY_LEN + 1,
@@ -575,7 +755,7 @@ pub(crate) mod tests {
                 }),
             ),
             (
-                header_with(0x31, 1, MAX_VALUE_LEN as u32 + 1),
+                header_with(0x01, 1, MAX_VALUE_LEN as u32 + 1),
                 unsupported(UnsupportedReason::OverLimit {
                     field: Field::Value,
                     len: MAX_VALUE_LEN + 1,
@@ -591,7 +771,7 @@ pub(crate) mod tests {
                 "{bytes:02x?}"
             );
         }
-        let at_the_limits = header_with(0x31, MAX_KEY_LEN as u16, MAX_VALUE_LEN as u32);
+        let at_the_limits = header_with(0x01, MAX_KEY_LEN as u16, MAX_VALUE_LEN as u32);
         assert!(decode_header(&at_the_limits, 0).is_ok());
     }
 
@@ -624,6 +804,119 @@ pub(crate) mod tests {
         ));
     }
 
+    #[test]
+    fn a_compressed_set_has_its_flag_in_the_type_byte_at_either_place() {
+        let set = |place| Fields {
+            kind: Kind::Set,
+            place,
+            key_len: 1,
+            value_len: 6,
+            compressed: true,
+        };
+        for (byte, place) in [(0x81, Place::Top), (0xc1, Place::Inner)] {
+            let decoded = decode_header(&header_with(byte, 1, 6), 0).map(Header::fields);
+            assert_eq!(decoded, Ok(set(place)));
+            assert_eq!(set(place).to_bytes()[0], byte);
+        }
+    }
+
+    #[test]
+    fn decompress_reads_an_lz4_block_written_by_hand() {
+        let stored = &SET_A_COMPRESSED[HEADER_LEN + 1..];
+        assert_eq!(decompress(stored), Ok(value(&[b'a'; 20])));
+    }
+
+    #[test]
+    fn compress_shrinks_a_value_that_decompresses_back() {
+        let original = b"tally ".repeat(160);
+        let stored = compress(Compression::Lz4, &original).unwrap();
+        assert_eq!(stored[..5], [1, 0xc0, 0x03, 0, 0], "codec, raw_len 960");
+        assert!(stored.len() < 100, "{} bytes", stored.len());
+        assert_eq!(decompress(&stored), Ok(value(&original)));
+    }
+
+    #[test]
+    fn compress_keeps_a_value_it_cannot_shrink() {
+        let incompressible: Vec<u8> = (0..=255).collect();
+        assert_eq!(compress(Compression::Lz4, &incompressible), None);
+        assert_eq!(compress(Compression::Lz4, b""), None);
+        assert_eq!(compress(Compression::None, &[b'a'; 100]), None);
+        let op = Op::Set {
+            key: key(b"k"),
+            value: value(&incompressible),
+            compressed: false,
+        };
+        let kept = Op::Set {
+            key: key(b"k"),
+            value: value(&incompressible),
+            compressed: false,
+        };
+        assert_eq!(op.compress(Compression::Lz4), kept);
+    }
+
+    /// From 13 bytes of one value, `lz4_flex` writes an 11-byte block, so
+    /// with the 5-byte prefix 16 bytes store no shorter and stay raw.
+    #[test]
+    fn a_value_is_compressed_only_if_that_is_strictly_shorter() {
+        assert_eq!(lz4_flex::block::compress(&[b'a'; 16]).len(), 11);
+        assert_eq!(compress(Compression::Lz4, &[b'a'; 16]), None);
+        let stored = compress(Compression::Lz4, &[b'a'; 17]).unwrap();
+        assert_eq!(stored.len(), 16);
+        assert_eq!(decompress(&stored), Ok(value(&[b'a'; 17])));
+    }
+
+    #[test]
+    fn decompress_rejects_what_does_not_decompress_to_its_raw_len() {
+        let twenty_as = || -> [u8; 15] { SET_A_COMPRESSED[HEADER_LEN + 1..].try_into().unwrap() };
+        let mut longer = twenty_as();
+        longer[1] = 21;
+        let mut shorter = twenty_as();
+        shorter[1] = 19;
+        let mut bad_offset = twenty_as();
+        bad_offset[7] = 2;
+        let cut = &twenty_as()[..14];
+        let corrupt = Err(DecodeError::Corrupt(CorruptionReason::Decompress));
+        for stored in [
+            &longer[..],
+            &shorter,
+            &bad_offset,
+            cut,
+            &[1, 1, 0, 0, 0, 0xff],
+        ] {
+            assert_eq!(decompress(stored), corrupt, "{stored:02x?}");
+        }
+    }
+
+    #[test]
+    fn decompress_refuses_a_raw_len_of_zero_or_over_the_limit() {
+        assert_eq!(
+            decompress(&[1, 0, 0, 0, 0, 0x00]),
+            Err(DecodeError::Corrupt(CorruptionReason::BadFlags))
+        );
+        let over = (MAX_VALUE_LEN as u32 + 1).to_le_bytes();
+        assert_eq!(
+            decompress(&[1, over[0], over[1], over[2], over[3], 0]),
+            Err(DecodeError::Unsupported(UnsupportedReason::OverLimit {
+                field: Field::Value,
+                len: MAX_VALUE_LEN + 1,
+                max: MAX_VALUE_LEN,
+            }))
+        );
+    }
+
+    #[test]
+    fn decompress_refuses_a_reserved_codec() {
+        for codec in [0, 2, 3, 0x80, 0xff] {
+            assert_eq!(
+                decompress(&[codec, 1, 0, 0, 0, 0]),
+                Err(DecodeError::Unsupported(UnsupportedReason::UnknownCodec(
+                    codec
+                ))),
+                "{codec}"
+            );
+        }
+    }
+
     mod props {
         use super::*;
         use proptest::prelude::*;
@@ -632,7 +925,11 @@ pub(crate) mod tests {
             let key = proptest::collection::vec(any::<u8>(), 1..=64);
             let value = proptest::collection::vec(any::<u8>(), 0..=256);
             prop_oneof![
-                (key.clone(), value).prop_map(|(k, v)| set(&k, &v)),
+                (key.clone(), value, any::<bool>()).prop_map(|(k, v, compressed)| Record::Set {
+                    key: super::key(&k),
+                    compressed: compressed && v.len() > COMPRESSED_PREFIX_LEN,
+                    value: super::value(&v),
+                }),
                 key.prop_map(|k| Record::Delete {
                     key: super::key(&k)
                 }),
