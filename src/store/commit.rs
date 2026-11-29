@@ -448,28 +448,30 @@ impl<F: Fs> Inner<F> {
             Err(err) => return (each(err, writes.len()), false),
         };
         let segments = self.segments();
+        let mut live = self.live.load(Ordering::Relaxed);
         for (op, offset) in ops.into_iter().zip(offsets) {
-            self.indexed(&segments, op, offset);
+            self.indexed(&segments, op, offset, &mut live);
         }
+        self.live.store(live, Ordering::Relaxed);
         (writes.iter().map(|_| Ok(())).collect(), true)
     }
 
-    /// Updates the index and the dead bytes for the record of `op`, now
-    /// durable at `offset`. A Delete's key must be live. Only the writer
-    /// calls it.
-    fn indexed(&self, segments: &[Arc<Segment<F::File>>], op: &Op, offset: u64) {
+    /// Updates the index, the dead bytes and `live`, the count of live
+    /// keys, for the record of `op`, now durable at `offset`. A Delete's key
+    /// must be live. Only the writer calls it.
+    fn indexed(&self, segments: &[Arc<Segment<F::File>>], op: &Op, offset: u64, live: &mut u64) {
         let died = |at: u64, len: u64| self.died(segments, at, len);
         let key = op.key().as_bytes();
         match op {
-            Op::Set { .. } => {
-                if let Some(old) = self.index.insert(key, Entry::new(offset, op.fields())) {
-                    died(old.offset, old.record_len());
-                }
-            }
+            Op::Set { .. } => match self.index.insert(key, Entry::new(offset, op.fields())) {
+                Some(old) => died(old.offset, old.record_len()),
+                None => *live += 1,
+            },
             Op::Delete { .. } => {
                 let old = self.index.remove(key).expect("deleted keys are live");
                 died(old.offset, old.record_len());
                 died(offset, op.fields().record_len());
+                *live -= 1;
             }
         }
     }

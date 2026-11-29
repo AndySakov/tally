@@ -139,15 +139,19 @@ fn key(k: u8) -> Key {
     model::key(0, k)
 }
 
+/// Every key the workloads reach, after checking the store counts as many
+/// live keys as it reads.
 fn read_state(store: &Store<MemFs>) -> State {
-    (0..8)
+    let state: State = (0..8)
         .filter_map(|k| {
             let value = store
                 .get(&key(k))
                 .expect("a recovered store must read back");
             value.map(|v| (k, v.as_bytes().to_vec()))
         })
-        .collect()
+        .collect();
+    assert_eq!(store.len(), state.len() as u64, "live keys");
+    state
 }
 
 /// One failure injected into a workload's disk once the store is open, at
@@ -837,6 +841,7 @@ fn a_power_cut_during_repair_never_loses_a_byte() {
                 Some(Value::try_from(&b"hi"[..]).unwrap()),
                 "{context}"
             );
+            assert_eq!(store.len(), 1, "{context}");
         }
     }
 }
@@ -901,6 +906,7 @@ fn a_power_cut_while_repairing_a_segment_header_never_loses_a_byte() {
                 Some(Value::try_from(&b"2"[..]).unwrap()),
                 "{context}"
             );
+            assert_eq!(store.len(), 1, "{context}");
         }
     }
 }
