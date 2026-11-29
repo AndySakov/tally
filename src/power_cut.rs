@@ -561,8 +561,8 @@ fn no_acknowledged_write_is_lost_to_a_power_cut_at_any_step() {
     let mut plans = vec![Plan::new(); ops.len()];
     plans[ops.len() - 1] = during_compaction();
     let checked = cut_at_every_step(&ops, &plans, hint::spill_at(), options(), None);
-    assert!(checked > 50, "only {checked} disks checked");
     println!("power cut: {checked} disks checked");
+    assert_eq!(checked, 37_907_954);
 }
 
 /// With values compressed: the workload's runs of one byte are stored
@@ -578,8 +578,8 @@ fn no_acknowledged_write_is_lost_to_a_power_cut_at_any_step_with_compression() {
         ..options()
     };
     let checked = cut_at_every_step(&ops, &plans, hint::spill_at(), compressing, None);
-    assert!(checked > 50, "only {checked} disks checked");
     println!("power cut, compression: {checked} disks checked");
+    assert_eq!(checked, 17_699_965);
 }
 
 /// `ops` and `plans` with a `Sync` after every `every` operations, where
@@ -639,8 +639,8 @@ fn no_write_before_the_last_sync_is_lost_to_a_power_cut_at_any_step_without_fsyn
         ..options()
     };
     let checked = cut_at_every_step(&ops, &plans, hint::spill_at(), never, Some(16));
-    assert!(checked > 50, "only {checked} disks checked");
     println!("power cut, SyncMode::Never: {checked} disks checked");
+    assert_eq!(checked, 3_537_693);
 }
 
 /// With an active segment's hint in a file of its own from its first entry
@@ -649,8 +649,8 @@ fn no_write_before_the_last_sync_is_lost_to_a_power_cut_at_any_step_without_fsyn
 #[test]
 fn no_acknowledged_write_is_lost_to_a_power_cut_at_any_step_of_a_spilled_hint() {
     let checked = cut_at_every_step(&spill_workload(), &[], 14, options(), None);
-    assert!(checked > 50, "only {checked} disks checked");
     println!("power cut, spilled hints: {checked} disks checked");
+    assert_eq!(checked, 482_925);
 }
 
 /// With parity on: every parity file a recovered store keeps equals a
@@ -664,8 +664,8 @@ fn no_acknowledged_write_is_lost_to_a_power_cut_at_any_step_of_writing_parity() 
         with_parity(),
         None,
     );
-    assert!(checked > 50, "only {checked} disks checked");
     println!("power cut, parity: {checked} disks checked");
+    assert_eq!(checked, 2_330_567);
 }
 
 /// Each thread takes the next step to cut at until the workload runs out:
@@ -912,16 +912,19 @@ fn random_workloads_lose_no_acknowledged_write_to_a_power_cut() {
         }
     });
     let checked = checked.into_inner();
-    assert!(
-        checked > 50 * seeds as usize,
-        "only {checked} disks checked"
-    );
+    let (written, failed) = (written.into_inner(), failed.into_inner());
     println!(
         "power cut: {checked} disks checked over {seeds} random workloads, \
-         {} writes made during compactions, {} runs with a failure injected",
-        written.into_inner(),
-        failed.into_inner()
+         {written} writes made during compactions, {failed} runs with a failure injected"
     );
+    if (first, seeds) == (0, 8) {
+        assert_eq!((checked, written, failed), (928_045, 96, 30));
+    } else {
+        assert!(
+            checked > 50 * seeds as usize,
+            "only {checked} disks checked"
+        );
+    }
 }
 
 /// The records of the first segment, as `SyncMode::Always` writes them: a Set
