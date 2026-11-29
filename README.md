@@ -158,6 +158,12 @@ from 2026-11-25 to 2026-11-26.
 A write costs what its fsync costs: `set` is within the run-to-run noise of the bare baseline, and a batch
 shares one fsync across its records, as writes from several threads share one across the group.
 
+The table predates the ordered index. On the same M1 Pro on 2026-11-29, with other work running, the index in key
+order took a `get` of a missing key from 18 to 52 ns at 10k keys and to 85 ns at 1M, a hit at 1M from 1.33 to
+1.99 µs, and `open` of a compacted store of 10M keys from 0.25 to 1.6 s and 593 to 781 MB, since it rebuilds a
+tree of the keys where it filled a hash map. A range of 1,000 keys of 100 B takes 527 µs, against 607 µs for
+1,000 `get`s of the same keys. Compaction is unchanged.
+
 The same benchmarks on v1 (`f2eec5a`), on GitHub's shared runners on 2026-11-29: a `macos-latest` VM (Apple M1,
 virtual, 3 cores, 7 GiB) and an `ubuntu-latest` VM (4 x86_64 vCPUs on Azure). Their virtual disks need not flush a
 drive on fsync, so the write rows measure the VM's fsync, not a drive's, and runs vary: `set` took 205 µs in one

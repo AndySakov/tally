@@ -472,6 +472,18 @@ impl<F: Fs> Inner<F> {
         let mut dropped_delete = false;
         let mut buffer = Vec::new();
         let mut written = 0u64;
+        // Where the index points into the chosen segments, in order: while
+        // it is unchanged, a record is live if it is here, which spares a
+        // lookup in a tree too big for the cache per record.
+        let walked = self.tree().clone();
+        let mut pointed = Vec::new();
+        walked.for_each(|_, entry| {
+            if chosen.contains(&segments[segment_of(segments, entry.offset)].base) {
+                pointed.push(entry.offset);
+            }
+        });
+        pointed.sort_unstable();
+        let mut next = 0;
         for input in segments.iter().filter(|s| chosen.contains(&s.base)) {
             let read = each_record(input, input.base, |read| {
                 #[cfg(test)]
@@ -481,10 +493,16 @@ impl<F: Fs> Inner<F> {
                 }
                 match read.op {
                     IndexOp::Set { key } => {
-                        if self
-                            .entry(key)
-                            .is_some_and(|entry| entry.offset == read.offset)
-                        {
+                        while pointed.get(next).is_some_and(|&at| at < read.offset) {
+                            next += 1;
+                        }
+                        let live = if self.tree().same(&walked) {
+                            pointed.get(next) == Some(&read.offset)
+                        } else {
+                            self.entry(key)
+                                .is_some_and(|entry| entry.offset == read.offset)
+                        };
+                        if live {
                             moved.push((read.offset, base + written + buffer.len() as u64));
                             let fields = Fields {
                                 place: Place::Top,

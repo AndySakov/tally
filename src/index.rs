@@ -178,6 +178,13 @@ impl Keys {
         }
     }
 
+    /// Lets go of the room past what the keys take.
+    fn shrink(&mut self) {
+        self.heads.shrink_to_fit();
+        self.bytes.shrink_to_fit();
+        self.ends.shrink_to_fit();
+    }
+
     fn append(&mut self, other: &Keys) {
         let base = self.bytes.len() as u32;
         self.bytes.extend_from_slice(&other.bytes);
@@ -252,6 +259,8 @@ fn insert(node: &mut Arc<Node>, key: &[u8], entry: Entry) -> (Option<Entry>, Spl
                     keys: keys.split_off(at),
                     entries: entries.split_off(at),
                 };
+                keys.shrink();
+                entries.shrink_to_fit();
                 (None, Some((right.first_key().to_vec(), Arc::new(right))))
             }
         },
@@ -275,6 +284,8 @@ fn insert(node: &mut Arc<Node>, key: &[u8], entry: Entry) -> (Option<Entry>, Spl
                 keys: right_keys,
                 children: right_children,
             };
+            keys.shrink();
+            children.shrink_to_fit();
             (old, Some((up, Arc::new(right))))
         }
     }
@@ -409,6 +420,11 @@ impl Tree {
                 Node::Branch { keys, children } => node = &children[keys.rank(key)],
             }
         }
+    }
+
+    /// Whether `other` is this version, unchanged.
+    pub(crate) fn same(&self, other: &Tree) -> bool {
+        Arc::ptr_eq(&self.root, &other.root)
     }
 
     pub(crate) fn contains(&self, key: &[u8]) -> bool {
@@ -778,10 +794,15 @@ impl Index {
         thread::scope(|scope| {
             for (thread, mut trees) in owned.into_iter().enumerate() {
                 scope.spawn(move || {
-                    for (&part, (key, change)) in routes.iter().zip(changes) {
-                        if part % threads == thread {
-                            apply(trees[part / threads], key, change);
-                        }
+                    let mut mine: Vec<usize> = (0..changes.len())
+                        .filter(|&i| routes[i] % threads == thread)
+                        .collect();
+                    // In key order, which keeps each key's changes in
+                    // theirs, so the next change is near the last.
+                    mine.sort_by_key(|&i| changes[i].0);
+                    for i in mine {
+                        let (key, change) = &changes[i];
+                        apply(trees[routes[i] / threads], key, change);
                     }
                 });
             }
