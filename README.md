@@ -2,7 +2,7 @@
 
 A crash-safe, log-structured key-value store in Rust, written from scratch. A write returns `Ok` only after its
 record is fsynced. No acknowledged write was lost in 1,000 runs killed with `kill -9`, or in a simulated power
-cut before every disk operation of a workload, across 37,907,954 possible disk states, and 2,330,567 more of a
+cut before every disk operation of a workload, across 37,907,878 possible disk states, and 2,330,567 more of a
 workload that writes parity.
 
 ## Status
