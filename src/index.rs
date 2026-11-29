@@ -408,6 +408,12 @@ pub(crate) struct Tree {
     len: u64,
 }
 
+impl std::fmt::Debug for Tree {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Tree").field("len", &self.len).finish()
+    }
+}
+
 impl Default for Tree {
     fn default() -> Self {
         Tree {
@@ -438,10 +444,6 @@ impl Tree {
     /// Whether `other` is this version, unchanged.
     pub(crate) fn same(&self, other: &Tree) -> bool {
         Arc::ptr_eq(&self.root, &other.root)
-    }
-
-    pub(crate) fn contains(&self, key: &[u8]) -> bool {
-        self.get(key).is_some()
     }
 
     /// Points `key` at `entry`, returning the entry it replaced.
@@ -762,10 +764,12 @@ impl Index {
         self.parts[part].remove(key)
     }
 
+    #[cfg(test)]
     pub(crate) fn len(&self) -> u64 {
         self.parts.iter().map(Tree::len).sum()
     }
 
+    #[cfg(test)]
     pub(crate) fn for_each(&self, mut f: impl FnMut(&[u8], &Entry)) {
         for part in &self.parts {
             part.for_each(&mut f);

@@ -9,8 +9,9 @@ use std::sync::{Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use super::tables::Indexes;
 use crate::fs::{Fs, OsFs};
-use crate::index::{Entry, Index, Tree};
+use crate::index::{Entry, Tree};
 use crate::manifest;
 use crate::options::{AutoCompact, Options};
 use crate::record::{
@@ -235,6 +236,7 @@ fn damage_then_a_set(synced: bool) -> Vec<u8> {
     let mut later = Vec::new();
     encode(
         &Record::Set {
+            table: 0,
             key: key(b"b"),
             value: value(b"2"),
             compressed: false,
@@ -977,6 +979,7 @@ fn remove_hints(dir: &Path) {
 
 fn set_record(k: &[u8], v: &[u8]) -> Op {
     Op::Set {
+        table: 0,
         key: key(k),
         value: value(v),
         compressed: false,
@@ -1091,9 +1094,9 @@ fn compact_leaves_the_log_its_hint_and_the_lock_file() {
 
 /// Changes the index as a group of writes would, behind the log's back.
 fn change_index<F: Fs>(store: &Inner<F>, change: impl FnOnce(&mut Tree)) {
-    let mut tree = hold(&store.indexing);
-    change(&mut tree);
-    store.publish(&tree);
+    let mut tables = hold(&store.indexing);
+    change(tables.tree_mut(0).expect("table 0"));
+    store.publish(&tables);
 }
 
 fn edit(store: &Store, key: &[u8], change: impl FnOnce(&mut Entry)) {
@@ -1465,8 +1468,8 @@ fn cleaning_a_delete_with_every_older_segment_drops_it() {
 fn get_reads_each_key_from_its_own_segment() {
     let tmp = tempfile::tempdir().unwrap();
     let store = one_record_per_segment(tmp.path());
-    assert_eq!(store.entry(b"b").unwrap().offset, 21);
-    assert_eq!(store.entry(b"c").unwrap().offset, 62);
+    assert_eq!(store.entry(0, b"b").unwrap().offset, 21);
+    assert_eq!(store.entry(0, b"c").unwrap().offset, 62);
     write_log_at(tmp.path(), 19, b"X");
     assert!(matches!(
         store.get(&key(b"c")),
@@ -1973,7 +1976,10 @@ fn batch(ops: &[(&[u8], Option<&[u8]>)]) -> Batch {
 }
 
 fn delete_record(k: &[u8]) -> Op {
-    Op::Delete { key: key(k) }
+    Op::Delete {
+        table: 0,
+        key: key(k),
+    }
 }
 
 #[test]
@@ -2244,7 +2250,7 @@ fn a_hint_read_on_many_threads_gives_the_index_one_thread_does() {
         fs.open_existing(&tmp.path().join(log_name(0))).unwrap(),
         segment_records(tmp.path(), 0).len() as u64,
     );
-    let mut one = Index::new();
+    let mut one = Indexes::new();
     let (len_one, _) = read_hint(
         &file,
         crate::hint::trailer(&file).unwrap(),
@@ -2254,7 +2260,7 @@ fn a_hint_read_on_many_threads_gives_the_index_one_thread_does() {
         1,
     )
     .unwrap();
-    let mut many = Index::new();
+    let mut many = Indexes::new();
     let (len_many, _) = read_hint(
         &file,
         crate::hint::trailer(&file).unwrap(),
@@ -2266,10 +2272,14 @@ fn a_hint_read_on_many_threads_gives_the_index_one_thread_does() {
     .unwrap();
 
     assert_eq!((len_one, len_many), (segment.end(), segment.end()));
-    assert_eq!(many.len(), 2000);
+    assert_eq!(many.table0().len(), 2000);
     for i in 0..3000u32 {
         let k = format!("k{i}");
-        assert_eq!(many.get(k.as_bytes()), one.get(k.as_bytes()), "{k}");
+        assert_eq!(
+            many.table0().get(k.as_bytes()),
+            one.table0().get(k.as_bytes()),
+            "{k}"
+        );
     }
 
     let mut damaged = std::fs::read(tmp.path().join(hint_name(0))).unwrap();
@@ -2283,7 +2293,7 @@ fn a_hint_read_on_many_threads_gives_the_index_one_thread_does() {
             &damaged,
             crate::hint::trailer(&damaged).unwrap(),
             &segment,
-            &mut Index::new(),
+            &mut Indexes::new(),
             100,
             4
         )
@@ -2309,16 +2319,33 @@ fn log_of_many_windows() -> (Vec<u8>, u64) {
             set_at = at;
         }
         let records = if i % 7 == 3 {
-            encoded_at(at, &[Op::Delete { key: k(i) }])
+            encoded_at(
+                at,
+                &[Op::Delete {
+                    table: 0,
+                    key: k(i),
+                }],
+            )
         } else if i % 1000 == 0 {
             let set = Op::Set {
+                table: 0,
                 key: k(i),
                 value: value(b"batched"),
                 compressed: false,
             };
-            batched_at(at, &[set, Op::Delete { key: k(i + 1) }])
+            batched_at(
+                at,
+                &[
+                    set,
+                    Op::Delete {
+                        table: 0,
+                        key: k(i + 1),
+                    },
+                ],
+            )
         } else {
             let set = Op::Set {
+                table: 0,
                 key: k(i),
                 value: value(&i.to_le_bytes()),
                 compressed: false,
@@ -2339,8 +2366,8 @@ fn a_scan_on_many_threads_builds_the_index_one_thread_would() {
     let file = fs.open_existing(Path::new("/log")).unwrap();
     let len = log.len() as u64;
 
-    let mut one = Index::new();
-    let mut many = Index::new();
+    let mut one = Indexes::new();
+    let mut many = Indexes::new();
     for (index, threads) in [(&mut one, 1), (&mut many, 4)] {
         assert!(
             matches!(
@@ -2353,11 +2380,15 @@ fn a_scan_on_many_threads_builds_the_index_one_thread_would() {
             "{threads} threads"
         );
     }
-    assert_eq!(many.len(), one.len());
-    assert_eq!(many.len(), 34_285);
+    assert_eq!(many.table0().len(), one.table0().len());
+    assert_eq!(many.table0().len(), 34_285);
     for i in 0..40_000u32 {
         let k = format!("k{i}");
-        assert_eq!(many.get(k.as_bytes()), one.get(k.as_bytes()), "{k}");
+        assert_eq!(
+            many.table0().get(k.as_bytes()),
+            one.table0().get(k.as_bytes()),
+            "{k}"
+        );
     }
 }
 
@@ -2373,7 +2404,7 @@ fn a_scan_on_many_threads_reports_corruption_where_one_thread_would() {
             matches!(
                 scan_on(
                     &file,
-                    &mut Index::new(),
+                    &mut Indexes::new(),
                     0,
                     log.len() as u64,
                     threads,
@@ -2886,7 +2917,7 @@ fn a_compaction_that_fails_after_writing_copies_leaves_no_trace() {
         log_bytes(tmp.path())[end as usize..],
         encoded_at(end, &[set_record(b"d", b"4")])
     );
-    assert_eq!(store.entry(b"d").unwrap().offset, end);
+    assert_eq!(store.entry(0, b"d").unwrap().offset, end);
 }
 
 fn auto(dead_percent: u8, min_log_bytes: u64) -> Options {
@@ -3812,12 +3843,12 @@ fn a_read_that_finds_its_segment_removed_follows_the_key_to_its_copy() {
     let store = Store::open_with(tmp.path(), segmented(1)).unwrap();
     put(&store, b"a", b"1");
     put(&store, b"b", b"2");
-    let before = store.entry(b"a").unwrap();
+    let before = store.entry(0, b"a").unwrap();
     assert_eq!(before.offset, 0);
     store.compact().unwrap();
     assert_eq!(segment_bases(tmp.path()), [42]);
 
-    let (entry, segment) = store.locate(b"a", before).unwrap().unwrap();
+    let (entry, segment) = store.locate(0, b"a", before).unwrap().unwrap();
     assert_eq!(
         entry,
         Entry {
@@ -3828,7 +3859,7 @@ fn a_read_that_finds_its_segment_removed_follows_the_key_to_its_copy() {
     );
     assert_eq!(segment.base, 42);
     store.delete(key(b"a")).unwrap();
-    assert!(store.locate(b"a", before).unwrap().is_none());
+    assert!(store.locate(0, b"a", before).unwrap().is_none());
 }
 
 #[test]

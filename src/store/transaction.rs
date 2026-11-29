@@ -1,16 +1,16 @@
 //! Transactions, and what the leader checks them against (DESIGN.md,
 //! Transactions).
 
-use std::borrow::Cow;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::iter::FusedIterator;
 use std::ops::{Bound, RangeBounds};
 use std::sync::Arc;
 #[cfg(test)]
 use std::sync::atomic::Ordering;
 
-use super::commit::{Did, Done, Write};
+use super::commit::{Did, Done, Group, Write};
 use super::snapshot::{as_ref, owned};
+use super::tables::{tagged, tagged_range, untag};
 use super::{Inner, Snapshot, hold};
 use crate::fs::{Fs, OsFs};
 use crate::index::Entry;
@@ -25,8 +25,9 @@ pub(crate) const HISTORY_CAP: usize = 16 << 20;
 /// what a map entry, a queue entry and a shared allocation take.
 pub(crate) const ENTRY_BYTES: usize = 96;
 
-/// The keys of the writes committed while a transaction is live, so the
-/// leader can tell whether any touched what one read.
+/// The keys of the writes committed while a transaction is live, tagged
+/// with their tables, and the tables dropped, so the leader can tell
+/// whether any touched what one read.
 pub(crate) struct History {
     /// How many live transactions began at each start.
     live: BTreeMap<u64, usize>,
@@ -36,8 +37,16 @@ pub(crate) struct History {
     by_key: BTreeMap<Arc<[u8]>, u64>,
     /// Each key recorded, at the offset it was recorded at, oldest first.
     by_commit: VecDeque<(u64, Arc<[u8]>)>,
+    /// The offset of each table's drop.
+    dropped: BTreeMap<u32, u64>,
     bytes: usize,
     cap: usize,
+}
+
+/// A key's bytes as the history counts them: its table's id is in
+/// `ENTRY_BYTES`.
+fn counted(tagged: &[u8]) -> usize {
+    untag(tagged).1.len() + ENTRY_BYTES
 }
 
 impl History {
@@ -47,6 +56,7 @@ impl History {
             expired_below: 0,
             by_key: BTreeMap::new(),
             by_commit: VecDeque::new(),
+            dropped: BTreeMap::new(),
             bytes: 0,
             cap: HISTORY_CAP,
         }
@@ -90,6 +100,7 @@ impl History {
         let Some(&oldest) = self.live.keys().next() else {
             self.by_key.clear();
             self.by_commit.clear();
+            self.dropped.clear();
             self.bytes = 0;
             return;
         };
@@ -98,25 +109,37 @@ impl History {
                 break;
             }
             let (at, key) = self.by_commit.pop_front().expect("one is there");
-            self.bytes -= key.len() + ENTRY_BYTES;
+            self.bytes -= counted(&key);
             if self.by_key.get(&key) == Some(&at) {
                 self.by_key.remove(&key);
             }
         }
+        let before = self.dropped.len();
+        self.dropped.retain(|_, at| *at >= oldest);
+        self.bytes -= (before - self.dropped.len()) * ENTRY_BYTES;
     }
 
     /// Records a group's keys at `at`, if a transaction is live to need
     /// them, then expires the oldest transactions while it holds more
     /// than its cap.
-    pub(crate) fn record<'k>(&mut self, at: u64, keys: impl Iterator<Item = &'k [u8]>) {
+    pub(crate) fn record<'k>(
+        &mut self,
+        at: u64,
+        keys: impl Iterator<Item = &'k [u8]>,
+        dropped: impl Iterator<Item = u32>,
+    ) {
         if self.live.is_empty() {
             return;
         }
         for key in keys {
             let key: Arc<[u8]> = Arc::from(key);
-            self.bytes += key.len() + ENTRY_BYTES;
+            self.bytes += counted(&key);
             self.by_key.insert(Arc::clone(&key), at);
             self.by_commit.push_back((at, key));
+        }
+        for table in dropped {
+            self.bytes += ENTRY_BYTES;
+            self.dropped.insert(table, at);
         }
         while self.bytes > self.cap {
             let Some((&oldest, _)) = self.live.first_key_value() else {
@@ -148,11 +171,15 @@ impl History {
     /// the group, whose keys are in `group`.
     pub(crate) fn touched(
         &self,
-        group: &BTreeMap<Cow<[u8]>, bool>,
+        group: &BTreeMap<Box<[u8]>, bool>,
         key: &[u8],
         start: u64,
     ) -> bool {
         group.contains_key(key) || self.changed(key, start)
+    }
+
+    fn dropped_since(&self, table: u32, start: u64) -> bool {
+        self.dropped.get(&table).is_some_and(|&at| at >= start)
     }
 }
 
@@ -168,49 +195,52 @@ pub(crate) fn nonempty(lower: Bound<&[u8]>, upper: Bound<&[u8]>) -> bool {
 
 type Range = (Bound<Box<[u8]>>, Bound<Box<[u8]>>);
 
-/// What a transaction read: keys, and ranges of keys.
+/// What a transaction read: keys, and ranges of keys, tagged with their
+/// tables, and the tables it read anything of.
 #[derive(Debug, Default)]
 pub(crate) struct Reads {
     points: Vec<Box<[u8]>>,
     ranges: Vec<Range>,
-    /// Pops from the front read from the store's start to this.
-    prefix: Option<Bound<Box<[u8]>>>,
-    /// Pops from the back read from this to the store's end.
-    suffix: Option<Bound<Box<[u8]>>>,
+    /// For each table, pops from the front read from its start to this.
+    prefix: BTreeMap<u32, Bound<Box<[u8]>>>,
+    /// For each table, pops from the back read from this to its end.
+    suffix: BTreeMap<u32, Bound<Box<[u8]>>>,
+    /// A drop of one of these since it began conflicts with it, whatever
+    /// it found there.
+    tables: BTreeSet<u32>,
 }
 
 impl Reads {
-    /// Whether a write since `start`, or one earlier in the group, whose
-    /// keys are in `group`, set or deleted anything this read.
-    pub(crate) fn changed(
-        &self,
-        history: &History,
-        group: &BTreeMap<Cow<[u8]>, bool>,
-        start: u64,
-    ) -> bool {
-        self.points
+    /// Whether a write since `start`, or one earlier in `group`, set or
+    /// deleted anything this read, or dropped a table it read.
+    pub(super) fn changed(&self, history: &History, group: &Group, start: u64) -> bool {
+        let live = &group.live;
+        self.tables
             .iter()
-            .any(|key| history.touched(group, key, start))
+            .any(|&table| group.drops(table) || history.dropped_since(table, start))
+            || self
+                .points
+                .iter()
+                .any(|key| history.touched(live, key, start))
             || self.all_ranges().any(|(lower, upper)| {
+                let (lower, upper) = (as_ref(&lower), as_ref(&upper));
                 history.changed_in(lower, upper, start)
                     || (nonempty(lower, upper)
-                        && group.range::<[u8], _>((lower, upper)).next().is_some())
+                        && live.range::<[u8], _>((lower, upper)).next().is_some())
             })
     }
-}
 
-impl Reads {
-    fn all_ranges(&self) -> impl Iterator<Item = (Bound<&[u8]>, Bound<&[u8]>)> {
-        let prefix = self.prefix.iter().map(|to| (Bound::Unbounded, as_ref(to)));
+    fn all_ranges(&self) -> impl Iterator<Item = Range> {
+        let prefix = self.prefix.iter().map(|(&table, to)| {
+            let (lower, _) = tagged_range(table, Bound::Unbounded, Bound::Unbounded);
+            let (_, upper) = tagged_range(table, Bound::Unbounded, as_ref(to));
+            (lower, upper)
+        });
         let suffix = self
             .suffix
             .iter()
-            .map(|from| (as_ref(from), Bound::Unbounded));
-        self.ranges
-            .iter()
-            .map(|(lower, upper)| (as_ref(lower), as_ref(upper)))
-            .chain(prefix)
-            .chain(suffix)
+            .map(|(&table, from)| tagged_range(table, as_ref(from), Bound::Unbounded));
+        self.ranges.iter().cloned().chain(prefix).chain(suffix)
     }
 }
 
@@ -271,12 +301,14 @@ impl<F: Fs> Inner<F> {
 pub struct Transaction<'s, F: Fs = OsFs> {
     registered: Registered<'s, F>,
     snapshot: Snapshot<F>,
+    /// Keyed by tagged key.
     writes: BTreeMap<Box<[u8]>, Option<Value>>,
     reads: Reads,
-    /// No key at or below this is live as this transaction sees it, so
-    /// the next `pop_first` looks above it.
+    /// No key of its table at or below this tagged key is live as this
+    /// transaction sees it, so the next `pop_first` of that table looks
+    /// above it.
     front: Option<Box<[u8]>>,
-    /// No key at or above this is live, for `pop_last`.
+    /// No key of its table at or above this is live, for `pop_last`.
     back: Option<Box<[u8]>>,
 }
 
@@ -316,11 +348,7 @@ impl<'s, F: Fs> Transaction<'s, F> {
     /// The value of `key` as this transaction sees it: its own write, or
     /// the snapshot's, which it then counts as read.
     pub fn get(&mut self, key: &Key) -> Result<Option<Value>, Error> {
-        if let Some(own) = self.writes.get(key.as_bytes()) {
-            return Ok(own.as_ref().map(copy));
-        }
-        self.reads.points.push(Box::from(key.as_bytes()));
-        self.snapshot.get(key)
+        self.get_in(0, key)
     }
 
     /// The live keys within `range` and their values, as this transaction
@@ -329,17 +357,7 @@ impl<'s, F: Fs> Transaction<'s, F> {
     /// from the front, from the last key yielded from the back to its
     /// end, and all of it once an end returns `None`.
     pub fn range<K: AsRef<[u8]>, R: RangeBounds<K>>(&mut self, range: R) -> TxIter<'_, 's, F> {
-        let from = owned(range.start_bound());
-        let to = owned(range.end_bound());
-        TxIter {
-            lower: from.clone(),
-            upper: to.clone(),
-            from,
-            to,
-            front: None,
-            back: None,
-            tx: self,
-        }
+        self.range_in(0, range)
     }
 
     /// Every live key and its value, as this transaction sees them.
@@ -360,20 +378,13 @@ impl<'s, F: Fs> Transaction<'s, F> {
 
     /// Sets `key` to `value` once this commits.
     pub fn set(&mut self, key: Key, value: Value) {
-        let key = key.as_bytes();
-        if self.front.as_deref().is_some_and(|front| key <= front) {
-            self.front = None;
-        }
-        if self.back.as_deref().is_some_and(|back| key >= back) {
-            self.back = None;
-        }
-        self.writes.insert(Box::from(key), Some(value));
+        self.set_in(0, key, value);
     }
 
     /// Deletes `key` once this commits. A key that isn't live then is
     /// left as it is, and writes nothing.
     pub fn delete(&mut self, key: Key) {
-        self.writes.insert(Box::from(key.as_bytes()), None);
+        self.delete_in(0, key);
     }
 
     /// Removes the least live key, `k`, and returns it with its value, or
@@ -383,60 +394,14 @@ impl<'s, F: Fs> Transaction<'s, F> {
     /// this began. A run of pops from one end records one range, and each
     /// pop starts its search past the last one.
     pub fn pop_first(&mut self) -> Result<Option<(Key, Value)>, Error> {
-        self.pop(true)
+        self.pop(0, true)
     }
 
     /// Removes the greatest live key, `k`, and returns it with its value,
     /// or `None` if no key is live. It records `[k, upper]` as read, where
     /// `upper` is the end of the store, or all of it when no key is live.
     pub fn pop_last(&mut self) -> Result<Option<(Key, Value)>, Error> {
-        self.pop(false)
-    }
-
-    fn pop(&mut self, first: bool) -> Result<Option<(Key, Value)>, Error> {
-        let hint = if first { &self.front } else { &self.back };
-        let mut bound = hint.clone().map_or(Bound::Unbounded, Bound::Excluded);
-        loop {
-            let found = if first {
-                self.find_first(as_ref(&bound), Bound::Unbounded)
-            } else {
-                self.find_last(Bound::Unbounded, as_ref(&bound))
-            };
-            let Some((key, source)) = found else {
-                self.read_end(first, Bound::Unbounded);
-                return Ok(None);
-            };
-            self.read_end(first, Bound::Included(key.clone()));
-            let value = match source {
-                Source::Own(None) => {
-                    if first {
-                        self.front = Some(key.clone());
-                    } else {
-                        self.back = Some(key.clone());
-                    }
-                    bound = Bound::Excluded(key);
-                    continue;
-                }
-                Source::Own(Some(value)) => value,
-                Source::Log(entry) => self.snapshot.read(&entry, &key)?.1,
-            };
-            self.writes.insert(key.clone(), None);
-            if first {
-                self.front = Some(key.clone());
-            } else {
-                self.back = Some(key.clone());
-            }
-            return Ok(Some((key_of(&key), value)));
-        }
-    }
-
-    /// Records the run of pops from one end as read up to `to`.
-    fn read_end(&mut self, first: bool, to: Bound<Box<[u8]>>) {
-        if first {
-            self.reads.prefix = Some(higher(to, self.reads.prefix.take()));
-        } else {
-            self.reads.suffix = Some(lower(to, self.reads.suffix.take()));
-        }
+        self.pop(0, false)
     }
 
     /// Keeps the live keys for which `keep` is true, as `retain_in` does
@@ -451,19 +416,9 @@ impl<'s, F: Fs> Transaction<'s, F> {
     pub fn retain_in<K: AsRef<[u8]>, R: RangeBounds<K>>(
         &mut self,
         range: R,
-        mut keep: impl FnMut(&Key, &Value) -> bool,
+        keep: impl FnMut(&Key, &Value) -> bool,
     ) -> Result<(), Error> {
-        let mut remove = Vec::new();
-        for item in self.range(range) {
-            let (key, value) = item?;
-            if !keep(&key, &value) {
-                remove.push(key);
-            }
-        }
-        for key in remove {
-            self.delete(key);
-        }
-        Ok(())
+        self.retain_table(0, range, keep)
     }
 
     /// The live keys for which `remove` is true, with their values, each
@@ -491,13 +446,26 @@ impl<'s, F: Fs> Transaction<'s, F> {
         }
     }
 
+    /// A view of `table` in this transaction: its reads are of `table` in
+    /// this one's snapshot, and its writes commit with this one's. Panics
+    /// if `table` is another store's.
+    pub fn table<'t>(&'t mut self, table: &super::Table<'_, F>) -> super::TxTable<'t, 's, F> {
+        assert!(
+            std::ptr::eq(table.store, self.registered.store),
+            "a table of another store"
+        );
+        super::TxTable::new(self, table.id)
+    }
+
     /// Commits its writes as one group, all or nothing, if nothing it read
     /// was written since it began: it then behaves as if it ran alone at
     /// that point of the log. With no writes it returns `Ok` at once, even
     /// on a poisoned store: what it read is one snapshot. `Conflict` if a write committed after it
     /// began, before it in the queue, set or deleted a key it read or one
-    /// within a range it read, or if it began so long ago that the record
-    /// of what was written since was dropped; nothing is written then.
+    /// within a range it read, or dropped a table it read, or if it began
+    /// so long ago that the record of what was written since was dropped;
+    /// nothing is written then. `NoSuchTable`, checked first, if it writes
+    /// to a table that has been dropped.
     /// Durable as any write is, in the store's sync mode; a failed write
     /// fails as [`Store::write`](crate::Store::write) does.
     pub fn commit(self) -> Result<(), Error> {
@@ -538,15 +506,17 @@ impl<'s, F: Fs> Transaction<'s, F> {
         reads.points.dedup();
         let ops = writes
             .into_iter()
-            .map(|(key, value)| {
-                let key = key_of(&key);
+            .map(|(tagged_key, value)| {
+                let (table, key) = untag(&tagged_key);
+                let key = key_of(key);
                 match value {
                     Some(value) => Op::Set {
+                        table,
                         key,
                         value,
                         compressed: false,
                     },
-                    None => Op::Delete { key },
+                    None => Op::Delete { table, key },
                 }
             })
             .collect();
@@ -558,34 +528,200 @@ impl<'s, F: Fs> Transaction<'s, F> {
         (Some(write), registered)
     }
 
-    /// The least key within both bounds as this transaction sees it,
-    /// deleted or not, and where it comes from.
-    fn find_first(&self, lower: Bound<&[u8]>, upper: Bound<&[u8]>) -> Option<(Box<[u8]>, Source)> {
-        if !nonempty(lower, upper) {
-            return None;
+    pub(super) fn get_in(&mut self, table: u32, key: &Key) -> Result<Option<Value>, Error> {
+        let tagged_key = tagged(table, key.as_bytes());
+        if let Some(own) = self.writes.get(&tagged_key) {
+            return Ok(own.as_ref().map(copy));
         }
-        let log = self.snapshot.tree.first_in(lower, upper);
-        let own = self.writes.range::<[u8], _>((lower, upper)).next();
-        match (log, own) {
-            (None, None) => None,
-            (Some((key, entry)), None) => Some((key, Source::Log(entry))),
-            (Some((key, entry)), Some((own, _))) if *key < **own => Some((key, Source::Log(entry))),
-            (_, Some((own, value))) => Some((own.clone(), Source::Own(value.as_ref().map(copy)))),
+        self.reads.tables.insert(table);
+        self.reads.points.push(tagged_key);
+        self.snapshot.get_in(table, key)
+    }
+
+    pub(super) fn range_in<K: AsRef<[u8]>, R: RangeBounds<K>>(
+        &mut self,
+        table: u32,
+        range: R,
+    ) -> TxIter<'_, 's, F> {
+        let from = owned(range.start_bound());
+        let to = owned(range.end_bound());
+        self.reads.tables.insert(table);
+        TxIter {
+            table,
+            lower: from.clone(),
+            upper: to.clone(),
+            from,
+            to,
+            front: None,
+            back: None,
+            tx: self,
         }
     }
 
-    /// The greatest key within both bounds as this transaction sees it.
-    fn find_last(&self, lower: Bound<&[u8]>, upper: Bound<&[u8]>) -> Option<(Box<[u8]>, Source)> {
+    pub(super) fn set_in(&mut self, table: u32, key: Key, value: Value) {
+        let key = tagged(table, key.as_bytes());
+        if self.front.as_deref().is_some_and(|front| *key <= *front) {
+            self.front = None;
+        }
+        if self.back.as_deref().is_some_and(|back| *key >= *back) {
+            self.back = None;
+        }
+        self.writes.insert(key, Some(value));
+    }
+
+    pub(super) fn delete_in(&mut self, table: u32, key: Key) {
+        self.writes.insert(tagged(table, key.as_bytes()), None);
+    }
+
+    pub(super) fn retain_table<K: AsRef<[u8]>, R: RangeBounds<K>>(
+        &mut self,
+        table: u32,
+        range: R,
+        mut keep: impl FnMut(&Key, &Value) -> bool,
+    ) -> Result<(), Error> {
+        let mut remove = Vec::new();
+        for item in self.range_in(table, range) {
+            let (key, value) = item?;
+            if !keep(&key, &value) {
+                remove.push(key);
+            }
+        }
+        for key in remove {
+            self.delete_in(table, key);
+        }
+        Ok(())
+    }
+
+    pub(super) fn extract_in<K: AsRef<[u8]>, R: RangeBounds<K>, P: FnMut(&Key, &Value) -> bool>(
+        &mut self,
+        table: u32,
+        range: R,
+        remove: P,
+    ) -> ExtractIf<'_, 's, F, P> {
+        ExtractIf {
+            iter: self.range_in(table, range),
+            remove,
+        }
+    }
+
+    /// The pop cursor from one end, if it is of `table`, as a bound on
+    /// its keys.
+    fn cursor(&self, table: u32, first: bool) -> Bound<Box<[u8]>> {
+        let hint = if first { &self.front } else { &self.back };
+        match hint.as_deref().map(untag) {
+            Some((of, key)) if of == table => Bound::Excluded(Box::from(key)),
+            _ => Bound::Unbounded,
+        }
+    }
+
+    pub(super) fn pop(&mut self, table: u32, first: bool) -> Result<Option<(Key, Value)>, Error> {
+        self.reads.tables.insert(table);
+        let mut bound = self.cursor(table, first);
+        loop {
+            let found = if first {
+                self.find_first(table, as_ref(&bound), Bound::Unbounded)
+            } else {
+                self.find_last(table, Bound::Unbounded, as_ref(&bound))
+            };
+            let Some((key, source)) = found else {
+                self.read_end(table, first, Bound::Unbounded);
+                return Ok(None);
+            };
+            self.read_end(table, first, Bound::Included(key.clone()));
+            let tagged_key = tagged(table, &key);
+            let value = match source {
+                Source::Own(None) => {
+                    if first {
+                        self.front = Some(tagged_key);
+                    } else {
+                        self.back = Some(tagged_key);
+                    }
+                    bound = Bound::Excluded(key);
+                    continue;
+                }
+                Source::Own(Some(value)) => value,
+                Source::Log(entry) => self.snapshot.read_in(table, &entry, &key)?.1,
+            };
+            self.writes.insert(tagged_key.clone(), None);
+            if first {
+                self.front = Some(tagged_key);
+            } else {
+                self.back = Some(tagged_key);
+            }
+            return Ok(Some((key_of(&key), value)));
+        }
+    }
+
+    /// Records the run of pops from one end of `table` as read up to `to`.
+    fn read_end(&mut self, table: u32, first: bool, to: Bound<Box<[u8]>>) {
+        if first {
+            let was = self.reads.prefix.remove(&table);
+            self.reads.prefix.insert(table, higher(to, was));
+        } else {
+            let was = self.reads.suffix.remove(&table);
+            self.reads.suffix.insert(table, lower(to, was));
+        }
+    }
+
+    /// The least key of `table` within both bounds as this transaction
+    /// sees it, deleted or not, and where it comes from.
+    fn find_first(
+        &self,
+        table: u32,
+        lower: Bound<&[u8]>,
+        upper: Bound<&[u8]>,
+    ) -> Option<(Box<[u8]>, Source)> {
         if !nonempty(lower, upper) {
             return None;
         }
-        let log = self.snapshot.tree.last_in(lower, upper);
-        let own = self.writes.range::<[u8], _>((lower, upper)).next_back();
+        let log = self
+            .snapshot
+            .tree_of(table)
+            .and_then(|tree| tree.first_in(lower, upper));
+        let (from, to) = tagged_range(table, lower, upper);
+        let own = self
+            .writes
+            .range::<[u8], _>((as_ref(&from), as_ref(&to)))
+            .next();
+        let own = own.map(|(key, value)| (untag(key).1, value));
         match (log, own) {
             (None, None) => None,
             (Some((key, entry)), None) => Some((key, Source::Log(entry))),
-            (Some((key, entry)), Some((own, _))) if *key > **own => Some((key, Source::Log(entry))),
-            (_, Some((own, value))) => Some((own.clone(), Source::Own(value.as_ref().map(copy)))),
+            (Some((key, entry)), Some((own, _))) if *key < *own => Some((key, Source::Log(entry))),
+            (_, Some((own, value))) => {
+                Some((Box::from(own), Source::Own(value.as_ref().map(copy))))
+            }
+        }
+    }
+
+    /// The greatest key of `table` within both bounds as this transaction
+    /// sees it.
+    fn find_last(
+        &self,
+        table: u32,
+        lower: Bound<&[u8]>,
+        upper: Bound<&[u8]>,
+    ) -> Option<(Box<[u8]>, Source)> {
+        if !nonempty(lower, upper) {
+            return None;
+        }
+        let log = self
+            .snapshot
+            .tree_of(table)
+            .and_then(|tree| tree.last_in(lower, upper));
+        let (from, to) = tagged_range(table, lower, upper);
+        let own = self
+            .writes
+            .range::<[u8], _>((as_ref(&from), as_ref(&to)))
+            .next_back();
+        let own = own.map(|(key, value)| (untag(key).1, value));
+        match (log, own) {
+            (None, None) => None,
+            (Some((key, entry)), None) => Some((key, Source::Log(entry))),
+            (Some((key, entry)), Some((own, _))) if *key > *own => Some((key, Source::Log(entry))),
+            (_, Some((own, value))) => {
+                Some((Box::from(own), Source::Own(value.as_ref().map(copy))))
+            }
         }
     }
 }
@@ -595,6 +731,7 @@ impl<'s, F: Fs> Transaction<'s, F> {
 /// is never lost however it is dropped.
 pub struct TxIter<'t, 's, F: Fs = OsFs> {
     tx: &'t mut Transaction<'s, F>,
+    table: u32,
     /// The range as asked for.
     from: Bound<Box<[u8]>>,
     to: Bound<Box<[u8]>>,
@@ -607,7 +744,9 @@ pub struct TxIter<'t, 's, F: Fs = OsFs> {
 }
 
 impl<F: Fs> TxIter<'_, '_, F> {
-    fn read(&mut self, front: bool, range: Range) {
+    /// Records `lower` to `upper` of its table as read from one end.
+    fn read(&mut self, front: bool, lower: Bound<&[u8]>, upper: Bound<&[u8]>) {
+        let range = tagged_range(self.table, lower, upper);
         let at = if front {
             &mut self.front
         } else {
@@ -622,7 +761,7 @@ impl<F: Fs> TxIter<'_, '_, F> {
         }
     }
 
-    fn whole(&self) -> Range {
+    fn whole(&self) -> (Bound<Box<[u8]>>, Bound<Box<[u8]>>) {
         (self.from.clone(), self.to.clone())
     }
 }
@@ -632,18 +771,21 @@ impl<F: Fs> Iterator for TxIter<'_, '_, F> {
 
     fn next(&mut self) -> Option<Self::Item> {
         loop {
-            let Some((key, source)) = self.tx.find_first(as_ref(&self.lower), as_ref(&self.upper))
-            else {
-                let whole = self.whole();
-                self.read(true, whole);
+            let found = self
+                .tx
+                .find_first(self.table, as_ref(&self.lower), as_ref(&self.upper));
+            let Some((key, source)) = found else {
+                let (from, to) = self.whole();
+                self.read(true, as_ref(&from), as_ref(&to));
                 return None;
             };
             let item = match source {
                 Source::Own(None) => None,
                 Source::Own(Some(value)) => Some(Ok((key_of(&key), value))),
-                Source::Log(entry) => Some(self.tx.snapshot.read(&entry, &key)),
+                Source::Log(entry) => Some(self.tx.snapshot.read_in(self.table, &entry, &key)),
             };
-            self.read(true, (self.from.clone(), Bound::Included(key.clone())));
+            let from = self.from.clone();
+            self.read(true, as_ref(&from), Bound::Included(&key));
             self.lower = Bound::Excluded(key);
             if item.is_some() {
                 return item;
@@ -655,18 +797,21 @@ impl<F: Fs> Iterator for TxIter<'_, '_, F> {
 impl<F: Fs> DoubleEndedIterator for TxIter<'_, '_, F> {
     fn next_back(&mut self) -> Option<Self::Item> {
         loop {
-            let Some((key, source)) = self.tx.find_last(as_ref(&self.lower), as_ref(&self.upper))
-            else {
-                let whole = self.whole();
-                self.read(false, whole);
+            let found = self
+                .tx
+                .find_last(self.table, as_ref(&self.lower), as_ref(&self.upper));
+            let Some((key, source)) = found else {
+                let (from, to) = self.whole();
+                self.read(false, as_ref(&from), as_ref(&to));
                 return None;
             };
             let item = match source {
                 Source::Own(None) => None,
                 Source::Own(Some(value)) => Some(Ok((key_of(&key), value))),
-                Source::Log(entry) => Some(self.tx.snapshot.read(&entry, &key)),
+                Source::Log(entry) => Some(self.tx.snapshot.read_in(self.table, &entry, &key)),
             };
-            self.read(false, (Bound::Included(key.clone()), self.to.clone()));
+            let to = self.to.clone();
+            self.read(false, Bound::Included(&key), as_ref(&to));
             self.upper = Bound::Excluded(key);
             if item.is_some() {
                 return item;
@@ -693,7 +838,8 @@ impl<F: Fs, P: FnMut(&Key, &Value) -> bool> Iterator for ExtractIf<'_, '_, F, P>
                 Err(err) => return Some(Err(err)),
                 Ok((key, value)) => {
                     if (self.remove)(&key, &value) {
-                        self.iter.tx.writes.insert(Box::from(key.as_bytes()), None);
+                        let tagged_key = tagged(self.iter.table, key.as_bytes());
+                        self.iter.tx.writes.insert(tagged_key, None);
                         return Some(Ok((key, value)));
                     }
                 }
@@ -711,8 +857,8 @@ pub(crate) const RETAIN_BATCH: usize = 1024;
 pub(crate) const RETAIN_BATCH: usize = 2;
 
 impl<F: Fs> Inner<F> {
-    pub(crate) fn pop(&self, first: bool) -> Result<Option<(Key, Value)>, Error> {
-        match self.submit(Write::Pop { first })?.did {
+    pub(crate) fn pop(&self, table: u32, first: bool) -> Result<Option<(Key, Value)>, Error> {
+        match self.submit(Write::Pop { table, first })?.did {
             Did::Popped(popped) => Ok(popped),
             _ => unreachable!("a pop pops"),
         }
@@ -724,6 +870,7 @@ impl<F: Fs> Inner<F> {
     /// snapshot is left as that write left it.
     pub(crate) fn retain_in<K: AsRef<[u8]>, R: RangeBounds<K>>(
         &self,
+        table: u32,
         range: R,
         mut keep: impl FnMut(&Key, &Value) -> bool,
     ) -> Result<(), Error> {
@@ -731,6 +878,9 @@ impl<F: Fs> Inner<F> {
         let upper = owned(range.end_bound());
         loop {
             let (snapshot, registered) = self.begin();
+            let Some(tree) = snapshot.tree_of(table) else {
+                return Err(Error::NoSuchTable);
+            };
             let mut judged = 0;
             let mut last: Option<Box<[u8]>> = None;
             let mut remove = Vec::new();
@@ -738,12 +888,12 @@ impl<F: Fs> Inner<F> {
                 let from = last
                     .as_deref()
                     .map_or_else(|| as_ref(&lower), Bound::Excluded);
-                let Some((key, entry)) = snapshot.tree.first_in(from, as_ref(&upper)) else {
+                let Some((key, entry)) = tree.first_in(from, as_ref(&upper)) else {
                     break;
                 };
-                let (k, v) = snapshot.read(&entry, &key)?;
+                let (k, v) = snapshot.read_in(table, &entry, &key)?;
                 if !keep(&k, &v) {
-                    remove.push(Op::Delete { key: k });
+                    remove.push(Op::Delete { table, key: k });
                 }
                 judged += 1;
                 last = Some(key);

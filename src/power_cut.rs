@@ -932,14 +932,17 @@ fn random_workloads_lose_no_acknowledged_write_to_a_power_cut() {
 fn log_with_a_corrupt_middle() -> Vec<u8> {
     let records = [
         Record::Set {
+            table: 0,
             key: Key::try_from(&b"a"[..]).unwrap(),
             value: Value::try_from(&b"hi"[..]).unwrap(),
             compressed: false,
         },
         Record::Delete {
+            table: 0,
             key: Key::try_from(&b"a"[..]).unwrap(),
         },
         Record::Set {
+            table: 0,
             key: Key::try_from(&b"b"[..]).unwrap(),
             value: Value::try_from(&b"2"[..]).unwrap(),
             compressed: false,
@@ -1032,6 +1035,7 @@ fn a_power_cut_while_repairing_a_segment_header_never_loses_a_byte() {
     let set = |k: &[u8], v: &[u8], at: u64| {
         let mut bytes = Vec::new();
         let record = Record::Set {
+            table: 0,
             key: Key::try_from(k).unwrap(),
             value: Value::try_from(v).unwrap(),
             compressed: false,
@@ -1109,6 +1113,7 @@ fn what_open_reads_survives_a_power_cut() {
     let mut unsynced = Vec::new();
     encode(
         &Record::Set {
+            table: 0,
             key: key(2),
             value: Value::try_from(&b"unsynced"[..]).unwrap(),
             compressed: false,

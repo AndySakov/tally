@@ -21,7 +21,7 @@ pub(crate) const FILE_HEADER_LEN: u64 = 17;
 const MAGIC: &[u8; 4] = b"TLYS";
 const VERSION: u8 = 4;
 
-fn file_header(base: u64) -> [u8; FILE_HEADER_LEN as usize] {
+pub(crate) fn file_header(base: u64) -> [u8; FILE_HEADER_LEN as usize] {
     let mut header = [0u8; FILE_HEADER_LEN as usize];
     header[..4].copy_from_slice(MAGIC);
     header[4] = VERSION;

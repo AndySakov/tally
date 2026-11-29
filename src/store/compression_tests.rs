@@ -206,6 +206,7 @@ fn store_with_compressed(dir: &Path, stored: &[u8]) -> Store {
     let mut log = Vec::new();
     for (k, v, compressed) in [(&b"b"[..], &b"hi"[..], false), (b"a", stored, true)] {
         let record = Record::Set {
+            table: 0,
             key: key(k),
             value: value(v),
             compressed,

@@ -22,7 +22,7 @@ use std::io::{self, BufReader, Read};
 use crc_fast::{CrcAlgorithm, Digest};
 
 use crate::fs::{LogFile, buffer_for};
-use crate::record::{FIELDS_LEN, Fields, Kind, decode_fields};
+use crate::record::{FIELDS_LEN, Fields, Kind, decode_fields, split_key};
 
 const MAGIC: &[u8; 4] = b"TLYH";
 const VERSION: u8 = 4;
@@ -266,6 +266,7 @@ pub(crate) fn read_entries(
         }
         key.resize(usize::from(fields.key_len), 0);
         reader.read_exact(&mut key)?;
+        split_key(fields.in_table, &key).map_err(|_| Invalid::new("bad entry"))?;
         at += u64::from(fields.key_len);
         if offset
             .checked_add(fields.record_len())
@@ -334,6 +335,7 @@ mod tests {
             key_len: key.len() as u16,
             value_len,
             compressed: false,
+            in_table: false,
         };
         (fields, key.to_vec())
     }

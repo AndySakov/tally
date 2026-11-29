@@ -30,6 +30,7 @@ fn round_trip(value: &[u8], offset: u64) {
     };
     assert!(stored.len() < value.len(), "stored only if shorter");
     let record = Record::Set {
+        table: 0,
         key: Key::try_from(&b"k"[..]).unwrap(),
         value: Value::try_from(&stored[..]).unwrap(),
         compressed: true,

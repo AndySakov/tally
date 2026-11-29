@@ -1,13 +1,13 @@
 //! Writes: group commit and appends (DESIGN.md, Group commit).
 
-use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io;
 use std::ops::Bound;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use super::tables::{CATALOG, COUNTER, Catalog, NEXT_ID, Tables, tagged, tagged_range, untag};
 use super::transaction::Reads;
 use super::{
     Inner, Writing, active_hint_file, hint_not_written, hold, holding, push_entry, read_set,
@@ -16,6 +16,7 @@ use super::{
 use crate::fs::{Fs, LogFile};
 use crate::hint;
 use crate::index::{Entry, Tree};
+use crate::kv::MAX_KEY_LEN;
 use crate::manifest;
 use crate::options::SyncMode;
 use crate::record::{
@@ -41,10 +42,23 @@ pub(crate) enum Write {
         start: u64,
         ops: Vec<Op>,
     },
-    /// A delete of the least live key, or the greatest, chosen by the
-    /// leader.
+    /// A delete of the least live key of `table`, or the greatest, chosen
+    /// by the leader.
     Pop {
+        table: u32,
         first: bool,
+    },
+    /// The table named `name`, made if there is none.
+    Create {
+        name: Key,
+    },
+    /// A drop of the table named `name`, if there is one.
+    Drop {
+        name: Key,
+    },
+    Rename {
+        from: Key,
+        to: Key,
     },
 }
 
@@ -53,6 +67,10 @@ pub(crate) enum Write {
 pub(crate) enum Did {
     Wrote,
     Popped(Option<(Key, Value)>),
+    /// The id of the table named.
+    Created(u32),
+    /// The tree of the table dropped, if there was one.
+    Dropped(Option<Tree>),
 }
 
 /// What a write did, and where the leader put it among every write.
@@ -92,7 +110,10 @@ impl Write {
         match self {
             Write::One(op) => std::slice::from_ref(op),
             Write::Batch(ops) | Write::Commit { ops, .. } | Write::Remove { ops, .. } => ops,
-            Write::Pop { .. } => &[],
+            Write::Pop { .. }
+            | Write::Create { .. }
+            | Write::Drop { .. }
+            | Write::Rename { .. } => &[],
         }
     }
 
@@ -202,25 +223,37 @@ fn copy(err: &Error) -> Error {
     match err {
         Error::Poisoned => Error::Poisoned,
         Error::Conflict => Error::Conflict,
+        Error::NoSuchTable => Error::NoSuchTable,
+        Error::TableExists => Error::TableExists,
+        Error::TablesExhausted => Error::TablesExhausted,
         Error::Io(io) => Error::Io(io::Error::new(io.kind(), io.to_string())),
         other => Error::Io(io::Error::other(other.to_string())),
     }
 }
 
-/// What a group writes, as the leader decides it write by write.
-struct Group<'w> {
+/// What a group writes, as the leader decides it write by write. Keys are
+/// tagged with their table.
+pub(super) struct Group<'w> {
     /// The keys set (`true`) or deleted (`false`) so far.
-    live: BTreeMap<Cow<'w, [u8]>, bool>,
+    pub(super) live: BTreeMap<Box<[u8]>, bool>,
     /// The keys set and not deleted since, each with where its Set is in
     /// `kept`, so a pop finds the least or greatest at once.
-    sets: BTreeMap<&'w [u8], usize>,
+    sets: BTreeMap<Box<[u8]>, usize>,
     /// The ops that write anything, in order.
     kept: Vec<Kept<'w>>,
-    /// Every key of the index before this, from the front, the group has
-    /// deleted or set again: where the next `pop_first` looks.
-    front: Bound<Box<[u8]>>,
+    /// For each table, every key of the index before this, from the front,
+    /// the group has deleted or set again: where the next `pop_first` of
+    /// it looks.
+    front: BTreeMap<u32, Bound<Box<[u8]>>>,
     /// The same from the back, for `pop_last`.
-    back: Bound<Box<[u8]>>,
+    back: BTreeMap<u32, Bound<Box<[u8]>>>,
+    /// The catalog as the group's creates, drops and renames so far leave
+    /// it, once one has.
+    catalog: Option<Catalog>,
+    /// The tables the group created.
+    created: BTreeSet<u32>,
+    /// The tables the group dropped, and the result of each drop.
+    pub(super) dropped: Vec<(u32, usize)>,
 }
 
 impl<'w> Group<'w> {
@@ -229,39 +262,133 @@ impl<'w> Group<'w> {
             live: BTreeMap::new(),
             sets: BTreeMap::new(),
             kept: Vec::new(),
-            front: Bound::Unbounded,
-            back: Bound::Unbounded,
+            front: BTreeMap::new(),
+            back: BTreeMap::new(),
+            catalog: None,
+            created: BTreeSet::new(),
+            dropped: Vec::new(),
+        }
+    }
+
+    /// Whether `table` exists, given what the group has created and
+    /// dropped so far.
+    fn has(&self, index: &Tables, table: u32) -> bool {
+        if self.dropped.iter().any(|&(id, _)| id == table) {
+            return false;
+        }
+        self.created.contains(&table) || index.has(table)
+    }
+
+    /// Whether the group dropped `table`.
+    pub(super) fn drops(&self, table: u32) -> bool {
+        self.dropped.iter().any(|&(id, _)| id == table)
+    }
+
+    /// `NoSuchTable` if one of `ops` is of a table that is gone.
+    fn check(&self, index: &Tables, ops: &[Op]) -> Result<(), Error> {
+        match ops.iter().all(|op| self.has(index, op.table())) {
+            true => Ok(()),
+            false => Err(Error::NoSuchTable),
         }
     }
 
     /// Keeps `op` if it writes anything, given what the group has set and
     /// deleted so far: a delete of a key that isn't live writes nothing.
-    fn take(&mut self, index: &Tree, op: &'w Op) {
+    fn take(&mut self, index: &Tables, kept: Kept<'w>) {
+        let op = kept.op();
         let key = op.key().as_bytes();
+        let tagged = tagged(op.table(), key);
         let is_set = matches!(op, Op::Set { .. });
         let was_live = self
             .live
-            .get(key)
+            .get(&tagged)
             .copied()
-            .unwrap_or_else(|| index.contains(key));
+            .unwrap_or_else(|| index.entry(op.table(), key).is_some());
         if !is_set && !was_live {
             return;
         }
-        self.live.insert(Cow::Borrowed(key), is_set);
         if is_set {
-            self.sets.insert(key, self.kept.len());
+            self.sets.insert(tagged.clone(), self.kept.len());
         } else {
-            self.sets.remove(key);
+            self.sets.remove(&tagged);
         }
-        self.kept.push(Kept::Borrowed(op));
+        self.live.insert(tagged, is_set);
+        self.kept.push(kept);
     }
 
-    fn take_all(&mut self, index: &Tree, ops: &'w [Op]) {
+    fn take_all(&mut self, index: &Tables, ops: &'w [Op]) {
         for op in ops {
-            self.take(index, op);
+            self.take(index, Kept::Borrowed(op));
         }
     }
+
+    fn catalog(&mut self, index: &Tables) -> &mut Catalog {
+        self.catalog.get_or_insert_with(|| index.catalog().clone())
+    }
+
+    /// A catalog write, kept, and applied to the group's catalog.
+    fn write_catalog(&mut self, index: &Tables, table: u32, key: &[u8], value: Option<u32>) {
+        let bytes = value.map(u32::to_le_bytes);
+        self.catalog(index)
+            .apply(table, key, bytes.as_ref().map(|b| &b[..]));
+        let key = Key::try_from(key).expect("a name is a key");
+        let op = match bytes {
+            Some(bytes) => Op::Set {
+                table,
+                key,
+                value: Value::try_from(&bytes[..]).expect("4 bytes"),
+                compressed: false,
+            },
+            None => Op::Delete { table, key },
+        };
+        self.take(index, Kept::Owned(op));
+    }
+
+    /// The id of the table named `name`, made, with its catalog Set and
+    /// the next id, if none is.
+    fn create(&mut self, index: &Tables, name: &Key) -> Result<u32, Error> {
+        let catalog = self.catalog(index);
+        if let Some(id) = catalog.id(name.as_bytes()) {
+            return Ok(id);
+        }
+        let id = catalog.next();
+        let Some(next) = id.checked_add(1) else {
+            return Err(Error::TablesExhausted);
+        };
+        self.write_catalog(index, CATALOG, name.as_bytes(), Some(id));
+        self.write_catalog(index, COUNTER, NEXT_ID, Some(next));
+        self.created.insert(id);
+        Ok(id)
+    }
+
+    /// Drops the table named `name`, if there is one, as the result at
+    /// `at` in the group.
+    fn drop_table(&mut self, index: &Tables, name: &Key, at: usize) {
+        let Some(id) = self.catalog(index).id(name.as_bytes()) else {
+            return;
+        };
+        self.write_catalog(index, CATALOG, name.as_bytes(), None);
+        self.dropped.push((id, at));
+    }
+
+    fn rename(&mut self, index: &Tables, from: &Key, to: &Key) -> Result<(), Error> {
+        let catalog = self.catalog(index);
+        let Some(id) = catalog.id(from.as_bytes()) else {
+            return Err(Error::NoSuchTable);
+        };
+        if from == to {
+            return Ok(());
+        }
+        if catalog.id(to.as_bytes()).is_some() {
+            return Err(Error::TableExists);
+        }
+        self.write_catalog(index, CATALOG, from.as_bytes(), None);
+        self.write_catalog(index, CATALOG, to.as_bytes(), Some(id));
+        Ok(())
+    }
 }
+
+const _: () = assert!(NEXT_ID.len() <= MAX_KEY_LEN);
 
 impl<F: Fs> Inner<F> {
     /// Starts a new, empty segment at `base`, at or past the end of the
@@ -425,7 +552,7 @@ impl<F: Fs> Inner<F> {
                     place,
                     ..op.fields()
                 };
-                push(fields, op.key().as_bytes())
+                push(fields, &op.stored_key())
             });
         }
         if let Err(err) = pushed {
@@ -518,7 +645,12 @@ impl<F: Fs> Inner<F> {
     }
 
     pub(crate) fn set(&self, key: Key, value: Value) -> Result<(), Error> {
+        self.set_in(0, key, value)
+    }
+
+    pub(crate) fn set_in(&self, table: u32, key: Key, value: Value) -> Result<(), Error> {
         let op = Op::Set {
+            table,
             key,
             value,
             compressed: false,
@@ -527,7 +659,12 @@ impl<F: Fs> Inner<F> {
             .map(|_| ())
     }
 
+    /// Panics if `batch` has an op of another store's table.
     pub(crate) fn write(&self, batch: Batch) -> Result<(), Error> {
+        assert!(
+            batch.store.is_none_or(|store| store == self.id),
+            "a batch holds another store's table"
+        );
         if batch.is_empty() {
             return Ok(());
         }
@@ -536,10 +673,21 @@ impl<F: Fs> Inner<F> {
     }
 
     pub(crate) fn delete(&self, key: Key) -> Result<(), Error> {
-        if self.entry(key.as_bytes()).is_none() {
-            return Ok(());
+        self.delete_in(0, key)
+    }
+
+    pub(crate) fn delete_in(&self, table: u32, key: Key) -> Result<(), Error> {
+        {
+            let tables = self.tables();
+            if !tables.has(table) {
+                return Err(Error::NoSuchTable);
+            }
+            if tables.entry(table, key.as_bytes()).is_none() {
+                return Ok(());
+            }
         }
-        self.submit(Write::One(Op::Delete { key })).map(|_| ())
+        self.submit(Write::One(Op::Delete { table, key }))
+            .map(|_| ())
     }
 
     /// Queues `write` and waits until it is done. If no group is being
@@ -647,39 +795,49 @@ impl<F: Fs> Inner<F> {
         if let Err(err) = self.writable() {
             return (each(err, writes.len()), false);
         }
-        let tree = self.tree().clone();
+        let tables = self.tables().clone();
         let mut group = Group::new();
         let mut results = Vec::with_capacity(writes.len());
         let history = hold(&self.history);
-        for write in writes {
+        for (at, write) in writes.iter().enumerate() {
             let did = match write {
-                Write::One(_) | Write::Batch(_) => {
-                    group.take_all(&tree, write.ops());
-                    Ok(Did::Wrote)
-                }
-                Write::Commit { start, reads, ops } => {
-                    if history.expired(*start) || reads.changed(&history, &group.live, *start) {
+                Write::One(_) | Write::Batch(_) => group
+                    .check(&tables, write.ops())
+                    .map(|()| group.take_all(&tables, write.ops()))
+                    .map(|()| Did::Wrote),
+                Write::Commit { start, reads, ops } => group.check(&tables, ops).and_then(|()| {
+                    if history.expired(*start) || reads.changed(&history, &group, *start) {
                         Err(Error::Conflict)
                     } else {
-                        group.take_all(&tree, ops);
+                        group.take_all(&tables, ops);
                         Ok(Did::Wrote)
                     }
-                }
-                Write::Remove { start, ops } => {
+                }),
+                Write::Remove { start, ops } => group.check(&tables, ops).and_then(|()| {
                     if history.expired(*start) {
                         Err(Error::Conflict)
                     } else {
                         for op in ops {
-                            if !history.touched(&group.live, op.key().as_bytes(), *start) {
-                                group.take(&tree, op);
+                            let key = tagged(op.table(), op.key().as_bytes());
+                            if !history.touched(&group.live, &key, *start) {
+                                group.take(&tables, Kept::Borrowed(op));
                             }
                         }
                         Ok(Did::Wrote)
                     }
+                }),
+                Write::Pop { table, first } => match group.has(&tables, *table) {
+                    true => self
+                        .pop_in_group(&tables, *table, *first, &mut group)
+                        .map(Did::Popped),
+                    false => Err(Error::NoSuchTable),
+                },
+                Write::Create { name } => group.create(&tables, name).map(Did::Created),
+                Write::Drop { name } => {
+                    group.drop_table(&tables, name, at);
+                    Ok(Did::Dropped(None))
                 }
-                Write::Pop { first } => self
-                    .pop_in_group(&tree, *first, &mut group)
-                    .map(Did::Popped),
+                Write::Rename { from, to } => group.rename(&tables, from, to).map(|()| Did::Wrote),
             };
             results.push(did.map(|did| Done {
                 did,
@@ -714,44 +872,52 @@ impl<F: Fs> Inner<F> {
         let end = self.active().end();
         let segments = self.segments();
         let mut count = self.live.load(Ordering::Relaxed);
-        let mut tree = hold(&self.indexing);
+        let mut tables = hold(&self.indexing);
         for (op, offset) in ops.into_iter().zip(offsets) {
-            self.indexed(&mut tree, &segments, op, offset, &mut count);
+            self.indexed(&mut tables, &segments, op, offset, &mut count);
+        }
+        for &(id, result) in &group.dropped {
+            let tree = tables.remove(id);
+            if let Ok(done) = &mut results[result] {
+                done.did = Did::Dropped(tree);
+            }
         }
         let mut history = hold(&self.history);
-        history.record(at, group.live.keys().map(|key| &**key));
+        let dropped = group.dropped.iter().map(|&(id, _)| id);
+        history.record(at, group.live.keys().map(|key| &**key), dropped);
         // All at once, so a snapshot holds all of a group or none of it,
         // and with the history held, so a transaction that begins now
         // either is recorded or sees the group.
-        self.publish_group(&tree, end);
+        self.publish_group(&tables, end);
         #[cfg(test)]
         self.published_order
             .store(self.order.load(Ordering::Relaxed), Ordering::Relaxed);
         drop(history);
-        drop(tree);
+        drop(tables);
         self.live.store(count, Ordering::Relaxed);
         (results, true)
     }
 
-    /// The least live key, or the greatest, given what the group has set
-    /// and deleted so far, and its value; a delete of it joins the group.
-    /// It looks in the index from where the group's last pop from that end
-    /// stopped, so a group passes each key it deleted once, however many
-    /// pops follow.
+    /// The least live key of `table`, or the greatest, given what the
+    /// group has set and deleted so far, and its value; a delete of it
+    /// joins the group. It looks in the index from where the group's last
+    /// pop from that end of the table stopped, so a group passes each key
+    /// it deleted once, however many pops follow.
     fn pop_in_group(
         &self,
-        tree: &Tree,
+        tables: &Tables,
+        table: u32,
         first: bool,
         group: &mut Group<'_>,
     ) -> Result<Option<(Key, Value)>, Error> {
-        let Group {
-            live,
-            sets,
-            kept,
-            front,
-            back,
-        } = group;
-        let cursor = if first { front } else { back };
+        let empty = Tree::default();
+        let tree = tables.tree(table).unwrap_or(&empty);
+        let cursors = if first {
+            &mut group.front
+        } else {
+            &mut group.back
+        };
+        let cursor = cursors.entry(table).or_insert(Bound::Unbounded);
         let in_tree = loop {
             let found = if first {
                 tree.first_in(snapshot::as_ref(cursor), Bound::Unbounded)
@@ -759,34 +925,39 @@ impl<F: Fs> Inner<F> {
                 tree.last_in(Bound::Unbounded, snapshot::as_ref(cursor))
             };
             match found {
-                Some((key, _)) if live.get(&*key) == Some(&false) => {
+                Some((key, _)) if group.live.get(&tagged(table, &key)) == Some(&false) => {
                     *cursor = Bound::Excluded(key);
                 }
                 found => break found,
             }
         };
+        let (lower, upper) = tagged_range(table, Bound::Unbounded, Bound::Unbounded);
+        let mut in_table = group
+            .sets
+            .range::<[u8], _>((snapshot::as_ref(&lower), snapshot::as_ref(&upper)));
         let in_group = if first {
-            sets.first_key_value()
+            in_table.next()
         } else {
-            sets.last_key_value()
+            in_table.next_back()
         };
         let from_group = match (&in_tree, in_group) {
             (_, None) => None,
             (None, Some(set)) => Some(set),
             (Some((key, _)), Some(set)) => {
+                let set_key = untag(set.0).1;
                 let before = if first {
-                    *set.0 <= &**key
+                    set_key <= &**key
                 } else {
-                    *set.0 >= &**key
+                    set_key >= &**key
                 };
                 before.then_some(set)
             }
         };
         let (key, value) = match from_group {
-            Some((&key, &at)) => {
+            Some((tagged_key, &at)) => {
                 let Op::Set {
                     value, compressed, ..
-                } = kept[at].op()
+                } = group.kept[at].op()
                 else {
                     unreachable!("a key the group set has its Set");
                 };
@@ -795,28 +966,32 @@ impl<F: Fs> Inner<F> {
                 } else {
                     Value::try_from(value.as_bytes()).expect("a value is a value")
                 };
-                (Box::from(key), value)
+                (Box::from(untag(tagged_key).1), value)
             }
             None => {
                 let Some((key, entry)) = in_tree else {
                     return Ok(None);
                 };
-                let Some((entry, segment)) = self.locate(&key, entry)? else {
+                let Some((entry, segment)) = self.locate(table, &key, entry)? else {
                     unreachable!("only the writer deletes, and this is it");
                 };
-                let (_, value) = read_set(&*segment, &entry, &key)
+                let (_, value) = read_set(&*segment, &entry, table, &key)
                     .map_err(|err| snapshot::cut(&segment, &entry, &self.poisoned, err))?;
-                *cursor = Bound::Excluded(key.clone());
+                let cursor = if first {
+                    group.front.get_mut(&table)
+                } else {
+                    group.back.get_mut(&table)
+                };
+                *cursor.expect("set above") = Bound::Excluded(key.clone());
                 (key, value)
             }
         };
         let popped = Key::try_from(&*key).expect("a key is a key");
-        sets.remove(&*key);
-        live.insert(Cow::Owned(key.into_vec()), false);
         let delete = Op::Delete {
+            table,
             key: Key::try_from(popped.as_bytes()).expect("a key is a key"),
         };
-        kept.push(Kept::Owned(delete));
+        group.take(tables, Kept::Owned(delete));
         Ok(Some((popped, value)))
     }
 
@@ -825,24 +1000,39 @@ impl<F: Fs> Inner<F> {
     /// be live. Only the writer calls it.
     fn indexed(
         &self,
-        tree: &mut Tree,
+        tables: &mut Tables,
         segments: &[Arc<Segment<F::File>>],
         op: &Op,
         offset: u64,
         live: &mut u64,
     ) {
         let died = |at: u64, len: u64| self.died(segments, at, len);
+        let table = op.table();
         let key = op.key().as_bytes();
+        let counted = u64::from(table == 0);
+        if table == CATALOG || table == COUNTER {
+            let value = match op {
+                Op::Set { value, .. } => Some(value.as_bytes()),
+                Op::Delete { .. } => None,
+            };
+            tables.catalog_mut().apply(table, key, value);
+            if let (CATALOG, Some(value)) = (table, value) {
+                tables.add(u32::from_le_bytes(value.try_into().expect("4 bytes")));
+            }
+        }
+        let tree = tables
+            .tree_mut(table)
+            .expect("the leader checked the table");
         match op {
             Op::Set { .. } => match tree.insert(key, Entry::new(offset, op.fields())) {
                 Some(old) => died(old.offset, old.record_len()),
-                None => *live += 1,
+                None => *live += counted,
             },
             Op::Delete { .. } => {
                 let old = tree.remove(key).expect("deleted keys are live");
                 died(old.offset, old.record_len());
                 died(offset, op.fields().record_len());
-                *live -= 1;
+                *live -= counted;
             }
         }
     }
@@ -851,7 +1041,7 @@ impl<F: Fs> Inner<F> {
     /// running alongside may have pointed the record's key at a copy in a
     /// segment newer than `segments`; and if no list holds it, a compaction
     /// has removed its segment since, and its dead bytes no longer count.
-    fn died(&self, segments: &[Arc<Segment<F::File>>], at: u64, len: u64) {
+    pub(super) fn died(&self, segments: &[Arc<Segment<F::File>>], at: u64, len: u64) {
         match holding(segments, at) {
             Some(segment) => segment.add_dead(len),
             None => {

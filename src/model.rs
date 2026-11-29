@@ -659,7 +659,10 @@ impl<'s, F: Fs> Thread<'s, F> {
                     c.clone()
                 }
                 Joined::Pop(first) => {
-                    writes.push(Write::Pop { first: *first });
+                    writes.push(Write::Pop {
+                        table: 0,
+                        first: *first,
+                    });
                     let popped = if *first {
                         after.first_key_value()
                     } else {
@@ -701,6 +704,7 @@ impl<'s, F: Fs> Thread<'s, F> {
                     Ok(done) => match done.did {
                         Did::Popped(popped) => Ok(popped.map(|item| read(t, Ok(item)))),
                         Did::Wrote => Ok(None),
+                        _ => unreachable!("no catalog writes here"),
                     },
                     Err(Error::Conflict) => Err(()),
                     Err(err) => panic!("{err}"),

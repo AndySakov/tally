@@ -9,10 +9,10 @@ use super::{
     open::{NotOpened, open_segments},
     remove_if_present,
     scan::{Scanned, scan, scan_into},
+    tables::Indexes,
 };
 use crate::fs::{Fs, LogFile};
 use crate::hint;
-use crate::index::Index;
 use crate::parity;
 use crate::record::IndexOp;
 use crate::segment::{
@@ -157,7 +157,7 @@ fn damage_after_a_failed_read(
     len: u64,
 ) -> Result<Option<u64>, Error> {
     let mut reading = Reading::from(start);
-    match scan_into(file, start, len, 1, &mut |_, _| {}, &mut |scanned| {
+    match scan_into(file, start, len, 1, &mut |_, _, _| {}, &mut |scanned| {
         reading.saw(&scanned);
         Ok(())
     }) {
@@ -354,7 +354,7 @@ fn checks(
         base,
         segment.end(),
         1 << 20,
-        &mut |_, _| {},
+        &mut |_, _, _| {},
         &mut |_| Ok(()),
     ) {
         Ok(()) => file_len,
@@ -397,7 +397,7 @@ impl<F: Fs> Store<F> {
                 opened => break opened?.segments,
             }
         };
-        let mut index = Index::new();
+        let mut index = Indexes::new();
         let mut bad = None;
         let newest = segments.len() - 1;
         for (i, segment) in segments.into_iter().enumerate() {

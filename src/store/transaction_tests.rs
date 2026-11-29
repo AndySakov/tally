@@ -356,6 +356,7 @@ fn reads_k(store: &Store<MemFs>) -> (Write, transaction::Registered<'_, MemFs>) 
 
 fn set_k() -> Write {
     Write::One(Op::Set {
+        table: 0,
         key: key(b"k"),
         value: value(b"2"),
         compressed: false,
@@ -398,11 +399,11 @@ fn a_compactions_repoint_is_not_a_commit() {
     )
     .unwrap();
     fill(&store, &[b"k", b"d", b"d", b"d", b"d", b"d", b"j"]);
-    let at = store.entry(b"k").unwrap().offset;
+    let at = store.entry(0, b"k").unwrap().offset;
     let mut tx = store.transaction();
     tx_get(&mut tx, b"k");
     store.compact().unwrap();
-    assert_ne!(store.entry(b"k").unwrap().offset, at);
+    assert_ne!(store.entry(0, b"k").unwrap().offset, at);
     tx.set(key(b"x"), value(b"x"));
     tx.commit().unwrap();
 }
@@ -551,10 +552,11 @@ fn pops_in_one_group_take_different_keys_and_see_its_earlier_writes() {
             .map(|result| match result.unwrap().did {
                 Did::Popped(popped) => popped.map(|(k, _)| k.as_bytes().to_vec()),
                 Did::Wrote => None,
+                _ => unreachable!("no catalog writes here"),
             })
             .collect()
     };
-    let pop = |first| Write::Pop { first };
+    let pop = |first| Write::Pop { table: 0, first };
     let results = store.commit(&[pop(true), pop(true), pop(false)]);
     assert_eq!(
         popped(results),
@@ -566,6 +568,7 @@ fn pops_in_one_group_take_different_keys_and_see_its_earlier_writes() {
     );
     let long = [7; 40];
     let set = Write::One(Op::Set {
+        table: 0,
         key: key(b"0"),
         value: value(&long),
         compressed: false,
@@ -1041,6 +1044,7 @@ fn plain<F: Fs>(store: &Store<F>, rng: &mut Rng, keys: u8, fresh: &AtomicU32) ->
         0 | 1 => {
             let v = fresh.fetch_add(1, Ordering::Relaxed).to_be_bytes().to_vec();
             let write = Write::One(Op::Set {
+                table: 0,
                 key: serial_key(k),
                 value: value(&v),
                 compressed: false,
@@ -1048,12 +1052,15 @@ fn plain<F: Fs>(store: &Store<F>, rng: &mut Rng, keys: u8, fresh: &AtomicU32) ->
             (write, Committed::Set(k, v))
         }
         2 => {
-            let write = Write::One(Op::Delete { key: serial_key(k) });
+            let write = Write::One(Op::Delete {
+                table: 0,
+                key: serial_key(k),
+            });
             (write, Committed::Delete(k))
         }
         _ => {
             let first = rng.below(2) == 0;
-            (Write::Pop { first }, Committed::Pop(first, None))
+            (Write::Pop { table: 0, first }, Committed::Pop(first, None))
         }
     };
     let done = store.submit(write).unwrap();
@@ -1290,7 +1297,7 @@ fn descents_of_pops_behind_deletes(first: bool) -> u64 {
         deletes.delete(key(&at(n).to_be_bytes()));
     }
     let mut writes = vec![Write::Batch(deletes.ops)];
-    writes.extend((0..POPS).map(|_| Write::Pop { first }));
+    writes.extend((0..POPS).map(|_| Write::Pop { table: 0, first }));
     let before = crate::index::DESCENTS.with(|d| d.get());
     let results = store.commit(&writes);
     let descents = crate::index::DESCENTS.with(|d| d.get()) - before;

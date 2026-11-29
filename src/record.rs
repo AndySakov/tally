@@ -1,5 +1,7 @@
 //! The record format (DESIGN.md, Record format).
 
+use std::borrow::Cow;
+
 use crc_fast::CrcAlgorithm;
 use crc32c::{crc32c, crc32c_append};
 
@@ -20,7 +22,14 @@ const KIND: u8 = 0x03;
 
 /// Bits of the type byte this version never sets: a record with any of
 /// them was written by a newer one.
-const RESERVED: u8 = 0x34;
+const RESERVED: u8 = 0x30;
+
+/// Set in the type byte of a Set or Delete of a named table: its stored
+/// key is the table's id in unsigned LEB128, then the key.
+pub const TABLE: u8 = 0x04;
+
+/// The most bytes a table id takes in a stored key.
+pub const MAX_ID_LEN: usize = 5;
 
 /// Set in the type byte of a record on its own whose segment was durable
 /// up to where it starts before it could be read in the log (DESIGN.md,
@@ -46,11 +55,13 @@ const COMPRESSED_PREFIX_LEN: usize = 1 + 4;
 pub enum Record {
     /// `value` as stored: compressed if `compressed`.
     Set {
+        table: u32,
         key: Key,
         value: Value,
         compressed: bool,
     },
     Delete {
+        table: u32,
         key: Key,
     },
     /// Starts a batch: the next `body_len` bytes are its Set and Delete
@@ -75,7 +86,7 @@ pub enum Place {
     Inner,
 }
 
-fn kind_of(type_byte: u8) -> Result<(Kind, Place, bool), DecodeError> {
+fn kind_of(type_byte: u8) -> Result<(Kind, Place, bool, bool), DecodeError> {
     if type_byte & RESERVED != 0 {
         return Err(DecodeError::Unsupported(UnsupportedReason::UnknownType(
             type_byte,
@@ -94,19 +105,77 @@ fn kind_of(type_byte: u8) -> Result<(Kind, Place, bool), DecodeError> {
     };
     let compressed = type_byte & COMPRESSED != 0;
     let synced = type_byte & SYNCED != 0;
-    if (kind == Kind::Batch && place == Place::Inner)
+    let in_table = type_byte & TABLE != 0;
+    if (kind == Kind::Batch && (place == Place::Inner || in_table))
         || (compressed && kind != Kind::Set)
         || (synced && place == Place::Inner)
     {
         return Err(DecodeError::Corrupt(CorruptionReason::BadFlags));
     }
-    Ok((kind, place, compressed))
+    Ok((kind, place, compressed, in_table))
 }
 
-fn type_byte(kind: Kind, place: Place, compressed: bool) -> u8 {
+fn type_byte(kind: Kind, place: Place, compressed: bool, in_table: bool) -> u8 {
     let inner = if place == Place::Inner { INNER } else { 0 };
     let compressed = if compressed { COMPRESSED } else { 0 };
-    inner | compressed | kind as u8
+    let table = if in_table { TABLE } else { 0 };
+    inner | compressed | table | kind as u8
+}
+
+/// `id` in unsigned LEB128, and how many of the bytes it takes.
+pub fn id_bytes(id: u32) -> ([u8; MAX_ID_LEN], usize) {
+    let mut bytes = [0u8; MAX_ID_LEN];
+    let mut rest = id;
+    let mut len = 0;
+    loop {
+        let low = (rest & 0x7f) as u8;
+        rest >>= 7;
+        if rest == 0 {
+            bytes[len] = low;
+            return (bytes, len + 1);
+        }
+        bytes[len] = low | 0x80;
+        len += 1;
+    }
+}
+
+/// The key as stored in the log: `key`, after the id of `table` unless it
+/// is table 0.
+pub fn stored_key(table: u32, key: &[u8]) -> Cow<'_, [u8]> {
+    if table == 0 {
+        return Cow::Borrowed(key);
+    }
+    let (id, len) = id_bytes(table);
+    Cow::Owned([&id[..len], key].concat())
+}
+
+/// The table and key a stored key names. With `TABLE`, the id must be
+/// minimal, not 0, fit a u32, and have a key after it.
+pub fn split_key(in_table: bool, stored: &[u8]) -> Result<(u32, &[u8]), DecodeError> {
+    if !in_table {
+        return Ok((0, stored));
+    }
+    let bad = Err(DecodeError::Corrupt(CorruptionReason::BadFlags));
+    let mut id = 0u64;
+    for (i, &byte) in stored.iter().take(MAX_ID_LEN).enumerate() {
+        id |= u64::from(byte & 0x7f) << (7 * i);
+        if byte & 0x80 != 0 {
+            continue;
+        }
+        let key = &stored[i + 1..];
+        if (byte == 0 && i > 0) || id == 0 || id > u64::from(u32::MAX) || key.is_empty() {
+            return bad;
+        }
+        if key.len() > MAX_KEY_LEN {
+            return Err(DecodeError::Unsupported(UnsupportedReason::OverLimit {
+                field: Field::Key,
+                len: key.len(),
+                max: MAX_KEY_LEN,
+            }));
+        }
+        return Ok((id as u32, key));
+    }
+    bad
 }
 
 /// A decoded header. If one exists, its checksum was valid at its offset
@@ -137,19 +206,31 @@ impl Header {
 pub enum Op {
     /// `value` as it will be stored: compressed if `compressed`.
     Set {
+        table: u32,
         key: Key,
         value: Value,
         compressed: bool,
     },
     Delete {
+        table: u32,
         key: Key,
     },
 }
 
 impl Op {
     pub fn key(&self) -> &Key {
-        let (Op::Set { key, .. } | Op::Delete { key }) = self;
+        let (Op::Set { key, .. } | Op::Delete { key, .. }) = self;
         key
+    }
+
+    pub fn table(&self) -> u32 {
+        let (Op::Set { table, .. } | Op::Delete { table, .. }) = self;
+        *table
+    }
+
+    /// Its key as stored in the log.
+    pub fn stored_key(&self) -> Cow<'_, [u8]> {
+        stored_key(self.table(), self.key().as_bytes())
     }
 
     /// A Set's value compressed with `compression`, if that stores it in
@@ -157,16 +238,19 @@ impl Op {
     pub fn compress(self, compression: Compression) -> Op {
         match self {
             Op::Set {
+                table,
                 key,
                 value,
                 compressed: false,
             } => match compress(compression, value.as_bytes()) {
                 Some(stored) => Op::Set {
+                    table,
                     key,
                     value: Value::try_from(&stored[..]).expect("shorter than a value"),
                     compressed: true,
                 },
                 None => Op::Set {
+                    table,
                     key,
                     value,
                     compressed: false,
@@ -191,8 +275,7 @@ impl Op {
                 Op::Delete { .. } => Kind::Delete,
             },
             place: Place::Top,
-            key_len: u16::try_from(self.key().as_bytes().len())
-                .expect("Key guarantees len fits u16"),
+            key_len: u16::try_from(self.stored_key().len()).expect("a stored key fits u16"),
             value_len: u32::try_from(self.value().len()).expect("Value guarantees len fits u32"),
             compressed: matches!(
                 self,
@@ -201,6 +284,7 @@ impl Op {
                     ..
                 }
             ),
+            in_table: self.table() != 0,
         }
     }
 }
@@ -264,7 +348,7 @@ pub fn encode_op(op: &Op, place: Place, offset: u64, buf: &mut Vec<u8>) {
         place,
         ..op.fields()
     };
-    encode_parts(fields, op.key().as_bytes(), op.value(), offset, buf);
+    encode_parts(fields, &op.stored_key(), op.value(), offset, buf);
 }
 
 /// Appends a Batch record whose body is the next `body_len` bytes.
@@ -282,32 +366,40 @@ pub fn encode_batch(body_len: u64, offset: u64, buf: &mut Vec<u8>) {
 /// only at the top.
 #[cfg(any(test, fuzzing))]
 pub fn encode(record: &Record, place: Place, offset: u64, buf: &mut Vec<u8>) {
-    let fields = |kind, key: &Key, value: &[u8], compressed| Fields {
+    let fields = |kind, key: &[u8], value: &[u8], compressed, table: u32| Fields {
         kind,
         place,
-        key_len: u16::try_from(key.as_bytes().len()).expect("Key guarantees len fits u16"),
+        key_len: u16::try_from(key.len()).expect("a stored key fits u16"),
         value_len: u32::try_from(value.len()).expect("Value guarantees len fits u32"),
         compressed,
+        in_table: table != 0,
     };
     match record {
         Record::Set {
+            table,
             key,
             value,
             compressed,
-        } => encode_parts(
-            fields(Kind::Set, key, value.as_bytes(), *compressed),
-            key.as_bytes(),
-            value.as_bytes(),
-            offset,
-            buf,
-        ),
-        Record::Delete { key } => encode_parts(
-            fields(Kind::Delete, key, &[], false),
-            key.as_bytes(),
-            &[],
-            offset,
-            buf,
-        ),
+        } => {
+            let key = stored_key(*table, key.as_bytes());
+            encode_parts(
+                fields(Kind::Set, &key, value.as_bytes(), *compressed, *table),
+                &key,
+                value.as_bytes(),
+                offset,
+                buf,
+            )
+        }
+        Record::Delete { table, key } => {
+            let key = stored_key(*table, key.as_bytes());
+            encode_parts(
+                fields(Kind::Delete, &key, &[], false, *table),
+                &key,
+                &[],
+                offset,
+                buf,
+            )
+        }
         Record::Batch { body_len } => encode_parts(
             Fields::batch(place),
             &[],
@@ -401,6 +493,9 @@ pub struct Fields {
     pub value_len: u32,
     /// A Set whose value is stored compressed.
     pub compressed: bool,
+    /// A Set or Delete of a named table, whose stored key starts with the
+    /// table's id.
+    pub in_table: bool,
 }
 
 impl Fields {
@@ -412,12 +507,13 @@ impl Fields {
             key_len: 0,
             value_len: BATCH_PAYLOAD_LEN,
             compressed: false,
+            in_table: false,
         }
     }
 
     pub fn to_bytes(self) -> [u8; FIELDS_LEN] {
         let mut bytes = [0u8; FIELDS_LEN];
-        bytes[0] = type_byte(self.kind, self.place, self.compressed);
+        bytes[0] = type_byte(self.kind, self.place, self.compressed, self.in_table);
         bytes[1..3].copy_from_slice(&self.key_len.to_le_bytes());
         bytes[3..].copy_from_slice(&self.value_len.to_le_bytes());
         bytes
@@ -439,7 +535,7 @@ pub fn record_len(key_len: u16, value_len: u32) -> u64 {
 
 /// Checks a type and lengths against the limits and the record rules.
 pub fn decode_fields(bytes: &[u8; FIELDS_LEN]) -> Result<Fields, DecodeError> {
-    let (kind, place, compressed) = kind_of(bytes[0])?;
+    let (kind, place, compressed, in_table) = kind_of(bytes[0])?;
     let key_len = u16::from_le_bytes([bytes[1], bytes[2]]);
     let value_len = u32::from_le_bytes(bytes[3..].try_into().unwrap());
     let fields = Fields {
@@ -448,6 +544,7 @@ pub fn decode_fields(bytes: &[u8; FIELDS_LEN]) -> Result<Fields, DecodeError> {
         key_len,
         value_len,
         compressed,
+        in_table,
     };
     if kind == Kind::Batch {
         if key_len != 0 || value_len != BATCH_PAYLOAD_LEN {
@@ -458,11 +555,19 @@ pub fn decode_fields(bytes: &[u8; FIELDS_LEN]) -> Result<Fields, DecodeError> {
     if key_len == 0 {
         return Err(DecodeError::Corrupt(CorruptionReason::EmptyKey));
     }
-    if usize::from(key_len) > MAX_KEY_LEN {
+    if in_table && key_len < 2 {
+        return Err(DecodeError::Corrupt(CorruptionReason::BadFlags));
+    }
+    let max_key_len = if in_table {
+        MAX_KEY_LEN + MAX_ID_LEN
+    } else {
+        MAX_KEY_LEN
+    };
+    if usize::from(key_len) > max_key_len {
         return Err(DecodeError::Unsupported(UnsupportedReason::OverLimit {
             field: Field::Key,
             len: usize::from(key_len),
-            max: MAX_KEY_LEN,
+            max: max_key_len,
         }));
     }
     if value_len as usize > MAX_VALUE_LEN {
@@ -487,14 +592,16 @@ pub fn decode_fields(bytes: &[u8; FIELDS_LEN]) -> Result<Fields, DecodeError> {
 /// caller read the wrong number of bytes, which is a bug, not bad data.
 pub fn decode_payload(header: Header, payload: &[u8]) -> Result<Record, DecodeError> {
     Ok(match decode_index_op(header, payload)? {
-        IndexOp::Set { key } => Record::Set {
-            key: Key::try_from(key).expect("decode_header checked key_len"),
+        IndexOp::Set { table, key } => Record::Set {
+            table,
+            key: Key::try_from(key).expect("check_payload checked the key"),
             value: Value::try_from(&payload[usize::from(header.fields.key_len)..])
                 .expect("decode_header checked value_len"),
             compressed: header.fields.compressed,
         },
-        IndexOp::Delete { key } => Record::Delete {
-            key: Key::try_from(key).expect("decode_header checked key_len"),
+        IndexOp::Delete { table, key } => Record::Delete {
+            table,
+            key: Key::try_from(key).expect("check_payload checked the key"),
         },
         IndexOp::Batch { body_len } => Record::Batch { body_len },
     })
@@ -504,19 +611,9 @@ pub fn decode_payload(header: Header, payload: &[u8]) -> Result<Record, DecodeEr
 /// its header has.
 #[derive(Debug, PartialEq, Eq)]
 pub enum IndexOp<'p> {
-    Set { key: &'p [u8] },
-    Delete { key: &'p [u8] },
+    Set { table: u32, key: &'p [u8] },
+    Delete { table: u32, key: &'p [u8] },
     Batch { body_len: u64 },
-}
-
-impl IndexOp<'_> {
-    /// The key's bytes, none for a Batch.
-    pub fn key(&self) -> &[u8] {
-        match self {
-            IndexOp::Set { key } | IndexOp::Delete { key } => key,
-            IndexOp::Batch { .. } => &[],
-        }
-    }
 }
 
 /// Checks the payload checksum and returns what the record does to the
@@ -540,15 +637,24 @@ pub fn check_payload(header: Header, payload: &[u8]) -> Result<(), DecodeError> 
     if header.payload_checksum != crc_fast::checksum(CrcAlgorithm::Crc64Nvme, payload) {
         return Err(DecodeError::Corrupt(CorruptionReason::PayloadChecksum));
     }
+    let stored = &payload[..usize::from(header.fields.key_len)];
+    split_key(header.fields.in_table, stored)?;
     Ok(())
 }
 
 /// What the record with this header and checked payload does to the index.
 pub fn index_op(header: Header, payload: &[u8]) -> IndexOp<'_> {
-    let key = &payload[..usize::from(header.fields.key_len)];
+    let stored = &payload[..usize::from(header.fields.key_len)];
+    let split = || split_key(header.fields.in_table, stored).expect("check_payload checked it");
     match header.fields.kind {
-        Kind::Set => IndexOp::Set { key },
-        Kind::Delete => IndexOp::Delete { key },
+        Kind::Set => {
+            let (table, key) = split();
+            IndexOp::Set { table, key }
+        }
+        Kind::Delete => {
+            let (table, key) = split();
+            IndexOp::Delete { table, key }
+        }
         Kind::Batch => IndexOp::Batch {
             body_len: u64::from_le_bytes(payload.try_into().expect("decode_header checked it")),
         },
@@ -631,6 +737,7 @@ pub(crate) mod tests {
 
     fn set(k: &[u8], v: &[u8]) -> Record {
         Record::Set {
+            table: 0,
             key: key(k),
             value: value(v),
             compressed: false,
@@ -655,7 +762,15 @@ pub(crate) mod tests {
     fn encode_matches_the_format() {
         let mut buf = vec![0xaa];
         encode(&set(b"a", b"hi"), Place::Top, 0, &mut buf);
-        encode(&Record::Delete { key: key(b"a") }, Place::Top, 22, &mut buf);
+        encode(
+            &Record::Delete {
+                table: 0,
+                key: key(b"a"),
+            },
+            Place::Top,
+            22,
+            &mut buf,
+        );
         assert_eq!(buf[0], 0xaa, "encode appends");
         assert_eq!(buf[1 + 4], 0x01, "encode writes no SYNCED");
         mark_synced(&mut buf[1..], 0);
@@ -668,7 +783,10 @@ pub(crate) mod tests {
         mark_synced(&mut batch, 0);
         encode(&set(b"a", b"hi"), Place::Inner, 27, &mut batch);
         encode(
-            &Record::Delete { key: key(b"a") },
+            &Record::Delete {
+                table: 0,
+                key: key(b"a"),
+            },
             Place::Inner,
             49,
             &mut batch,
@@ -677,6 +795,7 @@ pub(crate) mod tests {
 
         let mut compressed = Vec::new();
         let record = Record::Set {
+            table: 0,
             key: key(b"a"),
             value: value(&SET_A_COMPRESSED[HEADER_LEN + 1..]),
             compressed: true,
@@ -703,6 +822,7 @@ pub(crate) mod tests {
                 key_len: 1,
                 value_len: 2,
                 compressed: false,
+                in_table: false,
             }
         );
         assert_eq!(h.record_len(), 22);
@@ -712,7 +832,10 @@ pub(crate) mod tests {
         );
         assert_eq!(
             decode_index_op(h, &SET_A_HI[HEADER_LEN..]),
-            Ok(IndexOp::Set { key: b"a" })
+            Ok(IndexOp::Set {
+                table: 0,
+                key: b"a"
+            })
         );
 
         let inner = &BATCH_OF_SET_AND_DELETE[27 + 22..];
@@ -720,7 +843,10 @@ pub(crate) mod tests {
         assert_eq!(h.fields().place, Place::Inner);
         assert_eq!(
             decode_payload(h, &inner[HEADER_LEN..]),
-            Ok(Record::Delete { key: key(b"a") })
+            Ok(Record::Delete {
+                table: 0,
+                key: key(b"a"),
+            })
         );
     }
 
@@ -770,10 +896,22 @@ pub(crate) mod tests {
             (header_with(0x08, 1, 2), corrupt(CorruptionReason::ZeroType)),
             (header_with(0x3c, 1, 2), unknown(0x3c)),
             (header_with(0x34, 1, 2), unknown(0x34)),
+            (header_with(0x07, 0, 8), corrupt(CorruptionReason::BadFlags)),
+            (header_with(0x05, 1, 2), corrupt(CorruptionReason::BadFlags)),
+            (header_with(0x06, 1, 0), corrupt(CorruptionReason::BadFlags)),
+            (header_with(0x05, 0, 2), corrupt(CorruptionReason::EmptyKey)),
+            (
+                header_with(0x05, MAX_KEY_LEN as u16 + MAX_ID_LEN as u16 + 1, 2),
+                unsupported(UnsupportedReason::OverLimit {
+                    field: Field::Key,
+                    len: MAX_KEY_LEN + MAX_ID_LEN + 1,
+                    max: MAX_KEY_LEN + MAX_ID_LEN,
+                }),
+            ),
             (header_with(0x10, 1, 2), unknown(0x10)),
-            (header_with(0x84, 1, 6), unknown(0x84)),
-            (header_with(0x05, 1, 2), unknown(0x05)),
-            (header_with(0x0d, 1, 2), unknown(0x0d)),
+            (header_with(0x94, 1, 6), unknown(0x94)),
+            (header_with(0x15, 2, 2), unknown(0x15)),
+            (header_with(0x2d, 2, 2), unknown(0x2d)),
             (header_with(0x49, 1, 2), corrupt(CorruptionReason::BadFlags)),
             (header_with(0x4a, 1, 0), corrupt(CorruptionReason::BadFlags)),
             (header_with(0xc9, 1, 6), corrupt(CorruptionReason::BadFlags)),
@@ -783,7 +921,7 @@ pub(crate) mod tests {
             (header_with(0x32, 1, 0), unknown(0x32)),
             (header_with(0x33, 0, 8), unknown(0x33)),
             (header_with(0x71, 1, 2), unknown(0x71)),
-            (header_with(0x86, 1, 0), unknown(0x86)),
+            (header_with(0x86, 1, 0), corrupt(CorruptionReason::BadFlags)),
             (
                 header_with(0x01, MAX_KEY_LEN as u16 + 1, 2),
                 unsupported(UnsupportedReason::OverLimit {
@@ -815,6 +953,126 @@ pub(crate) mod tests {
         }
         let at_the_limits = header_with(0x01, MAX_KEY_LEN as u16, MAX_VALUE_LEN as u32);
         assert!(decode_header(&at_the_limits, 0).is_ok());
+        let in_a_table = [
+            (0x05, 2, 2),
+            (0x06, 2, 0),
+            (0x85, 2, 6),
+            (0x45, 2, 2),
+            (0x0d, 2, 2),
+        ];
+        for (byte, key_len, value_len) in in_a_table {
+            let fields = decode_header(&header_with(byte, key_len, value_len), 0)
+                .unwrap()
+                .fields();
+            assert!(fields.in_table, "{byte:02x}");
+        }
+        let longest = header_with(0x05, (MAX_KEY_LEN + MAX_ID_LEN) as u16, 2);
+        assert!(decode_header(&longest, 0).is_ok());
+    }
+
+    #[test]
+    fn a_table_id_is_minimal_leb128_before_the_key() {
+        let cases: [(u32, &[u8]); 7] = [
+            (1, &[0x01]),
+            (3, &[0x03]),
+            (127, &[0x7f]),
+            (128, &[0x80, 0x01]),
+            (16_383, &[0xff, 0x7f]),
+            (16_384, &[0x80, 0x80, 0x01]),
+            (u32::MAX, &[0xff, 0xff, 0xff, 0xff, 0x0f]),
+        ];
+        for (id, bytes) in cases {
+            let (encoded, len) = id_bytes(id);
+            assert_eq!(&encoded[..len], bytes, "{id}");
+            let stored = [bytes, b"k"].concat();
+            assert_eq!(split_key(true, &stored), Ok((id, &b"k"[..])), "{id}");
+        }
+        assert_eq!(split_key(false, &[0x03, b'k']), Ok((0, &[0x03, b'k'][..])));
+    }
+
+    #[test]
+    fn split_key_refuses_an_id_tally_never_writes() {
+        let bad = Err(DecodeError::Corrupt(CorruptionReason::BadFlags));
+        let cases: [&[u8]; 8] = [
+            &[0x00, b'k'],
+            &[0x83, 0x00, b'k'],
+            &[0x80, 0x80, 0x00, b'k'],
+            &[0x80, 0x80, 0x80, 0x80, 0x80, 0x01, b'k'],
+            &[0xff, 0xff, 0xff, 0xff, 0x10, b'k'],
+            &[0x03],
+            &[0x83],
+            &[0x83, 0x83],
+        ];
+        for stored in cases {
+            assert_eq!(split_key(true, stored), bad, "{stored:02x?}");
+        }
+        let long = [&[0x03][..], &[b'k'; MAX_KEY_LEN + 1]].concat();
+        assert_eq!(
+            split_key(true, &long),
+            Err(DecodeError::Unsupported(UnsupportedReason::OverLimit {
+                field: Field::Key,
+                len: MAX_KEY_LEN + 1,
+                max: MAX_KEY_LEN
+            }))
+        );
+        let longest = [&[0xff, 0xff, 0xff, 0xff, 0x0f][..], &[b'k'; MAX_KEY_LEN]].concat();
+        assert_eq!(
+            split_key(true, &longest),
+            Ok((u32::MAX, &[b'k'; MAX_KEY_LEN][..]))
+        );
+    }
+
+    #[test]
+    fn a_named_tables_set_carries_its_id_in_the_key() {
+        let mut buf = Vec::new();
+        let record = Record::Set {
+            table: 3,
+            key: key(b"a"),
+            value: value(b"hi"),
+            compressed: false,
+        };
+        encode(&record, Place::Top, 0, &mut buf);
+        assert_eq!(buf.len(), 23);
+        assert_eq!(buf[4..11], [0x05, 0x02, 0x00, 0x02, 0x00, 0x00, 0x00]);
+        assert_eq!(buf[19..], [0x03, b'a', b'h', b'i']);
+        let h = decode_header(header(&buf), 0).unwrap();
+        assert_eq!(
+            decode_index_op(h, &buf[HEADER_LEN..]),
+            Ok(IndexOp::Set {
+                table: 3,
+                key: b"a"
+            })
+        );
+        assert_eq!(decode_payload(h, &buf[HEADER_LEN..]), Ok(record));
+    }
+
+    #[test]
+    fn a_payload_with_a_bad_id_fails_after_its_checksum() {
+        let mut buf = Vec::new();
+        encode_parts(
+            Fields {
+                kind: Kind::Delete,
+                place: Place::Top,
+                key_len: 3,
+                value_len: 0,
+                compressed: false,
+                in_table: true,
+            },
+            &[0x83, 0x00, b'k'],
+            &[],
+            0,
+            &mut buf,
+        );
+        let h = decode_header(header(&buf), 0).unwrap();
+        assert_eq!(
+            decode_payload(h, &buf[HEADER_LEN..]),
+            Err(DecodeError::Corrupt(CorruptionReason::BadFlags))
+        );
+        let damaged = [0x83, 0x01, b'X'];
+        assert_eq!(
+            check_payload(h, &damaged),
+            Err(DecodeError::Corrupt(CorruptionReason::PayloadChecksum))
+        );
     }
 
     #[test]
@@ -854,6 +1112,7 @@ pub(crate) mod tests {
             key_len: 1,
             value_len: 6,
             compressed: true,
+            in_table: false,
         };
         for (byte, place) in [(0x81, Place::Top), (0xc1, Place::Inner)] {
             let decoded = decode_header(&header_with(byte, 1, 6), 0).map(Header::fields);
@@ -884,11 +1143,13 @@ pub(crate) mod tests {
         assert_eq!(compress(Compression::Lz4, b""), None);
         assert_eq!(compress(Compression::None, &[b'a'; 100]), None);
         let op = Op::Set {
+            table: 0,
             key: key(b"k"),
             value: value(&incompressible),
             compressed: false,
         };
         let kept = Op::Set {
+            table: 0,
             key: key(b"k"),
             value: value(&incompressible),
             compressed: false,
@@ -966,13 +1227,18 @@ pub(crate) mod tests {
         fn any_record() -> impl Strategy<Value = Record> {
             let key = proptest::collection::vec(any::<u8>(), 1..=64);
             let value = proptest::collection::vec(any::<u8>(), 0..=256);
+            let table = prop_oneof![Just(0u32), 1..200u32, any::<u32>().prop_map(|t| t.max(1))];
             prop_oneof![
-                (key.clone(), value, any::<bool>()).prop_map(|(k, v, compressed)| Record::Set {
-                    key: super::key(&k),
-                    compressed: compressed && v.len() > COMPRESSED_PREFIX_LEN,
-                    value: super::value(&v),
-                }),
-                key.prop_map(|k| Record::Delete {
+                (table.clone(), key.clone(), value, any::<bool>()).prop_map(
+                    |(table, k, v, compressed)| Record::Set {
+                        table,
+                        key: super::key(&k),
+                        compressed: compressed && v.len() > COMPRESSED_PREFIX_LEN,
+                        value: super::value(&v),
+                    }
+                ),
+                (table, key).prop_map(|(table, k)| Record::Delete {
+                    table,
                     key: super::key(&k)
                 }),
                 any::<u64>().prop_map(|body_len| Record::Batch { body_len }),
