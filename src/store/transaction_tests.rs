@@ -497,6 +497,9 @@ fn a_poisoned_store_refuses_commits_and_pops_and_reads_go_on() {
     store.set(key(b"b"), value(b"b")).unwrap_err();
     fs.fail_syncs(false);
     assert_eq!(tx_get(&mut tx, b"a"), Some(b"a".to_vec()));
+    let mut read_only = store.transaction();
+    assert_eq!(tx_get(&mut read_only, b"a"), Some(b"a".to_vec()));
+    read_only.commit().unwrap();
     tx.set(key(b"c"), value(b"c"));
     assert!(matches!(tx.commit(), Err(Error::Poisoned)));
     assert!(matches!(store.pop_first(), Err(Error::Poisoned)));
@@ -587,6 +590,26 @@ fn pops_in_one_group_take_different_keys_and_see_its_earlier_writes() {
             ..
         })
     ));
+    assert_eq!(store.len(), 0);
+    let mut batch = Batch::new();
+    batch.set(key(b"1"), value(b"old"));
+    batch.set(key(b"1"), value(b"new"));
+    batch.set(key(b"2"), value(b"2"));
+    batch.delete(key(b"2"));
+    let results = store.commit(&[Write::Batch(batch.ops), pop(true), pop(true)]);
+    let popped: Vec<_> = results[1..]
+        .iter()
+        .map(|result| match result {
+            Ok(Done {
+                did: Did::Popped(popped),
+                ..
+            }) => popped
+                .as_ref()
+                .map(|(k, v)| (k.as_bytes().to_vec(), v.as_bytes().to_vec())),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(popped, [Some((b"1".to_vec(), b"new".to_vec())), None]);
     assert_eq!(store.len(), 0);
 }
 
@@ -1246,4 +1269,50 @@ fn increments_serialize_with_plain_writes_to_their_key() {
     let roles = [Role::Increment, Role::Plain, Role::Plain];
     let transactions = serializes(&roles, 1, 1 << 20);
     assert!(transactions > 100, "{transactions} committed");
+}
+
+/// The tree descents of one group that deletes the first 1,000 keys from
+/// one end, then pops 50 from it, checking it pops the next 50.
+fn descents_of_pops_behind_deletes(first: bool) -> u64 {
+    const KEYS: u16 = 2_000;
+    const DELETED: u16 = 1_000;
+    const POPS: u16 = 50;
+    let fs = MemFs::new();
+    let store = open_on(&fs);
+    let mut batch = Batch::new();
+    for i in 0..KEYS {
+        batch.set(key(&i.to_be_bytes()), value(&i.to_be_bytes()));
+    }
+    store.write(batch).unwrap();
+    let at = |n: u16| if first { n } else { KEYS - 1 - n };
+    let mut deletes = Batch::new();
+    for n in 0..DELETED {
+        deletes.delete(key(&at(n).to_be_bytes()));
+    }
+    let mut writes = vec![Write::Batch(deletes.ops)];
+    writes.extend((0..POPS).map(|_| Write::Pop { first }));
+    let before = crate::index::DESCENTS.with(|d| d.get());
+    let results = store.commit(&writes);
+    let descents = crate::index::DESCENTS.with(|d| d.get()) - before;
+    let popped: Vec<Vec<u8>> = results[1..]
+        .iter()
+        .map(|result| match result {
+            Ok(Done {
+                did: Did::Popped(Some((k, _))),
+                ..
+            }) => k.as_bytes().to_vec(),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    let expected: Vec<Vec<u8>> = (DELETED..DELETED + POPS)
+        .map(|n| at(n).to_be_bytes().to_vec())
+        .collect();
+    assert_eq!(popped, expected);
+    descents
+}
+
+#[test]
+fn pops_in_a_group_pass_its_deletes_once_each() {
+    assert_eq!(descents_of_pops_behind_deletes(true), 1_050);
+    assert_eq!(descents_of_pops_behind_deletes(false), 1_050);
 }

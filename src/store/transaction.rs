@@ -493,8 +493,8 @@ impl<'s, F: Fs> Transaction<'s, F> {
 
     /// Commits its writes as one group, all or nothing, if nothing it read
     /// was written since it began: it then behaves as if it ran alone at
-    /// that point of the log. With no writes it returns `Ok` at once: what
-    /// it read is one snapshot. `Conflict` if a write committed after it
+    /// that point of the log. With no writes it returns `Ok` at once, even
+    /// on a poisoned store: what it read is one snapshot. `Conflict` if a write committed after it
     /// began, before it in the queue, set or deleted a key it read or one
     /// within a range it read, or if it began so long ago that the record
     /// of what was written since was dropped; nothing is written then.

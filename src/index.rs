@@ -41,6 +41,11 @@ impl Entry {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static DESCENTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// The most entries in a leaf, or children in a branch. Small under test,
 /// so tests of a few hundred keys reach the depths and full branches
 /// that at 64 take millions.
@@ -570,6 +575,8 @@ impl Tree {
         lower: Bound<&[u8]>,
         upper: Bound<&[u8]>,
     ) -> Option<(Box<[u8]>, Entry)> {
+        #[cfg(test)]
+        DESCENTS.with(|d| d.set(d.get() + 1));
         let (keys, entries, at) = self.first_from(lower)?;
         (at < keys.within(upper)).then(|| (Box::from(keys.get(at)), entries[at]))
     }
@@ -580,6 +587,8 @@ impl Tree {
         lower: Bound<&[u8]>,
         upper: Bound<&[u8]>,
     ) -> Option<(Box<[u8]>, Entry)> {
+        #[cfg(test)]
+        DESCENTS.with(|d| d.set(d.get() + 1));
         let (keys, entries, to) = self.last_from(upper)?;
         let at = to - 1;
         (at >= keys.first_within(lower)).then(|| (Box::from(keys.get(at)), entries[at]))

@@ -607,9 +607,13 @@ impl<F: Fs> Store<F> {
     /// key order, each batch read from a snapshot of its own and committed
     /// as one write, so a reader sees a batch's deletes all or none. A key
     /// written after its batch's snapshot is left as that write left it,
-    /// neither judged again nor deleted, so every key it deletes held the
-    /// value `keep` judged. Keys added behind it are not judged. It never
-    /// returns `Conflict`. A key that fails to read stops it with that
+    /// not deleted, so every key it deletes held the value `keep` judged.
+    /// Keys added behind it are not judged. It never returns `Conflict`:
+    /// a batch that began so long ago that the record of what was written
+    /// since was dropped is judged again from a new snapshot, so `keep` can
+    /// be called more than once for a key, and must tolerate that if it
+    /// has side effects. Under writes that keep the record full, that retry
+    /// has no bound. A key that fails to read stops it with that
     /// error, as does a failed write; the batches before it stay deleted.
     /// For all or nothing, use [`Transaction::retain_in`].
     pub fn retain_in<K: AsRef<[u8]>, R: RangeBounds<K>>(

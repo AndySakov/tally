@@ -207,31 +207,58 @@ fn copy(err: &Error) -> Error {
     }
 }
 
-/// The keys a group has set (`true`) or deleted (`false`) so far.
-type Group<'w> = BTreeMap<Cow<'w, [u8]>, bool>;
-
-/// Whether `op` writes anything, given the keys a group has already set
-/// or deleted in `live`, which it then updates: a delete of a key that
-/// isn't live writes nothing.
-fn takes_effect<'w>(index: &Tree, op: &'w Op, live: &mut Group<'w>) -> bool {
-    let key = op.key().as_bytes();
-    let is_set = matches!(op, Op::Set { .. });
-    let was_live = live
-        .get(key)
-        .copied()
-        .unwrap_or_else(|| index.contains(key));
-    if !is_set && !was_live {
-        return false;
-    }
-    live.insert(Cow::Borrowed(key), is_set);
-    true
+/// What a group writes, as the leader decides it write by write.
+struct Group<'w> {
+    /// The keys set (`true`) or deleted (`false`) so far.
+    live: BTreeMap<Cow<'w, [u8]>, bool>,
+    /// The keys set and not deleted since, each with where its Set is in
+    /// `kept`, so a pop finds the least or greatest at once.
+    sets: BTreeMap<&'w [u8], usize>,
+    /// The ops that write anything, in order.
+    kept: Vec<Kept<'w>>,
+    /// Every key of the index before this, from the front, the group has
+    /// deleted or set again: where the next `pop_first` looks.
+    front: Bound<Box<[u8]>>,
+    /// The same from the back, for `pop_last`.
+    back: Bound<Box<[u8]>>,
 }
 
-/// The ops of `ops` that write anything, added to `kept`.
-fn take<'w>(index: &Tree, ops: &'w [Op], live: &mut Group<'w>, kept: &mut Vec<Kept<'w>>) {
-    for op in ops {
-        if takes_effect(index, op, live) {
-            kept.push(Kept::Borrowed(op));
+impl<'w> Group<'w> {
+    fn new() -> Self {
+        Group {
+            live: BTreeMap::new(),
+            sets: BTreeMap::new(),
+            kept: Vec::new(),
+            front: Bound::Unbounded,
+            back: Bound::Unbounded,
+        }
+    }
+
+    /// Keeps `op` if it writes anything, given what the group has set and
+    /// deleted so far: a delete of a key that isn't live writes nothing.
+    fn take(&mut self, index: &Tree, op: &'w Op) {
+        let key = op.key().as_bytes();
+        let is_set = matches!(op, Op::Set { .. });
+        let was_live = self
+            .live
+            .get(key)
+            .copied()
+            .unwrap_or_else(|| index.contains(key));
+        if !is_set && !was_live {
+            return;
+        }
+        self.live.insert(Cow::Borrowed(key), is_set);
+        if is_set {
+            self.sets.insert(key, self.kept.len());
+        } else {
+            self.sets.remove(key);
+        }
+        self.kept.push(Kept::Borrowed(op));
+    }
+
+    fn take_all(&mut self, index: &Tree, ops: &'w [Op]) {
+        for op in ops {
+            self.take(index, op);
         }
     }
 }
@@ -621,21 +648,20 @@ impl<F: Fs> Inner<F> {
             return (each(err, writes.len()), false);
         }
         let tree = self.tree().clone();
-        let mut live = Group::new();
-        let mut kept = Vec::new();
+        let mut group = Group::new();
         let mut results = Vec::with_capacity(writes.len());
         let history = hold(&self.history);
         for write in writes {
             let did = match write {
                 Write::One(_) | Write::Batch(_) => {
-                    take(&tree, write.ops(), &mut live, &mut kept);
+                    group.take_all(&tree, write.ops());
                     Ok(Did::Wrote)
                 }
                 Write::Commit { start, reads, ops } => {
-                    if history.expired(*start) || reads.changed(&history, &live, *start) {
+                    if history.expired(*start) || reads.changed(&history, &group.live, *start) {
                         Err(Error::Conflict)
                     } else {
-                        take(&tree, ops, &mut live, &mut kept);
+                        group.take_all(&tree, ops);
                         Ok(Did::Wrote)
                     }
                 }
@@ -644,17 +670,15 @@ impl<F: Fs> Inner<F> {
                         Err(Error::Conflict)
                     } else {
                         for op in ops {
-                            if !history.touched(&live, op.key().as_bytes(), *start)
-                                && takes_effect(&tree, op, &mut live)
-                            {
-                                kept.push(Kept::Borrowed(op));
+                            if !history.touched(&group.live, op.key().as_bytes(), *start) {
+                                group.take(&tree, op);
                             }
                         }
                         Ok(Did::Wrote)
                     }
                 }
                 Write::Pop { first } => self
-                    .pop_in_group(&tree, *first, &mut live, &mut kept)
+                    .pop_in_group(&tree, *first, &mut group)
                     .map(Did::Popped),
             };
             results.push(did.map(|did| Done {
@@ -668,10 +692,10 @@ impl<F: Fs> Inner<F> {
         if let Some(validated) = self.validated.get() {
             validated();
         }
-        if kept.is_empty() {
+        if group.kept.is_empty() {
             return (results, false);
         }
-        let ops: Vec<&Op> = kept.iter().map(Kept::op).collect();
+        let ops: Vec<&Op> = group.kept.iter().map(Kept::op).collect();
         let offsets = match self.append(writing, &ops) {
             Ok(offsets) => offsets,
             Err(err) => {
@@ -695,7 +719,7 @@ impl<F: Fs> Inner<F> {
             self.indexed(&mut tree, &segments, op, offset, &mut count);
         }
         let mut history = hold(&self.history);
-        history.record(at, live.keys().map(|key| &**key));
+        history.record(at, group.live.keys().map(|key| &**key));
         // All at once, so a snapshot holds all of a group or none of it,
         // and with the history held, so a transaction that begins now
         // either is recorded or sees the group.
@@ -711,68 +735,83 @@ impl<F: Fs> Inner<F> {
 
     /// The least live key, or the greatest, given what the group has set
     /// and deleted so far, and its value; a delete of it joins the group.
-    fn pop_in_group<'w>(
+    /// It looks in the index from where the group's last pop from that end
+    /// stopped, so a group passes each key it deleted once, however many
+    /// pops follow.
+    fn pop_in_group(
         &self,
         tree: &Tree,
         first: bool,
-        live: &mut Group<'w>,
-        kept: &mut Vec<Kept<'w>>,
+        group: &mut Group<'_>,
     ) -> Result<Option<(Key, Value)>, Error> {
-        let mut bound: Bound<Box<[u8]>> = Bound::Unbounded;
+        let Group {
+            live,
+            sets,
+            kept,
+            front,
+            back,
+        } = group;
+        let cursor = if first { front } else { back };
         let in_tree = loop {
             let found = if first {
-                tree.first_in(snapshot::as_ref(&bound), Bound::Unbounded)
+                tree.first_in(snapshot::as_ref(cursor), Bound::Unbounded)
             } else {
-                tree.last_in(Bound::Unbounded, snapshot::as_ref(&bound))
+                tree.last_in(Bound::Unbounded, snapshot::as_ref(cursor))
             };
             match found {
-                Some((key, _)) if live.get(&*key) == Some(&false) => bound = Bound::Excluded(key),
+                Some((key, _)) if live.get(&*key) == Some(&false) => {
+                    *cursor = Bound::Excluded(key);
+                }
                 found => break found,
             }
         };
-        let mut set = live.iter().filter(|(_, set)| **set).map(|(key, _)| key);
-        let in_group = if first { set.next() } else { set.next_back() };
+        let in_group = if first {
+            sets.first_key_value()
+        } else {
+            sets.last_key_value()
+        };
         let from_group = match (&in_tree, in_group) {
-            (_, None) => false,
-            (None, Some(_)) => true,
+            (_, None) => None,
+            (None, Some(set)) => Some(set),
             (Some((key, _)), Some(set)) => {
-                if first {
-                    **set <= **key
+                let before = if first {
+                    *set.0 <= &**key
                 } else {
-                    **set >= **key
-                }
+                    *set.0 >= &**key
+                };
+                before.then_some(set)
             }
         };
-        let (key, value) = if from_group {
-            let key: Box<[u8]> = Box::from(&**in_group.expect("from the group"));
-            let Some(Op::Set {
-                value, compressed, ..
-            }) = kept
-                .iter()
-                .rev()
-                .map(Kept::op)
-                .find(|op| op.key().as_bytes() == &*key)
-            else {
-                unreachable!("a key the group set has its Set");
-            };
-            let value = if *compressed {
-                decompress(value.as_bytes()).expect("the group compressed it")
-            } else {
-                Value::try_from(value.as_bytes()).expect("a value is a value")
-            };
-            (key, value)
-        } else {
-            let Some((key, entry)) = in_tree else {
-                return Ok(None);
-            };
-            let Some((entry, segment)) = self.locate(&key, entry)? else {
-                unreachable!("only the writer deletes, and this is it");
-            };
-            let (_, value) = read_set(&*segment, &entry, &key)
-                .map_err(|err| snapshot::cut(&segment, &entry, &self.poisoned, err))?;
-            (key, value)
+        let (key, value) = match from_group {
+            Some((&key, &at)) => {
+                let Op::Set {
+                    value, compressed, ..
+                } = kept[at].op()
+                else {
+                    unreachable!("a key the group set has its Set");
+                };
+                let value = if *compressed {
+                    decompress(value.as_bytes()).expect("the group compressed it")
+                } else {
+                    Value::try_from(value.as_bytes()).expect("a value is a value")
+                };
+                (Box::from(key), value)
+            }
+            None => {
+                let Some((key, entry)) = in_tree else {
+                    return Ok(None);
+                };
+                let Some((entry, segment)) = self.locate(&key, entry)? else {
+                    unreachable!("only the writer deletes, and this is it");
+                };
+                let (_, value) = read_set(&*segment, &entry, &key)
+                    .map_err(|err| snapshot::cut(&segment, &entry, &self.poisoned, err))?;
+                *cursor = Bound::Excluded(key.clone());
+                (key, value)
+            }
         };
         let popped = Key::try_from(&*key).expect("a key is a key");
+        sets.remove(&*key);
         live.insert(Cow::Owned(key.into_vec()), false);
         let delete = Op::Delete {
             key: Key::try_from(popped.as_bytes()).expect("a key is a key"),
