@@ -601,25 +601,45 @@ fn with_syncs(ops: &[Op], plans: &[Plan], every: usize) -> (Vec<Op>, Vec<Plan>) 
     synced
 }
 
+/// Short, since unsynced writes landing as any set of blocks multiply the
+/// disks a cut can leave: a roll that seals a segment holding an unsynced
+/// write, two unsynced writes in the next segment, a compaction that cleans
+/// it and writes during it, then one whose copy follows the active segment
+/// while it holds an unsynced write.
+fn sync_workload() -> (Vec<Op>, Vec<Plan>) {
+    use Op::*;
+    let ops = vec![
+        Set(1, b"1".to_vec()),
+        Set(2, b"2".to_vec()),
+        Sync,
+        Set(3, b"3".to_vec()),
+        Set(4, b"4".to_vec()),
+        Delete(2),
+        Compact,
+        Set(5, b"5".to_vec()),
+        Compact,
+    ];
+    let mut plans = vec![Plan::new(); ops.len()];
+    plans[6] = vec![
+        (Phase::Reserved, vec![(1, Some(b"one".to_vec()))]),
+        (Phase::Copying, vec![(3, Some(b"three".to_vec()))]),
+    ];
+    (ops, plans)
+}
+
 /// Outside `Sync::Always`, on a disk that lands unsynced writes as any set
 /// of 16-byte blocks: a cut may hold any state from the last sync that
 /// returned to the operation in flight, and `open` never reports
-/// corruption. The last compaction cleans keys 0 and 1, durable only in
+/// corruption. The first compaction cleans keys 1 and 3, durable only in
 /// the segment it copies them from, and overwrites them, unsynced, once
 /// the offsets are reserved and as the copy starts: neither write may be
 /// lost unless the overwrite is.
 #[test]
 fn no_write_before_the_last_sync_is_lost_to_a_power_cut_at_any_step_without_fsyncs() {
-    let mut ops = workload();
-    ops.push(Op::Compact);
-    let mut plans = vec![Plan::new(); ops.len()];
-    plans[ops.len() - 1] = vec![
-        (Phase::Reserved, vec![(0, Some(b"0 during".to_vec()))]),
-        (Phase::Copying, vec![(1, Some(b"1 during".to_vec()))]),
-    ];
-    let (ops, plans) = with_syncs(&ops, &plans, 2);
+    let (ops, plans) = sync_workload();
     let never = Options {
         sync: crate::Sync::Never,
+        auto_compact: None,
         ..options()
     };
     let checked = cut_at_every_step(&ops, &plans, hint::spill_at(), never, Some(16));
