@@ -499,8 +499,8 @@ fn no_acknowledged_write_is_lost_to_a_power_cut_at_any_step() {
     let mut plans = vec![Plan::new(); ops.len()];
     plans[ops.len() - 1] = during_compaction();
     let checked = cut_at_every_step(&ops, &plans, hint::spill_at(), options());
-    assert!(checked > 50, "only {checked} disks checked");
     println!("power cut: {checked} disks checked");
+    assert_eq!(checked, 37_907_937);
 }
 
 /// With values compressed: the workload's runs of one byte are stored
