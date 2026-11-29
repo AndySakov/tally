@@ -6,6 +6,7 @@
 //! Unlike the kill test this sees fsync: a write that was never synced is
 //! gone after the cut, so a missing `sync` fails here.
 
+use std::collections::BTreeSet;
 use std::num::NonZero;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
@@ -18,7 +19,7 @@ use crate::hint;
 use crate::mem_fs::{Calls, Cut, Disk, MemFs};
 use crate::model::{self, Op, State};
 use crate::parity;
-use crate::record::{Place, Record, encode};
+use crate::record::{Place, Record, encode, mark_synced};
 use crate::segment::{
     FILE_HEADER_LEN, hint_name, log_name, parity_name, parse_parity_name, segment_file,
 };
@@ -196,11 +197,13 @@ impl Fault {
 }
 
 /// An operation of the workload that finished: the state after it, the
-/// step count then, and for one that failed, the state it would have made,
-/// which a cut while it ran may hold.
+/// step count then, whether every write acknowledged by then was durable,
+/// and for one that failed, the state it would have made, which a cut
+/// while it ran may hold.
 struct Done {
     state: State,
     end: u64,
+    synced: bool,
     failed: Option<State>,
 }
 
@@ -227,13 +230,17 @@ fn open_writing_during(
             .try_lock()
             .expect("no compaction runs during a write made from a phase");
         let During { plan, state, done } = &mut *during;
-        let Some((_, changes)) = plan.iter().find(|(at, _)| *at == phase) else {
+        let Some(at) = plan.iter().position(|(at, _)| *at == phase) else {
             return;
         };
-        let op = Op::Batch(changes.clone());
+        let op = Op::Batch(plan[at].1.clone());
+        if phase == Phase::Copying {
+            plan.remove(at);
+        }
         done.push(Done {
             state: state.clone(),
             end: inner.fs().steps(),
+            synced: inner.is_synced(),
             failed: None,
         });
         let after = applied(state, &op);
@@ -250,6 +257,7 @@ fn open_writing_during(
         done.push(Done {
             state: state.clone(),
             end: inner.fs().steps(),
+            synced: inner.is_synced(),
             failed,
         });
     });
@@ -281,12 +289,15 @@ struct Run {
     failures: u64,
 }
 
-/// Runs `ops`, every compaction during `ops[i]` making the writes of
-/// `plans[i]` at their phases, with `fault` injected once the store is open
-/// and power cut before `step`. The states the cut may hold are every
-/// operation finished before it, with the one in progress either applied
-/// or not, a group as a whole, and a write during a compaction an operation
-/// of its own. An operation that fails is not applied once it returns. The
+/// Runs `ops` on a disk with `blocks`, every compaction during `ops[i]`
+/// making the writes of `plans[i]` at their phases, with `fault` injected
+/// once the store is open and power cut before `step`. The states the cut
+/// may hold are every operation finished before it from the last one after
+/// which every acknowledged write was durable, with the one in progress
+/// either applied or not, a group as a whole, and a write during a
+/// compaction an operation of its own. With `SyncMode::Always` that is the one
+/// before the cut and the one in progress. An operation that fails is not
+/// applied once it returns. The
 /// workload ends at the first `Reopen` after a fault: a reopen in the same
 /// boot after a failed directory sync may list a segment whose name never
 /// became durable (DESIGN.md, Manifest). One past the last step is a cut
@@ -296,14 +307,16 @@ fn cut_workload(
     plans: &[Plan],
     fault: Option<Fault>,
     options: Options,
+    blocks: Option<usize>,
     step: u64,
 ) -> Run {
-    let fs = MemFs::new();
+    let fs = blocks.map_or_else(MemFs::new, MemFs::with_blocks);
     fs.cut_before(step);
     // done[i] is the first i operations, the open counting as the first.
     let mut done = vec![Done {
         state: State::new(),
         end: 0,
+        synced: true,
         failed: None,
     }];
     let during = Arc::new(Mutex::new(During::default()));
@@ -312,8 +325,12 @@ fn cut_workload(
     done.push(Done {
         state: State::new(),
         end: fs.steps(),
+        synced: true,
         failed: None,
     });
+    // Keys written since every acknowledged write was last durable: a
+    // failed fsync makes reads of them `Poisoned`.
+    let mut unsynced = BTreeSet::new();
     let opened = fs.calls();
     if let Some(fault) = fault {
         fault.inject(&fs);
@@ -333,6 +350,7 @@ fn cut_workload(
                     done.push(Done {
                         state: state.clone(),
                         end: fs.steps(),
+                        synced: false,
                         failed: None,
                     });
                     break;
@@ -347,6 +365,10 @@ fn cut_workload(
             let result = model::write(&store, 0, op);
             let made = std::mem::take(&mut *during.lock().unwrap());
             writes += made.done.len() / 2;
+            let planned = plans.get(i).into_iter().flatten();
+            let changes = model::changes(op);
+            let written = planned.flat_map(|(_, changes)| changes).chain(&changes);
+            unsynced.extend(written.map(|(k, _)| *k));
             match result {
                 Ok(()) => state = made.state,
                 Err(err) => {
@@ -357,14 +379,19 @@ fn cut_workload(
                         assert!(made.done.is_empty(), "{op:?} failed after compacting");
                         failed = Some(made.state);
                     }
-                    assert_eq!(read_state(&store), state, "reads after {op:?} failed");
+                    reads_after_failure(&store, &state, &unsynced, op);
                 }
             }
             done.extend(made.done);
         }
+        let synced = store.is_synced();
+        if synced {
+            unsynced.clear();
+        }
         done.push(Done {
             state: state.clone(),
             end: fs.steps(),
+            synced,
             failed,
         });
     }
@@ -381,14 +408,28 @@ fn cut_workload(
         failures: fs.failures(),
     };
 
+    let since_synced = |before: usize| {
+        let lo = (0..before).rev().find(|&i| done[i].synced).unwrap_or(0);
+        let mut candidates: Vec<State> = Vec::new();
+        for state in done[lo..before].iter().map(|d| &d.state) {
+            if !candidates.contains(state) {
+                candidates.push(state.clone());
+            }
+        }
+        candidates
+    };
     if step == fs.steps() + 1 {
-        return run(Some((fs.disk(), vec![state])));
+        let mut candidates = since_synced(done.len() - 1);
+        if !candidates.contains(&state) {
+            candidates.push(state);
+        }
+        return run(Some((fs.disk(), candidates)));
     }
     let Some(snapshot) = fs.snapshot() else {
         return run(None);
     };
     let in_flight = done.iter().position(|d| d.end >= step).unwrap();
-    let mut candidates = vec![done[in_flight - 1].state.clone()];
+    let mut candidates = since_synced(in_flight);
     let Done {
         state: after,
         failed,
@@ -400,6 +441,27 @@ fn cut_workload(
         }
     }
     run(Some((snapshot, candidates)))
+}
+
+/// Checks what `store` reads after `op` failed: what `state` holds, but
+/// `Poisoned` for a key in `unsynced`, whose write a failed fsync took.
+fn reads_after_failure(store: &Store<MemFs>, state: &State, unsynced: &BTreeSet<u8>, op: &Op) {
+    for k in 0..8 {
+        match store.get(&key(k)) {
+            Ok(value) => assert_eq!(
+                value.as_ref().map(Value::as_bytes),
+                state.get(&k).map(Vec::as_slice),
+                "key {k} after {op:?} failed"
+            ),
+            Err(Error::Poisoned) if unsynced.contains(&k) => {}
+            Err(err) => panic!("key {k} after {op:?} failed: {err}"),
+        }
+    }
+    assert_eq!(
+        store.len(),
+        state.len() as u64,
+        "live keys after {op:?} failed"
+    );
 }
 
 /// Checks the disk `cut` leaves of `snapshot` as [`recover`] does. With
@@ -498,9 +560,9 @@ fn no_acknowledged_write_is_lost_to_a_power_cut_at_any_step() {
     ops.push(Op::Compact);
     let mut plans = vec![Plan::new(); ops.len()];
     plans[ops.len() - 1] = during_compaction();
-    let checked = cut_at_every_step(&ops, &plans, hint::spill_at(), options());
+    let checked = cut_at_every_step(&ops, &plans, hint::spill_at(), options(), None);
     println!("power cut: {checked} disks checked");
-    assert_eq!(checked, 37_907_937);
+    assert_eq!(checked, 37_907_954);
 }
 
 /// With values compressed: the workload's runs of one byte are stored
@@ -515,9 +577,70 @@ fn no_acknowledged_write_is_lost_to_a_power_cut_at_any_step_with_compression() {
         compression: Compression::Lz4,
         ..options()
     };
-    let checked = cut_at_every_step(&ops, &plans, hint::spill_at(), compressing);
-    assert!(checked > 50, "only {checked} disks checked");
+    let checked = cut_at_every_step(&ops, &plans, hint::spill_at(), compressing, None);
     println!("power cut, compression: {checked} disks checked");
+    assert_eq!(checked, 17_699_965);
+}
+
+/// `ops` and `plans` with a `Sync` after every `every` operations, where
+/// `SyncMode::Every`'s thread would run it.
+fn with_syncs(ops: &[Op], plans: &[Plan], every: usize) -> (Vec<Op>, Vec<Plan>) {
+    let mut synced = (Vec::new(), Vec::new());
+    for (i, op) in ops.iter().enumerate() {
+        synced.0.push(op.clone());
+        synced.1.push(plans.get(i).cloned().unwrap_or_default());
+        if (i + 1) % every == 0 {
+            synced.0.push(Op::Sync);
+            synced.1.push(Plan::new());
+        }
+    }
+    synced
+}
+
+/// Short, since unsynced writes landing as any set of blocks multiply the
+/// disks a cut can leave: a roll that seals a segment holding an unsynced
+/// write, two unsynced writes in the next segment, a compaction that cleans
+/// it and writes during it, then one whose copy follows the active segment
+/// while it holds an unsynced write.
+fn sync_workload() -> (Vec<Op>, Vec<Plan>) {
+    use Op::*;
+    let ops = vec![
+        Set(1, b"1".to_vec()),
+        Set(2, b"2".to_vec()),
+        Sync,
+        Set(3, b"3".to_vec()),
+        Set(4, b"4".to_vec()),
+        Delete(2),
+        Compact,
+        Set(5, b"5".to_vec()),
+        Compact,
+    ];
+    let mut plans = vec![Plan::new(); ops.len()];
+    plans[6] = vec![
+        (Phase::Reserved, vec![(1, Some(b"one".to_vec()))]),
+        (Phase::Copying, vec![(3, Some(b"three".to_vec()))]),
+    ];
+    (ops, plans)
+}
+
+/// Outside `SyncMode::Always`, on a disk that lands unsynced writes as any set
+/// of 16-byte blocks: a cut may hold any state from the last sync that
+/// returned to the operation in flight, and `open` never reports
+/// corruption. The first compaction cleans keys 1 and 3, durable only in
+/// the segment it copies them from, and overwrites them, unsynced, once
+/// the offsets are reserved and as the copy starts: neither write may be
+/// lost unless the overwrite is.
+#[test]
+fn no_write_before_the_last_sync_is_lost_to_a_power_cut_at_any_step_without_fsyncs() {
+    let (ops, plans) = sync_workload();
+    let never = Options {
+        sync: crate::SyncMode::Never,
+        auto_compact: None,
+        ..options()
+    };
+    let checked = cut_at_every_step(&ops, &plans, hint::spill_at(), never, Some(16));
+    println!("power cut, SyncMode::Never: {checked} disks checked");
+    assert_eq!(checked, 3_537_693);
 }
 
 /// With an active segment's hint in a file of its own from its first entry
@@ -525,25 +648,37 @@ fn no_acknowledged_write_is_lost_to_a_power_cut_at_any_step_with_compression() {
 /// after, and the rest written when the segment seals.
 #[test]
 fn no_acknowledged_write_is_lost_to_a_power_cut_at_any_step_of_a_spilled_hint() {
-    let checked = cut_at_every_step(&spill_workload(), &[], 14, options());
-    assert!(checked > 50, "only {checked} disks checked");
+    let checked = cut_at_every_step(&spill_workload(), &[], 14, options(), None);
     println!("power cut, spilled hints: {checked} disks checked");
+    assert_eq!(checked, 482_925);
 }
 
 /// With parity on: every parity file a recovered store keeps equals a
 /// fresh encode of its segment, wherever the cut lands in its writes.
 #[test]
 fn no_acknowledged_write_is_lost_to_a_power_cut_at_any_step_of_writing_parity() {
-    let checked = cut_at_every_step(&parity_workload(), &[], hint::spill_at(), with_parity());
-    assert!(checked > 50, "only {checked} disks checked");
+    let checked = cut_at_every_step(
+        &parity_workload(),
+        &[],
+        hint::spill_at(),
+        with_parity(),
+        None,
+    );
     println!("power cut, parity: {checked} disks checked");
+    assert_eq!(checked, 2_330_567);
 }
 
 /// Each thread takes the next step to cut at until the workload runs out:
 /// every step reruns `ops` and `plans` on a disk of its own, with stores
 /// that hold `spill_at` bytes of an active hint in memory. Returns how many
 /// disks it checked.
-fn cut_at_every_step(ops: &[Op], plans: &[Plan], spill_at: usize, options: Options) -> usize {
+fn cut_at_every_step(
+    ops: &[Op],
+    plans: &[Plan],
+    spill_at: usize,
+    options: Options,
+    blocks: Option<usize>,
+) -> usize {
     let planned: usize = plans.iter().map(Vec::len).sum();
     let next = AtomicU64::new(1);
     let checked = AtomicUsize::new(0);
@@ -554,7 +689,7 @@ fn cut_at_every_step(ops: &[Op], plans: &[Plan], spill_at: usize, options: Optio
                 hint::SPILL_AT.set(spill_at);
                 loop {
                     let step = next.fetch_add(1, Ordering::Relaxed);
-                    let run = cut_workload(ops, plans, None, options, step);
+                    let run = cut_workload(ops, plans, None, options, blocks, step);
                     assert_eq!(run.writes, planned, "a write at every phase planned");
                     let Some((snapshot, candidates)) = run.cut else {
                         break;
@@ -682,7 +817,10 @@ fn changes(next: &mut impl FnMut() -> u64, keys: u64) -> Vec<(u8, Option<Vec<u8>
 }
 
 /// Each seed's random workload, cut before every step under three segment
-/// sizes and compaction triggers. `TALLY_POWER_CUT_SEEDS` sets how many
+/// sizes and compaction triggers, the first again with values compressed,
+/// and again on a disk that lands unsynced writes as any set of 16-byte
+/// blocks, with `SyncMode::Always` and with `SyncMode::Never` and a `Sync`
+/// after every three operations. `TALLY_POWER_CUT_SEEDS` sets how many
 /// seeds, from `TALLY_POWER_CUT_SEED`, which a failure names.
 #[test]
 fn random_workloads_lose_no_acknowledged_write_to_a_power_cut() {
@@ -713,24 +851,32 @@ fn random_workloads_lose_no_acknowledged_write_to_a_power_cut() {
                         .enumerate()
                         .filter(|(_, p)| !p.is_empty())
                         .collect();
-                    for (segment_bytes, dead_percent, compression) in [
-                        (64, 50, Compression::None),
-                        (40, 30, Compression::None),
-                        (200, 50, Compression::None),
-                        (64, 50, Compression::Lz4),
+                    let (synced_ops, synced_plans) = with_syncs(&ops, &plans, 3);
+                    for (segment_bytes, dead_percent, compression, sync, blocks) in [
+                        (64, 50, Compression::None, crate::SyncMode::Always, None),
+                        (40, 30, Compression::None, crate::SyncMode::Always, None),
+                        (200, 50, Compression::None, crate::SyncMode::Always, None),
+                        (64, 50, Compression::Lz4, crate::SyncMode::Always, None),
+                        (64, 50, Compression::None, crate::SyncMode::Always, Some(16)),
+                        (64, 50, Compression::None, crate::SyncMode::Never, Some(16)),
                     ] {
                         let options = Options {
                             parity: false,
                             auto_compact: AutoCompact::new(dead_percent, 0),
                             segment_bytes,
                             compression,
+                            sync,
+                        };
+                        let (ops, plans) = match sync {
+                            crate::SyncMode::Always => (&ops, &plans),
+                            _ => (&synced_ops, &synced_plans),
                         };
                         let fault = fault.and_then(|fault| {
-                            fault.among(cut_workload(&ops, &plans, None, options, 0).calls)
+                            fault.among(cut_workload(ops, plans, None, options, blocks, 0).calls)
                         });
                         let mut step = 1;
                         loop {
-                            let run = cut_workload(&ops, &plans, fault, options, step);
+                            let run = cut_workload(ops, plans, fault, options, blocks, step);
                             if step == 1 {
                                 written.fetch_add(run.writes, Ordering::Relaxed);
                                 if run.failures > 0 {
@@ -743,7 +889,7 @@ fn random_workloads_lose_no_acknowledged_write_to_a_power_cut() {
                             let place = format!(
                                 "TALLY_POWER_CUT_SEED={seed} TALLY_POWER_CUT_SEEDS=1, \
                                  {segment_bytes}-byte segments at {dead_percent}% dead, \
-                                 {compression:?}, \
+                                 {compression:?}, {sync:?}, \
                                  fault: {fault:?}, cut before step {step}"
                             );
                             let cuts = panic::catch_unwind(AssertUnwindSafe(|| snapshot.cuts()))
@@ -766,20 +912,23 @@ fn random_workloads_lose_no_acknowledged_write_to_a_power_cut() {
         }
     });
     let checked = checked.into_inner();
-    assert!(
-        checked > 50 * seeds as usize,
-        "only {checked} disks checked"
-    );
+    let (written, failed) = (written.into_inner(), failed.into_inner());
     println!(
         "power cut: {checked} disks checked over {seeds} random workloads, \
-         {} writes made during compactions, {} runs with a failure injected",
-        written.into_inner(),
-        failed.into_inner()
+         {written} writes made during compactions, {failed} runs with a failure injected"
     );
+    if (first, seeds) == (0, 8) {
+        assert_eq!((checked, written, failed), (928_045, 96, 30));
+    } else {
+        assert!(
+            checked > 50 * seeds as usize,
+            "only {checked} disks checked"
+        );
+    }
 }
 
-/// The records of the first segment: a Set of "a", a Delete of "a" with
-/// its key corrupted at 22, then a Set of "b".
+/// The records of the first segment, as `SyncMode::Always` writes them: a Set
+/// of "a", a Delete of "a" with its key corrupted at 22, then a Set of "b".
 fn log_with_a_corrupt_middle() -> Vec<u8> {
     let records = [
         Record::Set {
@@ -798,7 +947,9 @@ fn log_with_a_corrupt_middle() -> Vec<u8> {
     ];
     let mut bytes = Vec::new();
     for record in &records {
-        encode(record, Place::Top, bytes.len() as u64, &mut bytes);
+        let at = bytes.len();
+        encode(record, Place::Top, at as u64, &mut bytes);
+        mark_synced(&mut bytes[at..], at as u64);
     }
     bytes[22 + 19] ^= 0x01;
     bytes

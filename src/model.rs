@@ -31,6 +31,8 @@ pub enum Op {
     /// Writes committed as one group, as writes from several threads at
     /// once are (DESIGN.md, Group commit).
     Group(Vec<Vec<Change>>),
+    /// `Store::sync`, where `SyncMode::Every`'s thread would run it.
+    Sync,
 }
 
 /// Key `k % KEY_SPACE` of thread `t`.
@@ -143,6 +145,7 @@ pub fn write<F: Fs>(store: &Inner<F>, t: u8, op: &Op) -> Result<(), Error> {
         Op::Set(k, v) => store.set(key(t, *k), value(v)),
         Op::Delete(k) => store.delete(key(t, *k)),
         Op::Compact => store.compact(),
+        Op::Sync => store.sync(),
         Op::Batch(changes) => store.write(batch(t, changes)),
         Op::Group(writes) => {
             let group: Vec<Write> = writes
@@ -167,7 +170,7 @@ pub fn changes(op: &Op) -> Vec<Change> {
         Op::Delete(k) => vec![(*k, None)],
         Op::Batch(changes) => changes.clone(),
         Op::Group(writes) => writes.concat(),
-        Op::Get(_) | Op::Reopen | Op::Compact => Vec::new(),
+        Op::Get(_) | Op::Reopen | Op::Compact | Op::Sync => Vec::new(),
     }
 }
 

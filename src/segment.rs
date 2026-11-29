@@ -165,6 +165,10 @@ pub(crate) struct Segment<L> {
     /// Bytes of records in the file. An index entry only points below it:
     /// the length grows before an entry points past the old end.
     len: AtomicU64,
+    /// Bytes of records known durable: a fsync that returned covered them.
+    /// Only the newest segment can hold fewer than `len` (DESIGN.md, Sync
+    /// modes).
+    synced: AtomicU64,
     /// Bytes in the file no live key points at.
     dead: AtomicU64,
     /// Of those, the Delete records a compaction copied here because an
@@ -182,6 +186,7 @@ impl<L> Segment<L> {
             base,
             file,
             len: AtomicU64::new(len),
+            synced: AtomicU64::new(len),
             dead: AtomicU64::new(0),
             carried: Mutex::default(),
             sets: OnceLock::new(),
@@ -194,6 +199,25 @@ impl<L> Segment<L> {
 
     pub fn set_len_written(&self, len: u64) {
         self.len.store(len, Ordering::Release);
+    }
+
+    /// `set_len_written`, for a length a fsync has covered.
+    pub fn set_len_synced(&self, len: u64) {
+        self.set_synced(len);
+        self.set_len_written(len);
+    }
+
+    pub fn synced(&self) -> u64 {
+        self.synced.load(Ordering::Acquire)
+    }
+
+    pub fn set_synced(&self, len: u64) {
+        self.synced.store(len, Ordering::Release);
+    }
+
+    /// The log offset up to which this segment is known durable.
+    pub fn synced_end(&self) -> u64 {
+        self.base + self.synced()
     }
 
     /// The log offset just past this segment's last byte.

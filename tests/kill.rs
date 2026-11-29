@@ -21,8 +21,11 @@
 //!    else.
 //! 3. A write after recovery works and survives a reopen.
 //!
-//! This cannot catch a missing fsync: the page cache survives the process.
-//! The power-cut simulation covers that.
+//! Half the runs open the store with `SyncMode::Never` or `SyncMode::Every(1 ms)`.
+//! The page cache survives `kill -9`, so they must lose nothing either: this
+//! checks that no acknowledged write waits in a buffer in user space. For
+//! the same reason it cannot catch a missing fsync. The power-cut
+//! simulation covers that.
 //!
 //! `cargo test --test kill` runs `TALLY_KILL_RUNS` runs (default 20) from
 //! `TALLY_KILL_SEED`. CI runs `TALLY_KILL_RUNS=1000` on Linux.
@@ -36,11 +39,12 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::Duration;
 
-use tally::{AutoCompact, Batch, Key, Options, Store, Value};
+use tally::{AutoCompact, Batch, Key, Options, Store, SyncMode, Value};
 
 const CHILD_DIR: &str = "TALLY_KILL_CHILD";
 const CHILD_SEED: &str = "TALLY_KILL_CHILD_SEED";
 const CHILD_STREAMS: &str = "TALLY_KILL_CHILD_STREAMS";
+const CHILD_SYNC: &str = "TALLY_KILL_CHILD_SYNC";
 /// Streams in a run with threads. Each has `KEY_SPACE` keys of its own.
 const THREADS: u64 = 4;
 const ROUNDS: u64 = 3;
@@ -148,22 +152,33 @@ fn read_state(store: &Store) -> State {
 /// automatic compactions, during writes and during `open`. Segments of
 /// 16 KiB, a few values each, so compactions clean some segments and keep
 /// others.
-fn open(dir: &Path) -> Result<Store, tally::Error> {
+fn open(dir: &Path, sync: SyncMode) -> Result<Store, tally::Error> {
     let mut options = Options::default();
     options.auto_compact = AutoCompact::new(50, 0);
     options.segment_bytes = 16 << 10;
+    options.sync = sync;
     Store::open_with(dir, options)
 }
 
-fn child(dir: &Path, seed: u64, streams: u64) {
-    let mut store = open(dir).unwrap_or_else(|err| fail("open", err));
+/// The sync mode of run `i`: `Always` for half the runs of each stream
+/// count, `Never` and `Every(1 ms)` for a quarter each.
+fn sync_of(i: u64) -> SyncMode {
+    match (i / 2) % 4 {
+        1 => SyncMode::Never,
+        3 => SyncMode::every(Duration::from_millis(1)).unwrap(),
+        _ => SyncMode::Always,
+    }
+}
+
+fn child(dir: &Path, seed: u64, streams: u64, sync: SyncMode) {
+    let mut store = open(dir, sync).unwrap_or_else(|err| fail("open", err));
     println!("opened");
     if streams == 1 {
         for (i, op) in ops(seed, 0, 1).enumerate() {
             let what = format!("op {i}");
             if let Op::Reopen = op {
                 drop(store);
-                store = open(dir).unwrap_or_else(|err| fail(&what, err));
+                store = open(dir, sync).unwrap_or_else(|err| fail(&what, err));
             } else {
                 run_op(&store, op, &what);
             }
@@ -217,11 +232,12 @@ struct Round {
     in_flight: bool,
 }
 
-fn run_round(dir: &Path, seed: u64, streams: u64, delay: Duration) -> Vec<Round> {
+fn run_round(dir: &Path, seed: u64, streams: u64, run: u64, delay: Duration) -> Vec<Round> {
     let mut child = Command::new(std::env::current_exe().unwrap())
         .env(CHILD_DIR, dir)
         .env(CHILD_SEED, seed.to_string())
         .env(CHILD_STREAMS, streams.to_string())
+        .env(CHILD_SYNC, run.to_string())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -267,7 +283,7 @@ fn run_round(dir: &Path, seed: u64, streams: u64, delay: Duration) -> Vec<Round>
         .collect()
 }
 
-fn run(dir: &Path, seed: u64, streams: u64) {
+fn run(dir: &Path, seed: u64, streams: u64, i: u64) {
     let mut rng = Rng(seed);
     // For each stream, the states its keys may be in.
     let mut candidates: Vec<Vec<State>> = (0..streams).map(|_| vec![State::new()]).collect();
@@ -275,7 +291,7 @@ fn run(dir: &Path, seed: u64, streams: u64) {
     for _ in 0..ROUNDS {
         let round_seed = rng.next();
         let delay = Duration::from_micros(rng.below(MAX_DELAY_MICROS));
-        let rounds = run_round(dir, round_seed, streams, delay);
+        let rounds = run_round(dir, round_seed, streams, i, delay);
 
         for (t, round) in rounds.iter().enumerate() {
             let ops: Vec<Op> = ops(round_seed, t as u64, streams)
@@ -312,8 +328,9 @@ fn run(dir: &Path, seed: u64, streams: u64) {
             .collect();
         assert!(
             candidates.contains(&ours),
-            "seed {seed:#x}, {streams} streams: stream {t}'s state after kills matches no \
-             acknowledged history\nobserved keys: {:?}\ncandidates: {}",
+            "seed {seed:#x}, {streams} streams, {:?}: stream {t}'s state after kills matches \
+             no acknowledged history\nobserved keys: {:?}\ncandidates: {}",
+            sync_of(i),
             ours.keys().collect::<Vec<_>>(),
             candidates.len()
         );
@@ -348,6 +365,7 @@ fn main() {
             Path::new(&dir),
             env_u64(CHILD_SEED, 0),
             env_u64(CHILD_STREAMS, 1),
+            sync_of(env_u64(CHILD_SYNC, 0)),
         );
         return;
     }
@@ -367,7 +385,7 @@ fn main() {
         let run_seed = rng.next();
         let tmp = tempfile::tempdir().unwrap();
         let streams = if i % 2 == 0 { 1 } else { THREADS };
-        run(tmp.path(), run_seed, streams);
+        run(tmp.path(), run_seed, streams, i);
         if (i + 1) % 100 == 0 {
             println!("kill: {} runs passed", i + 1);
         }

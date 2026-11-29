@@ -1,8 +1,8 @@
 # tally
 
-A crash-safe, log-structured key-value store in Rust, written from scratch. A write returns `Ok` only after its
-record is fsynced. No acknowledged write was lost in 1,000 runs killed with `kill -9`, or in a simulated power
-cut before every disk operation of a workload, across 37,907,937 possible disk states, 2,330,567 more of a
+A crash-safe, log-structured key-value store in Rust, written from scratch. By default a write returns `Ok` only
+after its record is fsynced. No acknowledged write was lost in 1,000 runs killed with `kill -9`, or in a simulated power
+cut before every disk operation of a workload, across 37,907,954 possible disk states, 2,330,567 more of a
 workload that writes parity, and 17,699,965 more of the same workload with values compressed.
 
 ## Status
@@ -11,7 +11,7 @@ v1 is done. tally is an embedded library for one process, shared by its threads:
 
 - an append-only log split into segment files, with an in-memory index of 16 bytes per key;
 - writes of one record, or of a batch that applies all or nothing, each with one fsync, shared by writes from
-  other threads that arrive while it waits;
+  other threads that arrive while it waits, or, if asked, fsynced on a timer or only on `sync`;
 - reads that take no lock while they read, alongside writes and compaction;
 - recovery from torn tails on `open`, which saves what it cuts, `repair` for any other damage, and `verify` to check
   every record;
@@ -72,6 +72,35 @@ options.parity = false; // on ZFS or a checksummed mirror; default on
 options.compression = Compression::Lz4; // default None
 let store = Store::open_with("data", options)?;
 ```
+
+### Sync modes
+
+`options.sync` says when a write is fsynced:
+
+| Mode | A write returns `Ok` once | It survives a power cut once |
+| --- | --- | --- |
+| `SyncMode::Always` (default) | it is fsynced | it returns |
+| `SyncMode::every(d)` | it is written to the file | a fsync on a thread of the store's own, `tally-sync`, returns: at most `d`, plus the wait for the writer and one fsync, after it returned |
+| `SyncMode::Never` | it is written to the file | a later `sync`, `close`, segment roll or compaction returns |
+
+```rust
+use std::time::Duration;
+use tally::{Options, Store, SyncMode};
+
+let mut options = Options::default();
+options.sync = SyncMode::every(Duration::from_millis(100)).unwrap(); // or SyncMode::Never
+let store = Store::open_with("data", options)?;
+store.set(key, value)?; // written, not yet fsynced
+store.sync()?; // every write acknowledged before it is durable
+store.close()?; // syncs, stops the store's threads, returns the sync's error
+```
+
+In every mode a write is one `write` call, never held in a buffer of the process, so it survives `kill -9` once it
+returns. After a power cut, `open` returns a prefix of the writes in the order they were made, holding every one
+acknowledged before the last sync that returned, and never reports a crash as corruption. Outside `Always`, a read
+can see a write a power cut then takes. `Every` does no fsync while nothing is unsynced. Dropping a store syncs it
+and logs a failure. A failed fsync poisons the store: the writes since the last sync are gone, and a `get` of one
+returns `Error::Poisoned` until a reopen, which gives the store as of that sync.
 
 With `Compression::Lz4`, a write stores each value compressed with LZ4 when that takes fewer bytes, and `get`
 returns it whole. Each record says whether its value is compressed, so a store can be reopened with another
@@ -145,13 +174,17 @@ Each layer below was checked by breaking the code on purpose and watching it fai
   one. Every way the disk could be left is checked: any prefix of each file's unsynced writes, the next one torn,
   zeroed or landing its end without its start, one file's writes landing while another's don't, and any of the directory changes since the last directory sync, in any order that keeps each name's
   changes in order. `open` must then return every acknowledged write, and recovery is itself cut at every step.
-  The workload runs again with values compressed.
+  The workload runs again with values compressed. A short one runs with `SyncMode::Never`, rolls and compactions over
+  unsynced writes, and writes during a compaction that overwrite keys it cleans, on a disk that lands unsynced
+  writes as any set of 16-byte blocks: a cut may then keep any prefix of the writes since the last sync, and `open`
+  must never report corruption, across 3,537,693 disk states.
   The same is done for `repair`, moving damage aside and restoring it from parity, and every parity file a
   recovered store keeps must equal a fresh encode of its segment. When a compaction drops a Delete record, a single directory fsync after removing
   all of its cleaned segments, instead of one after each, fails it: a deleted key comes back.
 - **Kill test** (`tests/kill.rs`): the test binary runs itself as a child, applies a seeded sequence of sets,
   deletes, batches, reopens and compactions with 16 KiB segments, and is killed after 0 to 40 ms, three times per
-  run on the same directory. Every other run, four threads share the store, each with keys of its own. Every acknowledged operation must survive. CI runs 1,000 runs on Linux. Making `set` update the
+  run on the same directory. Every other run, four threads share the store, each with keys of its own, and half the runs use `SyncMode::Never`
+  or `SyncMode::every(1 ms)`. Every acknowledged operation must survive. CI runs 1,000 runs on Linux. Making `set` update the
   index without writing the record fails it.
 - **Model test** (`src/model.rs`): random sets, gets, deletes, batches, groups, compactions and reopens against a
   `BTreeMap`, with 100-byte segments and, in half the cases, automatic compaction with no floor, checking every read
@@ -181,8 +214,9 @@ Every record is a 19-byte header with its own CRC32C, which also covers the reco
 with a 64-bit CRC (CRC-64/NVME), so a corrupted value goes unnoticed about once in 2⁶⁴ instead of once in 2³², and a
 valid record found anywhere but where it was written fails. Because the header is checked on its own, a torn tail
 can't be mistaken for a corrupted length mid-file, which would otherwise drop acknowledged records. Every write is
-one record, or one batch record around several, so damage after which no record starts is the last write torn by
-a crash, in whatever order its blocks landed. `open` saves those bytes to a side file, truncates, fsyncs and logs.
+one record, or one batch record around several, and the first record after each fsync carries a flag saying the
+log was durable up to it, so damage after which no flagged record starts is the writes since the last fsync, torn
+by a crash in whatever order their blocks landed. `open` saves those bytes to a side file, truncates, fsyncs and logs.
 Any other damage fails `open` with its offset. `Store::repair` restores what it can of each damaged sealed segment
 from its parity, into a new file it checks before renaming it in, and moves the rest to a side file before
 truncating, with zeros for any block it cannot read. A failed fsync stops all writes until a reopen instead of retrying, because on Linux a retry can

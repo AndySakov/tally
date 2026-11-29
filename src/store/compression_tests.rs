@@ -5,7 +5,7 @@ use std::path::Path;
 
 use super::*;
 use crate::record::tests::SET_A_COMPRESSED;
-use crate::record::{COMPRESSED, Place, encode};
+use crate::record::{COMPRESSED, Place, SYNCED, encode};
 use crate::segment::{FILE_HEADER_LEN, log_name, segment_file};
 use crate::{Compression, UnsupportedReason};
 
@@ -59,7 +59,7 @@ fn lz4_stores_a_value_compressed_and_get_returns_it_whole() {
     store.set(key(b"a"), value(&text())).unwrap();
     assert_eq!(get(&store, b"a"), Some(text()));
     let log = log_bytes(tmp.path());
-    assert_eq!(log[4], 0x01 | COMPRESSED);
+    assert_eq!(log[4], 0x01 | SYNCED | COMPRESSED);
     assert_eq!(log[HEADER_LEN + 1..HEADER_LEN + 6], [1, 0xc0, 0x03, 0, 0]);
     assert!(log.len() < 120, "{} bytes of log", log.len());
     drop(store);
@@ -91,9 +91,9 @@ fn an_incompressible_value_is_stored_as_it_is() {
     assert_eq!(get(&store, b"a"), Some(noise()));
     let log = log_bytes(tmp.path());
     assert_eq!(log.len(), (HEADER_LEN + 1 + 256) + (HEADER_LEN + 1 + 2));
-    assert_eq!(log[4], 0x01);
+    assert_eq!(log[4], 0x01 | SYNCED);
     assert_eq!(log[HEADER_LEN + 1..HEADER_LEN + 1 + 256], noise()[..]);
-    assert_eq!(log[HEADER_LEN + 1 + 256 + 4], 0x01);
+    assert_eq!(log[HEADER_LEN + 1 + 256 + 4], 0x01 | SYNCED);
 }
 
 #[test]
@@ -104,7 +104,7 @@ fn an_empty_value_is_stored_as_it_is() {
     assert_eq!(get(&store, b"a"), Some(Vec::new()));
     let log = log_bytes(tmp.path());
     assert_eq!(log.len(), HEADER_LEN + 1);
-    assert_eq!(log[4], 0x01);
+    assert_eq!(log[4], 0x01 | SYNCED);
 }
 
 /// Each record carries its own flag, so a store reopened with another
@@ -132,10 +132,10 @@ fn a_store_reopened_with_another_setting_reads_both_kinds_of_record() {
     let plain = Store::open(tmp.path()).unwrap();
     let before = log_bytes(tmp.path());
     let a_len = HEADER_LEN + 1 + text().len();
-    assert_eq!(before[4], 0x01, "a, raw");
-    assert_eq!(before[a_len + 4], 0x01, "gone, raw");
+    assert_eq!(before[4], 0x01 | SYNCED, "a, raw");
+    assert_eq!(before[a_len + 4], 0x01 | SYNCED, "gone, raw");
     let batch_at = a_len + HEADER_LEN + 4 + 1;
-    assert_eq!(before[batch_at + 4], 0x03);
+    assert_eq!(before[batch_at + 4], 0x03 | SYNCED);
     assert_eq!(
         before[batch_at + 27 + 4],
         0x41 | COMPRESSED,
@@ -146,14 +146,22 @@ fn a_store_reopened_with_another_setting_reads_both_kinds_of_record() {
     let b_header = batch_at + 27;
     let b_len =
         u32::from_le_bytes(before[b_header + 7..b_header + 11].try_into().unwrap()) as usize;
-    assert_eq!(after[4], 0x01, "a copied raw");
-    assert_eq!(after[a_len + 4], 0x01 | COMPRESSED, "b copied compressed");
+    assert_eq!(after[4], 0x01 | SYNCED, "a copied raw");
+    assert_eq!(
+        after[a_len + 4],
+        0x01 | SYNCED | COMPRESSED,
+        "b copied compressed"
+    );
     assert_eq!(
         after[a_len + HEADER_LEN..a_len + HEADER_LEN + 1 + b_len],
         before[b_header + HEADER_LEN..b_header + HEADER_LEN + 1 + b_len],
         "b's stored bytes copied as they are"
     );
-    assert_eq!(after[a_len + HEADER_LEN + 1 + b_len + 4], 0x01, "c, raw");
+    assert_eq!(
+        after[a_len + HEADER_LEN + 1 + b_len + 4],
+        0x01 | SYNCED,
+        "c, raw"
+    );
     for k in [&b"a"[..], b"b"] {
         assert_eq!(get(&plain, k), Some(text()));
     }
