@@ -45,8 +45,8 @@ The log is a sequence of append-only segment files (see Segments). Each starts w
 
 A Set is `0x01`, a Delete `0x02`, a Batch `0x03`, and a Set or Delete inside a batch `0x41` or `0x42`; a compressed Set is `0x81`, or `0xc1` inside a batch. After the header checksum passes, the type byte is checked in this order:
 
-- Kind `0` is `ZeroType` corruption.
-- Any reserved bit is `Unsupported` (`UnknownType`): a newer tally wrote it, so it is never truncated or moved aside.
+- Any reserved bit is `Unsupported` (`UnknownType`): a newer tally wrote it, so it is never truncated or moved aside. Reserved bits are checked before kind, so a later format can give kind `0` a meaning under a reserved bit.
+- Kind `0` is `ZeroType` corruption. A zero-filled region still reads as this, since `0x00` has no reserved bit set.
 - A flag on a kind that can't have it, compressed on a Delete or a Batch, or inside a batch on a Batch, is `BadFlags` corruption: the checksum passed, so these are the bytes written, and no tally writes them.
 
 Version 3 of the format put `3` in the high nibble of every type byte. Those bits are reserved now, so a record of version 3 reads as `Unsupported`, never as a record of this version, though its segment's header refuses it first.

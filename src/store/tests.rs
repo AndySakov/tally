@@ -405,6 +405,23 @@ fn open_fails_on_an_unsupported_tail_record_and_leaves_it() {
     assert_eq!(log_bytes(tmp.path()), bytes);
 }
 
+#[test]
+fn a_tail_record_with_kind_zero_and_a_reserved_bit_is_unsupported_and_left() {
+    let mut bytes = set_a_hi_then(&DELETE_A);
+    bytes[22 + 4] = 0x10;
+    seal(&mut bytes[22..22 + HEADER_LEN], 22);
+    let tmp = store_with_log(&bytes);
+    assert!(matches!(
+        Store::open(tmp.path()),
+        Err(Error::Unsupported {
+            offset: 22,
+            reason: UnsupportedReason::UnknownType(0x10)
+        })
+    ));
+    assert_eq!(log_bytes(tmp.path()), bytes);
+    assert_eq!(torn_files(tmp.path()), []);
+}
+
 // repair
 
 fn side_file(dir: &Path, offset: u64) -> PathBuf {
