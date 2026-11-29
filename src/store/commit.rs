@@ -12,7 +12,7 @@ use super::{
 };
 use crate::fs::{Fs, LogFile};
 use crate::hint;
-use crate::index::{Entry, Index};
+use crate::index::{Entry, Tree};
 use crate::manifest;
 use crate::options::SyncMode;
 use crate::record::{
@@ -139,7 +139,7 @@ pub(super) fn each(err: Error, n: usize) -> Vec<Result<(), Error>> {
 /// Whether `op` writes anything, given the keys a group has already set
 /// (`true`) or deleted (`false`) in `live`, which it then updates: a
 /// delete of a key that isn't live writes nothing.
-fn takes_effect<'w>(index: &Index, op: &'w Op, live: &mut HashMap<&'w [u8], bool>) -> bool {
+fn takes_effect<'w>(index: &Tree, op: &'w Op, live: &mut HashMap<&'w [u8], bool>) -> bool {
     let key = op.key().as_bytes();
     let is_set = matches!(op, Op::Set { .. });
     let was_live = live
@@ -278,17 +278,20 @@ impl<F: Fs> Inner<F> {
         Ok(())
     }
 
-    /// After a failed fsync of `segment`: cuts it back to what was synced
-    /// and fsyncs that, so pages Linux marked clean can't read back after a
-    /// reopen, and poisons the store. Index entries past the cut then read
-    /// as `Poisoned`.
+    /// After a failed fsync of `segment`: poisons the store, then cuts it
+    /// back to what was synced, in memory and then on disk, and fsyncs
+    /// that, so pages Linux marked clean can't read back after a reopen.
+    /// Index entries past the cut then read as `Poisoned`: a read that
+    /// finds the segment's new end sees the store poisoned, a snapshot's
+    /// among them, and so does one that fails as the file is cut.
     fn failed_sync(&self, segment: &Segment<F::File>, err: io::Error) -> Error {
+        let err = self.poison(err);
         let synced = segment.synced();
+        segment.set_len_written(synced);
         let _ = segment
             .set_len(segment.base + synced)
             .and_then(|()| segment.sync());
-        segment.set_len_written(synced);
-        self.poison(err)
+        err
     }
 
     /// Adds an entry to the active segment's hint for each record of a
@@ -421,7 +424,7 @@ impl<F: Fs> Inner<F> {
     }
 
     pub(crate) fn delete(&self, key: Key) -> Result<(), Error> {
-        if !self.index.contains(key.as_bytes()) {
+        if self.entry(key.as_bytes()).is_none() {
             return Ok(());
         }
         self.submit(Write::One(Op::Delete { key }))
@@ -530,11 +533,13 @@ impl<F: Fs> Inner<F> {
             return (each(err, writes.len()), false);
         }
         let mut live = HashMap::new();
+        let tree = self.tree();
         let ops: Vec<&Op> = writes
             .iter()
             .flat_map(Write::ops)
-            .filter(|op| takes_effect(&self.index, op, &mut live))
+            .filter(|op| takes_effect(&tree, op, &mut live))
             .collect();
+        drop(tree);
         if ops.is_empty() {
             return (writes.iter().map(|_| Ok(())).collect(), false);
         }
@@ -544,26 +549,37 @@ impl<F: Fs> Inner<F> {
         };
         let segments = self.segments();
         let mut live = self.live.load(Ordering::Relaxed);
+        let mut tree = hold(&self.indexing);
         for (op, offset) in ops.into_iter().zip(offsets) {
-            self.indexed(&segments, op, offset, &mut live);
+            self.indexed(&mut tree, &segments, op, offset, &mut live);
         }
+        // All at once, so a snapshot holds all of a group or none of it.
+        self.publish(&tree);
+        drop(tree);
         self.live.store(live, Ordering::Relaxed);
         (writes.iter().map(|_| Ok(())).collect(), true)
     }
 
-    /// Updates the index, the dead bytes and `live`, the count of live
-    /// keys, for the record of `op`, now durable at `offset`. A Delete's key
-    /// must be live. Only the writer calls it.
-    fn indexed(&self, segments: &[Arc<Segment<F::File>>], op: &Op, offset: u64, live: &mut u64) {
+    /// Updates `tree`, the dead bytes and `live`, the count of live keys,
+    /// for the record of `op`, now durable at `offset`. A Delete's key must
+    /// be live. Only the writer calls it.
+    fn indexed(
+        &self,
+        tree: &mut Tree,
+        segments: &[Arc<Segment<F::File>>],
+        op: &Op,
+        offset: u64,
+        live: &mut u64,
+    ) {
         let died = |at: u64, len: u64| self.died(segments, at, len);
         let key = op.key().as_bytes();
         match op {
-            Op::Set { .. } => match self.index.insert(key, Entry::new(offset, op.fields())) {
+            Op::Set { .. } => match tree.insert(key, Entry::new(offset, op.fields())) {
                 Some(old) => died(old.offset, old.record_len()),
                 None => *live += 1,
             },
             Op::Delete { .. } => {
-                let old = self.index.remove(key).expect("deleted keys are live");
+                let old = tree.remove(key).expect("deleted keys are live");
                 died(old.offset, old.record_len());
                 died(offset, op.fields().record_len());
                 *live -= 1;

@@ -24,7 +24,7 @@ pub use batch::Batch;
 pub use error::{CorruptionReason, Error, Field, UnsupportedReason};
 pub use kv::{Key, MAX_KEY_LEN, MAX_VALUE_LEN, Value};
 pub use options::{AutoCompact, Compression, Options, SyncMode};
-pub use store::{Cut, Repaired, SideFile, Stalls, Store};
+pub use store::{Cut, Iter, Repaired, SideFile, Snapshot, Stalls, Store};
 
 /// The codec and the model, for the fuzz targets in `fuzz/`. Only built under cargo-fuzz.
 #[cfg(fuzzing)]

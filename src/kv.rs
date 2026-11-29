@@ -39,6 +39,12 @@ impl Key {
     }
 }
 
+impl AsRef<[u8]> for Key {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
 /// A validated value: at most `MAX_VALUE_LEN` bytes, possibly none.
 ///
 /// The field is private, so `Value::try_from` is the only way to build one:

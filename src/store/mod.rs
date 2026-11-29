@@ -4,15 +4,18 @@ use std::io::{self, ErrorKind};
 #[cfg(any(test, fuzzing))]
 use std::ops::Deref;
 use std::ops::Range;
+use std::ops::RangeBounds;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock, TryLockError as TryLock};
+use std::sync::{
+    Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, TryLockError as TryLock,
+};
 use std::thread;
 use std::time::Duration;
 
 use crate::fs::{Fs, LogFile, OsFs};
 use crate::hint;
-use crate::index::{Entry, Index};
+use crate::index::{Entry, Index, Tree};
 use crate::manifest;
 use crate::options::{AutoCompact, Compression, Options, SyncMode};
 use crate::record::{Fields, HEADER_LEN, Record, decode_header, decode_payload, decompress};
@@ -26,6 +29,7 @@ mod open;
 mod protect;
 mod repair;
 mod scan;
+mod snapshot;
 mod timer;
 
 use background::Background;
@@ -36,6 +40,7 @@ use commit::Queue;
 pub(crate) use commit::Write;
 use open::{Opened, load, open_segments};
 use scan::scan;
+pub use snapshot::{Iter, Snapshot};
 use timer::Timer;
 
 /// The one-file log of tally before segments, which this version refuses.
@@ -142,7 +147,14 @@ pub struct Inner<F: Fs> {
     auto_compact: Option<AutoCompact>,
     /// Set once an automatic compaction has failed, until the next open.
     auto_failed: AtomicBool,
-    index: Index,
+    /// The index as of the last group of writes or run of a compaction's
+    /// repoint, which reads and snapshots take. Its write lock is held
+    /// only to replace it.
+    index: RwLock<Tree>,
+    /// The index those change, which they publish to `index` once they
+    /// have: a group of writes all at once, and a repoint a run of leaves
+    /// at a time.
+    indexing: Mutex<Tree>,
     /// How many keys `index` holds, set by the holder of `writing` once a
     /// group's changes are all in it.
     live: AtomicU64,
@@ -186,7 +198,8 @@ pub struct Inner<F: Fs> {
     last_sync_nanos: AtomicU64,
     /// Set by a failed fsync, or a failed truncate after a failed write:
     /// from then on writes fail with `Poisoned` (DESIGN.md, Failed fsync).
-    poisoned: AtomicBool,
+    /// Shared with snapshots, whose entries past a cut read as `Poisoned`.
+    poisoned: Arc<AtomicBool>,
     /// Appends fsynced, for tests of group commit.
     #[cfg(test)]
     commits: AtomicU64,
@@ -370,6 +383,32 @@ fn load_indexed(file: &impl LogFile, entry: &Entry) -> Result<Record, Error> {
     decode_payload(header, &buf[HEADER_LEN..]).map_err(|err| err.at(entry.offset))
 }
 
+/// The key and value of the Set record `entry` points at, which must be
+/// one of `key`, decompressed if it was stored compressed.
+fn read_set(file: &impl LogFile, entry: &Entry, key: &[u8]) -> Result<(Key, Value), Error> {
+    match load_indexed(file, entry)? {
+        Record::Set {
+            key: stored_key,
+            value,
+            compressed,
+        } if stored_key.as_bytes() == key => {
+            if !compressed {
+                return Ok((stored_key, value));
+            }
+            let value = decompress(value.as_bytes()).map_err(|err| err.at(entry.offset))?;
+            Ok((stored_key, value))
+        }
+        Record::Set { .. } => Err(Error::Corruption {
+            offset: entry.offset,
+            reason: CorruptionReason::KeyMismatch,
+        }),
+        _ => Err(Error::Corruption {
+            offset: entry.offset,
+            reason: CorruptionReason::NotASet,
+        }),
+    }
+}
+
 fn load_record(file: &impl LogFile, offset: u64) -> Result<Record, Error> {
     let mut header_bytes = [0u8; HEADER_LEN];
     file.read_exact_at(&mut header_bytes, offset)?;
@@ -478,6 +517,25 @@ impl<F: Fs> Store<F> {
     /// reads, so it runs alongside writes and compaction.
     pub fn get(&self, key: &Key) -> Result<Option<Value>, Error> {
         self.inner.get(key)
+    }
+
+    /// The store as it is now, to read from later: see [`Snapshot`]. O(1),
+    /// and takes no lock a write or compaction waits on for longer than it
+    /// takes to clone two `Arc`s.
+    pub fn snapshot(&self) -> Snapshot<F> {
+        self.inner.snapshot()
+    }
+
+    /// The live keys within `range` and their values, in byte order of the
+    /// keys, from either end, as of now: a [`Snapshot`]'s
+    /// [`range`](Snapshot::range). A bound need not be a valid key.
+    pub fn range<K: AsRef<[u8]>, R: RangeBounds<K>>(&self, range: R) -> Iter<F> {
+        self.inner.range(range)
+    }
+
+    /// Every live key and its value, in byte order of the keys, as of now.
+    pub fn iter(&self) -> Iter<F> {
+        self.inner.snapshot().iter()
     }
 
     /// Appends a Set record, fsyncs, then points the index at it.
@@ -636,7 +694,8 @@ impl<F: Fs> Inner<F> {
         let unprotected = protect::check_parities(&fs, dir, &segments)?;
         let spill_at = hint::spill_at();
         let (index, active_hint) = load(&fs, dir, &mut segments, spill_at)?;
-        let live = AtomicU64::new(index.len() as u64);
+        let index = index.finish();
+        let live = AtomicU64::new(index.len());
         if !listed {
             let bases: Vec<u64> = segments.iter().map(|s| s.base).collect();
             manifest::write(&fs, dir, &bases)?;
@@ -649,7 +708,8 @@ impl<F: Fs> Inner<F> {
             segment_bytes: options.segment_bytes,
             auto_compact: options.auto_compact,
             auto_failed: AtomicBool::new(false),
-            index,
+            index: RwLock::new(index.clone()),
+            indexing: Mutex::new(index),
             live,
             writing: Mutex::new(None),
             active_hint: Mutex::new(active_hint),
@@ -669,7 +729,7 @@ impl<F: Fs> Inner<F> {
             committed: Condvar::new(),
             arrived: Condvar::new(),
             last_sync_nanos: AtomicU64::new(0),
-            poisoned: AtomicBool::new(false),
+            poisoned: Arc::new(AtomicBool::new(false)),
             #[cfg(test)]
             commits: AtomicU64::new(0),
             #[cfg(test)]
@@ -725,7 +785,8 @@ impl<F: Fs> Inner<F> {
     fn count_dead(&self, _: &Writing) {
         let segments = self.segments();
         let mut live = vec![0u64; segments.len()];
-        self.index.for_each(|entry| {
+        let tree = self.tree().clone();
+        tree.for_each(|_, entry| {
             live[segment_of(&segments, entry.offset)] += entry.record_len();
         });
         for (segment, live) in segments.iter().zip(live) {
@@ -778,34 +839,38 @@ impl<F: Fs> Inner<F> {
         err
     }
 
+    /// The index as last published.
+    fn tree(&self) -> RwLockReadGuard<'_, Tree> {
+        self.index.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Where `key`'s latest Set record is, if it is live.
+    pub(crate) fn entry(&self, key: &[u8]) -> Option<Entry> {
+        self.tree().get(key)
+    }
+
+    /// Makes `tree` the index reads and snapshots take.
+    fn publish(&self, tree: &Tree) {
+        *self.index.write().unwrap_or_else(PoisonError::into_inner) = tree.clone();
+    }
+
     pub(crate) fn get(&self, key: &Key) -> Result<Option<Value>, Error> {
-        let Some(entry) = self.index.get(key.as_bytes()) else {
+        let Some(entry) = self.entry(key.as_bytes()) else {
             return Ok(None);
         };
         let Some((entry, segment)) = self.locate(key.as_bytes(), entry)? else {
             return Ok(None);
         };
-        match load_indexed(&*segment, &entry)? {
-            Record::Set {
-                key: stored_key,
-                value,
-                compressed,
-            } if *key == stored_key => {
-                if !compressed {
-                    return Ok(Some(value));
-                }
-                let value = decompress(value.as_bytes()).map_err(|err| err.at(entry.offset))?;
-                Ok(Some(value))
-            }
-            Record::Set { .. } => Err(Error::Corruption {
-                offset: entry.offset,
-                reason: CorruptionReason::KeyMismatch,
-            }),
-            _ => Err(Error::Corruption {
-                offset: entry.offset,
-                reason: CorruptionReason::NotASet,
-            }),
-        }
+        read_set(&*segment, &entry, key.as_bytes())
+            .map(|(_, value)| Some(value))
+            .map_err(|err| snapshot::cut(&segment, &entry, &self.poisoned, err))
+    }
+
+    /// The segment holding the byte at `offset`, if one does. Clones only
+    /// that segment's `Arc`, not the list's.
+    fn holder(&self, offset: u64) -> Option<Arc<Segment<F::File>>> {
+        let segments = self.segments.read().unwrap_or_else(PoisonError::into_inner);
+        holding(&segments, offset).cloned()
     }
 
     /// The segment holding the record `entry`, read from the index for
@@ -816,11 +881,10 @@ impl<F: Fs> Inner<F> {
     /// synced.
     fn locate(&self, key: &[u8], mut entry: Entry) -> Result<Option<Located<F::File>>, Error> {
         loop {
-            let segments = self.segments();
-            if let Some(segment) = holding(&segments, entry.offset) {
-                return Ok(Some((entry, Arc::clone(segment))));
+            if let Some(segment) = self.holder(entry.offset) {
+                return Ok(Some((entry, segment)));
             }
-            let Some(moved) = self.index.get(key) else {
+            let Some(moved) = self.entry(key) else {
                 return Ok(None);
             };
             if moved == entry {
@@ -864,10 +928,11 @@ impl<F: Fs> Inner<F> {
                 return Err(mismatch(end));
             }
         }
-        let mut ours = Vec::with_capacity(self.index.len());
-        self.index.for_each(|entry| ours.push(*entry));
-        let mut theirs = Vec::with_capacity(scanned.len());
-        scanned.for_each(|entry| theirs.push(*entry));
+        let tree = self.tree().clone();
+        let mut ours = Vec::with_capacity(tree.len() as usize);
+        tree.for_each(|_, entry| ours.push(*entry));
+        let mut theirs = Vec::with_capacity(scanned.len() as usize);
+        scanned.for_each(|_, entry| theirs.push(*entry));
         drop(scanned);
         ours.sort_unstable_by_key(|e| e.offset);
         theirs.sort_unstable_by_key(|e| e.offset);
@@ -891,6 +956,8 @@ impl<F: Fs> Inner<F> {
 mod compression_tests;
 #[cfg(test)]
 mod parity_tests;
+#[cfg(test)]
+mod snapshot_tests;
 #[cfg(test)]
 mod sync_tests;
 #[cfg(test)]

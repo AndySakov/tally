@@ -10,7 +10,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::fs::{Fs, OsFs};
-use crate::index::{Entry, Index};
+use crate::index::{Entry, Index, Tree};
 use crate::manifest;
 use crate::options::{AutoCompact, Options};
 use crate::record::{
@@ -1089,29 +1089,19 @@ fn compact_leaves_the_log_its_hint_and_the_lock_file() {
     );
 }
 
-#[test]
-fn keys_sharing_a_hash_read_as_corruption_never_as_each_others_value() {
-    let tmp = tempfile::tempdir().unwrap();
-    let mut store = Store::open_in(OsFs, tmp.path(), Options::default()).unwrap();
-    Arc::get_mut(&mut store.inner).unwrap().index = Index::weak();
-    store.set(key(b"a"), value(b"1")).unwrap();
-    store.set(key(b"b"), value(b"2")).unwrap();
-
-    assert!(matches!(
-        store.get(&key(b"a")),
-        Err(Error::Corruption {
-            offset: 21,
-            reason: CorruptionReason::KeyMismatch
-        })
-    ));
-    assert_eq!(store.get(&key(b"b")).unwrap(), Some(value(b"2")));
-    assert_eq!(store.get(&key(b"cc")).unwrap(), None);
+/// Changes the index as a group of writes would, behind the log's back.
+fn change_index<F: Fs>(store: &Inner<F>, change: impl FnOnce(&mut Tree)) {
+    let mut tree = hold(&store.indexing);
+    change(&mut tree);
+    store.publish(&tree);
 }
 
 fn edit(store: &Store, key: &[u8], change: impl FnOnce(&mut Entry)) {
-    let mut entry = store.index.get(key).unwrap();
-    change(&mut entry);
-    store.index.insert(key, entry);
+    change_index(store, |tree| {
+        let mut entry = tree.get(key).unwrap();
+        change(&mut entry);
+        tree.insert(key, entry);
+    });
 }
 
 #[test]
@@ -1171,7 +1161,9 @@ fn verify_finds_an_index_that_disagrees_with_the_log() {
     let tmp = tempfile::tempdir().unwrap();
     compacted_a_and_b(tmp.path());
     let store = Store::open(tmp.path()).unwrap();
-    store.index.remove(b"b");
+    change_index(&store, |tree| {
+        tree.remove(b"b");
+    });
     assert!(matches!(
         store.verify(),
         Err(Error::Corruption {
@@ -1473,8 +1465,8 @@ fn cleaning_a_delete_with_every_older_segment_drops_it() {
 fn get_reads_each_key_from_its_own_segment() {
     let tmp = tempfile::tempdir().unwrap();
     let store = one_record_per_segment(tmp.path());
-    assert_eq!(store.index.get(b"b").unwrap().offset, 21);
-    assert_eq!(store.index.get(b"c").unwrap().offset, 62);
+    assert_eq!(store.entry(b"b").unwrap().offset, 21);
+    assert_eq!(store.entry(b"c").unwrap().offset, 62);
     write_log_at(tmp.path(), 19, b"X");
     assert!(matches!(
         store.get(&key(b"c")),
@@ -2894,7 +2886,7 @@ fn a_compaction_that_fails_after_writing_copies_leaves_no_trace() {
         log_bytes(tmp.path())[end as usize..],
         encoded_at(end, &[set_record(b"d", b"4")])
     );
-    assert_eq!(store.index.get(b"d").unwrap().offset, end);
+    assert_eq!(store.entry(b"d").unwrap().offset, end);
 }
 
 fn auto(dead_percent: u8, min_log_bytes: u64) -> Options {
@@ -3268,7 +3260,7 @@ fn compaction_that_drops_a_delete_fsyncs_after_each_removal() {
 }
 
 #[test]
-fn a_compaction_whose_hint_reads_back_damaged_points_keys_at_the_copy_by_its_records() {
+fn a_compaction_whose_hint_reads_back_damaged_points_keys_at_the_copy() {
     let fs = MemFs::new();
     let store = open_on(&fs, segmented(1));
     for k in [b"a", b"b", b"c", b"d"] {
@@ -3307,7 +3299,7 @@ fn a_compaction_whose_hint_reads_back_damaged_points_keys_at_the_copy_by_its_rec
 }
 
 #[test]
-fn a_compaction_whose_hint_counts_other_copies_points_keys_at_the_copy_by_its_records() {
+fn a_compaction_whose_hint_counts_other_copies_points_keys_at_the_copy() {
     let fs = MemFs::new();
     let store = open_on(&fs, segmented(1));
     for k in [b"a", b"b", b"c"] {
@@ -3345,28 +3337,6 @@ fn a_compaction_whose_hint_counts_other_copies_points_keys_at_the_copy_by_its_re
         "every key on its copy"
     );
     store.verify().unwrap();
-}
-
-#[test]
-fn a_compaction_whose_hint_fails_and_whose_copy_reads_back_damaged_poisons_the_store() {
-    let fs = MemFs::new();
-    let store = open_on(&fs, segmented(1));
-    for k in [b"a", b"b", b"c"] {
-        store.set(key(k), value(b"1")).unwrap();
-    }
-    // The last copy's value.
-    fs.tamper(&Path::new("/db").join(compact_name(63)), |offset, bytes| {
-        if offset > 0 {
-            *bytes.last_mut().unwrap() ^= 1;
-        }
-    });
-    // The copy's header, the copy and the manifest; then its hint's fails.
-    fs.fail_one_sync_after(3);
-    let err = store.compact().unwrap_err();
-    fs.fail_syncs(false);
-    assert!(matches!(err, Error::Io(_)), "{err:?}");
-    let err = store.set(key(b"d"), value(b"1")).unwrap_err();
-    assert!(matches!(err, Error::Poisoned), "{err:?}");
 }
 
 #[test]
@@ -3805,13 +3775,44 @@ fn a_failed_fsync_of_a_compactions_copy_leaves_the_store_as_it_was() {
     assert_eq!(get_on(&store, b"a").as_deref(), Some(&b"2"[..]));
 }
 
+/// Keys in order to one past a full branch, as a big batch or a bulk load
+/// writes them, then a delete of the last: the store, and the one `open`
+/// replays it into, keep every other key. 4,096 is a power of both the
+/// node size under test and the real one.
+#[test]
+fn a_delete_after_a_load_in_key_order_past_a_full_branch_keeps_the_rest_and_reopens() {
+    let fs = MemFs::new();
+    let n = 4_097u32;
+    let k = |i: u32| key(&i.to_be_bytes());
+    let mut batch = Batch::new();
+    for i in 0..n {
+        batch.set(k(i), value(b"v"));
+    }
+    open_on(&fs, segmented(1 << 20)).write(batch).unwrap();
+    let store = open_on(&fs, segmented(1 << 20));
+    store.delete(k(n - 1)).unwrap();
+    assert_eq!(
+        get_on(&store, &(n - 2).to_be_bytes()).as_deref(),
+        Some(&b"v"[..])
+    );
+    drop(store);
+    let store = open_on(&fs, segmented(1 << 20));
+    assert_eq!(
+        get_on(&store, &(n - 2).to_be_bytes()).as_deref(),
+        Some(&b"v"[..])
+    );
+    assert_eq!(get_on(&store, &(n - 1).to_be_bytes()), None);
+    assert_eq!(store.len(), u64::from(n - 1));
+    store.verify().unwrap();
+}
+
 #[test]
 fn a_read_that_finds_its_segment_removed_follows_the_key_to_its_copy() {
     let tmp = tempfile::tempdir().unwrap();
     let store = Store::open_with(tmp.path(), segmented(1)).unwrap();
     put(&store, b"a", b"1");
     put(&store, b"b", b"2");
-    let before = store.index.get(b"a").unwrap();
+    let before = store.entry(b"a").unwrap();
     assert_eq!(before.offset, 0);
     store.compact().unwrap();
     assert_eq!(segment_bases(tmp.path()), [42]);

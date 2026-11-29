@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 use std::io;
+use std::ops::Bound;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -9,14 +10,13 @@ use std::sync::atomic::Ordering;
 #[cfg(test)]
 use super::Phase;
 use super::{
-    Compacting, Inner, Reserved, Segments, remove_if_present, remove_parity,
+    Compacting, Inner, Reserved, Segments, hold, remove_if_present, remove_parity,
     scan::{Scanned, scan_into},
     segment_of,
 };
 use crate::filter::Filter;
 use crate::fs::{Fs, LogFile};
 use crate::hint;
-use crate::index::Entry;
 use crate::manifest;
 use crate::options::AutoCompact;
 use crate::record::{Fields, IndexOp, Kind, Op, Place, encode_op, mark_synced, move_header};
@@ -31,8 +31,9 @@ struct Copied<L: LogFile> {
     hint: hint::Writer<L>,
     /// The bytes copied.
     written: u64,
-    /// Where each Set record copied was, in the order copied.
-    moved: Vec<u64>,
+    /// Where each Set record copied was, and where its copy is, in the
+    /// order copied, which is the order of where they were.
+    moved: Vec<(u64, u64)>,
     /// The bytes of the Delete records written after the copies, which are
     /// dead.
     carried: u64,
@@ -86,8 +87,34 @@ fn unreadable(hint::Invalid(why): hint::Invalid) -> Error {
     )))
 }
 
+/// Checks that `hint_file`, the durable hint of `output`, reads back whole
+/// and lists `copies` Set records, so a later `open` can trust it.
+fn check_hint<L: LogFile>(
+    output: &Segment<L>,
+    hint_file: &impl LogFile,
+    copies: usize,
+) -> Result<(), Error> {
+    let corrupt = || Error::Corruption {
+        offset: output.base,
+        reason: CorruptionReason::CompactionHint,
+    };
+    if !hint::checksum_matches(hint_file)? {
+        return Err(corrupt());
+    }
+    let trailer = hint::trailer(hint_file).map_err(unreadable)?;
+    if trailer.count != copies as u64 {
+        return Err(corrupt());
+    }
+    hint::read_entries(hint_file, trailer, |_, _, _| {}).map_err(unreadable)?;
+    Ok(())
+}
+
 /// How much `compact` buffers before each write.
 const COMPACT_BUFFER: usize = 1 << 20;
+
+/// The leaves a repoint looks at each time it holds the index, so a group
+/// of writes waits for no more than these.
+pub(super) const REPOINT_LEAVES: usize = 64;
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct SegmentSize {
@@ -304,12 +331,13 @@ impl<F: Fs> Inner<F> {
         self.between(Phase::Copied);
         // Written only now: nothing orders writes to two files, and a hint
         // must never reach the disk before the copies it lists.
-        let repointed = hint
+        let hinted = hint
             .finish(written)
             .and_then(|file| file.sync().map(|()| file))
             .map_err(Error::from)
-            .and_then(|file| self.repoint(&output, &file, &moved));
-        if let Err(err) = repointed {
+            .and_then(|file| check_hint(&output, &file, moved.len()));
+        self.repoint(&output, &moved, written - carried);
+        if let Err(err) = hinted {
             {
                 // The cleaned segments stay in use, so they are listed again.
                 let _writing = self.writer();
@@ -319,9 +347,6 @@ impl<F: Fs> Inner<F> {
                 }
             }
             let _ = remove_if_present(&self.fs, &hint_path);
-            if let Err(unread) = self.repoint_by_records(&output, written, &moved) {
-                self.poison(unread);
-            }
             self.count_dead(&self.writer());
             return Err(err);
         }
@@ -341,7 +366,10 @@ impl<F: Fs> Inner<F> {
     ) -> Result<bool, Error> {
         let segments = self.segments();
         let mut left_behind = 0usize;
-        self.index.for_each(|entry| {
+        // The index as published: a snapshot taken from now on reads the
+        // list without them.
+        let tree = self.tree().clone();
+        tree.for_each(|_, entry| {
             if chosen.contains(&segments[segment_of(&segments, entry.offset)].base) {
                 left_behind += 1;
             }
@@ -438,12 +466,24 @@ impl<F: Fs> Inner<F> {
         let hint_file = self.fs.open_or_create(hint_path)?;
         hint_file.set_len(0)?;
         let mut hint = hint::Writer::new(hint_file);
-        let mut moved = Vec::with_capacity(self.index.len());
+        let mut moved = Vec::new();
         let mut carry = BTreeSet::new();
         let mut carried_against = BTreeSet::new();
         let mut dropped_delete = false;
         let mut buffer = Vec::new();
         let mut written = 0u64;
+        // Where the index points into the chosen segments, in order: while
+        // it is unchanged, a record is live if it is here, which spares a
+        // lookup in a tree too big for the cache per record.
+        let walked = self.tree().clone();
+        let mut pointed = Vec::new();
+        walked.for_each(|_, entry| {
+            if chosen.contains(&segments[segment_of(segments, entry.offset)].base) {
+                pointed.push(entry.offset);
+            }
+        });
+        pointed.sort_unstable();
+        let mut next = 0;
         for input in segments.iter().filter(|s| chosen.contains(&s.base)) {
             let read = each_record(input, input.base, |read| {
                 #[cfg(test)]
@@ -453,12 +493,17 @@ impl<F: Fs> Inner<F> {
                 }
                 match read.op {
                     IndexOp::Set { key } => {
-                        if self
-                            .index
-                            .get(key)
-                            .is_some_and(|entry| entry.offset == read.offset)
-                        {
-                            moved.push(read.offset);
+                        while pointed.get(next).is_some_and(|&at| at < read.offset) {
+                            next += 1;
+                        }
+                        let live = if self.tree().same(&walked) {
+                            pointed.get(next) == Some(&read.offset)
+                        } else {
+                            self.entry(key)
+                                .is_some_and(|entry| entry.offset == read.offset)
+                        };
+                        if live {
+                            moved.push((read.offset, base + written + buffer.len() as u64));
                             let fields = Fields {
                                 place: Place::Top,
                                 ..read.header.fields()
@@ -475,7 +520,7 @@ impl<F: Fs> Inner<F> {
                         }
                     }
                     IndexOp::Delete { key } => {
-                        if !self.index.contains(key) {
+                        if self.entry(key).is_none() {
                             match self.kept_set_of(segments, chosen, input.base, key)? {
                                 Some(against) => {
                                     carry.insert(Key::try_from(*key).expect("a key"));
@@ -587,68 +632,33 @@ impl<F: Fs> Inner<F> {
         Ok(segment.sets.get_or_init(|| keys.build()))
     }
 
-    /// Points each key `copy_live` copied at its copy in `output`, as the
-    /// output's durable hint lists them, if the key still points at the old
-    /// record `moved` holds the offset of. A copy left unpointed is dead.
-    /// The Delete records after the copies change nothing. The hint is
-    /// checked whole first: a bad entry would point keys at other records.
-    fn repoint(
-        &self,
-        output: &Segment<F::File>,
-        hint_file: &F::File,
-        moved: &[u64],
-    ) -> Result<(), Error> {
-        let corrupt = || Error::Corruption {
-            offset: output.base,
-            reason: CorruptionReason::CompactionHint,
-        };
-        if !hint::checksum_matches(hint_file)? {
-            return Err(corrupt());
-        }
-        let trailer = hint::trailer(hint_file).map_err(unreadable)?;
-        if trailer.count != moved.len() as u64 {
-            return Err(corrupt());
-        }
-        let mut old = moved.iter();
-        hint::read_entries(hint_file, trailer, |fields, key, offset| {
-            if fields.kind != Kind::Set {
-                return;
+    /// Points each key `copy_live` copied at its copy in `output`, if it
+    /// still points at the record it was copied from: offsets are never
+    /// reused, so then no write has changed it since. Walks the index in
+    /// key order, `REPOINT_LEAVES` leaves at a time, publishing each run
+    /// before the next, so a leaf is copied once and a group of writes
+    /// waits for one run at most. A copy left unpointed is dead: `copied`
+    /// is the bytes of them all.
+    fn repoint(&self, output: &Segment<F::File>, moved: &[(u64, u64)], copied: u64) {
+        let mut pointed = 0;
+        let mut after: Option<Box<[u8]>> = None;
+        while !moved.is_empty() {
+            #[cfg(test)]
+            self.between(Phase::Repointing);
+            let mut tree = hold(&self.indexing);
+            let lower = after.as_deref().map_or(Bound::Unbounded, Bound::Excluded);
+            let (next, bytes) = tree.repoint(lower, REPOINT_LEAVES, moved);
+            if bytes > 0 {
+                self.publish(&tree);
             }
-            let Some(&from) = old.next() else {
-                return;
-            };
-            let entry = Entry::new(output.base + offset, fields);
-            if !self.index.replace(key, from, entry) {
-                output.add_dead(entry.record_len());
+            drop(tree);
+            pointed += bytes;
+            match next {
+                Some(key) => after = Some(key),
+                None => break,
             }
-        })
-        .map_err(unreadable)?;
-        Ok(())
-    }
-
-    /// Points the index at the copies in `output`, the first `written` bytes
-    /// of it, read from its records as a reopen without its hint would.
-    fn repoint_by_records(
-        &self,
-        output: &Segment<F::File>,
-        written: u64,
-        moved: &[u64],
-    ) -> Result<(), Error> {
-        let mut old = moved.iter();
-        scan_into(
-            output,
-            output.base,
-            output.base + written,
-            COMPACT_BUFFER,
-            &mut |key, entry| {
-                if let Some(entry) = entry
-                    && let Some(&from) = old.next()
-                {
-                    self.index.replace(key, from, entry);
-                }
-            },
-            &mut |_| Ok(()),
-        )
+        }
+        output.add_dead(copied - pointed);
     }
 
     /// Compacts if automatic compaction is on and due, cleaning the

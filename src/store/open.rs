@@ -14,16 +14,13 @@ use crate::fs::{Fs, LogFile};
 use crate::hint;
 use crate::index::{Entry, Index};
 use crate::manifest::{self, NEW_MANIFEST_NAME};
-use crate::record::{HEADER_LEN, Kind};
+use crate::record::Kind;
 use crate::segment::{
     FILE_HEADER_LEN, FileHeader, Segment, active_hint_name, check_file_header, hint_name, log_name,
     parse_active_hint_name, parse_compact_name, parse_hint_name, parse_log_name, parse_parity_name,
     parse_restore_name, start_file,
 };
 use crate::{CorruptionReason, Error, UnsupportedReason};
-
-/// The shortest record there can be: a one-byte key and no value.
-const SHORTEST_RECORD: u64 = HEADER_LEN as u64 + 1;
 
 /// Opens every segment in `dir`, in log order, after removing hints and
 /// parity whose segment is gone, copies a compaction or a restore left
@@ -188,16 +185,10 @@ fn try_load<F: Fs>(
     spill_at: usize,
 ) -> Result<Loaded<F::File>, Error> {
     let mut hints = Vec::with_capacity(segments.len());
-    // The largest hint's Set count, not their sum: a key overwritten in
-    // every segment is counted in each.
-    let mut count = 0u64;
     for segment in segments.iter() {
         let hint = match fs.open_existing(&dir.join(hint_name(segment.base))) {
             Ok(file) => match hint::trailer(&file) {
-                Ok(trailer) => {
-                    count = count.max(trailer.count.min(trailer.most_sets));
-                    Some((file, trailer))
-                }
+                Ok(trailer) => Some((file, trailer)),
                 Err(invalid) => return Ok(Loaded::BadHint(segment.base, invalid)),
             },
             Err(err) if err.kind() == ErrorKind::NotFound => None,
@@ -205,11 +196,7 @@ fn try_load<F: Fs>(
         };
         hints.push(hint);
     }
-    // The counts are unchecked until every entry is read: never reserve
-    // more than the log could hold.
-    let total: u64 = segments.iter().map(|s| s.len()).sum();
-    let capacity = usize::try_from(count.min(total / SHORTEST_RECORD)).unwrap_or(usize::MAX);
-    let mut index = Index::with_capacity(capacity);
+    let mut index = Index::new();
     let newest = segments.len() - 1;
     let mut active = None;
     for (i, (segment, hint)) in segments.iter_mut().zip(hints).enumerate() {

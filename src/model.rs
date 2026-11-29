@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use crate::fs::{Fs, LogFile};
 use crate::segment::parse_log_name;
 use crate::store::{Inner, Write};
-use crate::{AutoCompact, Batch, Compression, Error, Key, Options, Store, Value};
+use crate::{AutoCompact, Batch, Compression, Error, Key, Options, Snapshot, Store, Value};
 
 /// Keys a thread's operations reach. Few, so overwrites, deletes of live
 /// keys and deletes of missing keys all happen often.
@@ -33,7 +33,16 @@ pub enum Op {
     Group(Vec<Vec<Change>>),
     /// `Store::sync`, where `SyncMode::Every`'s thread would run it.
     Sync,
+    /// A snapshot, checked after every later step against the map as it
+    /// was, until a few newer ones replace it.
+    Snapshot,
+    /// The keys from the first to below the second, from the back if
+    /// `true`.
+    Range(u8, u8, bool),
 }
+
+/// The most snapshots a thread keeps checking.
+const SNAPSHOTS: usize = 3;
 
 /// Key `k % KEY_SPACE` of thread `t`.
 pub fn key(t: u8, k: u8) -> Key {
@@ -134,6 +143,24 @@ pub fn run<F: Fs>(
         );
         return 0;
     }
+    if let Op::Range(lo, hi, back) = op {
+        let (lo, hi) = (lo % KEY_SPACE, hi % KEY_SPACE);
+        let range = store.range(key(t, lo)..key(t, hi));
+        let got: Vec<_> = if *back {
+            range.rev().map(|item| read(t, item)).collect()
+        } else {
+            range.map(|item| read(t, item)).collect()
+        };
+        let mut expected: Vec<_> = state
+            .range(lo..hi.max(lo))
+            .map(|(k, v)| (*k, v.clone()))
+            .collect();
+        if *back {
+            expected.reverse();
+        }
+        assert_eq!(got, expected, "thread {t}, keys {lo} to {hi}");
+        return 0;
+    }
     write(store, t, op).unwrap();
     apply(state, &changes(op), compression)
 }
@@ -159,7 +186,7 @@ pub fn write<F: Fs>(store: &Inner<F>, t: u8, op: &Op) -> Result<(), Error> {
             );
             results.into_iter().collect()
         }
-        Op::Get(_) | Op::Reopen => unreachable!("not a write"),
+        Op::Get(_) | Op::Reopen | Op::Snapshot | Op::Range(..) => unreachable!("not a write"),
     }
 }
 
@@ -170,7 +197,61 @@ pub fn changes(op: &Op) -> Vec<Change> {
         Op::Delete(k) => vec![(*k, None)],
         Op::Batch(changes) => changes.clone(),
         Op::Group(writes) => writes.concat(),
-        Op::Get(_) | Op::Reopen | Op::Compact | Op::Sync => Vec::new(),
+        Op::Get(_) | Op::Reopen | Op::Compact | Op::Sync | Op::Snapshot | Op::Range(..) => {
+            Vec::new()
+        }
+    }
+}
+
+/// The key, which must be thread `t`'s, and value of an item a range
+/// read.
+fn read(t: u8, item: Result<(Key, Value), Error>) -> (u8, Vec<u8>) {
+    let (key, value) = item.unwrap();
+    let &[thread, k] = key.as_bytes() else {
+        panic!("{key:?} is no thread's");
+    };
+    assert_eq!(thread, t);
+    (k, value.as_bytes().to_vec())
+}
+
+/// Checks that `snapshot` holds what `state` held of thread `t`'s keys,
+/// read one by one, in order from the front, from the back, and from both
+/// ends at once.
+pub fn check_snapshot<F: Fs>(snapshot: &Snapshot<F>, t: u8, state: &State) {
+    for k in 0..KEY_SPACE {
+        let got = snapshot.get(&key(t, k)).unwrap();
+        assert_eq!(
+            got.as_ref().map(Value::as_bytes),
+            state.get(&k).map(Vec::as_slice),
+            "a snapshot of thread {t}, key {k}"
+        );
+    }
+    let expected: Vec<_> = state.iter().map(|(k, v)| (*k, v.clone())).collect();
+    let thread = || snapshot.range([t]..[t + 1]);
+    let front: Vec<_> = thread().map(|item| read(t, item)).collect();
+    assert_eq!(front, expected, "a snapshot of thread {t}, from the front");
+    let mut back: Vec<_> = thread().rev().map(|item| read(t, item)).collect();
+    back.reverse();
+    assert_eq!(back, expected, "a snapshot of thread {t}, from the back");
+    let mut both = thread();
+    let (mut front, mut back) = (Vec::new(), Vec::new());
+    while let Some(item) = both.next() {
+        front.push(read(t, item));
+        let Some(item) = both.next_back() else { break };
+        back.push(read(t, item));
+    }
+    assert!(both.next().is_none() && both.next_back().is_none());
+    back.reverse();
+    front.extend(back);
+    assert_eq!(front, expected, "a snapshot of thread {t}, from both ends");
+}
+
+/// Keeps a snapshot of `store` as `state` has it, the oldest dropped past
+/// `SNAPSHOTS`.
+fn take<F: Fs>(snapshots: &mut Vec<(Snapshot<F>, State)>, store: &Inner<F>, state: &State) {
+    snapshots.push((store.snapshot(), state.clone()));
+    if snapshots.len() > SNAPSHOTS {
+        snapshots.remove(0);
     }
 }
 
@@ -214,6 +295,7 @@ pub struct Model<F: Fs + Clone> {
     store: Option<Store<F>>,
     state: State,
     log_len: u64,
+    snapshots: Vec<(Snapshot<F>, State)>,
 }
 
 impl<F: Fs + Clone> Model<F> {
@@ -225,13 +307,18 @@ impl<F: Fs + Clone> Model<F> {
             options,
             state: State::new(),
             log_len: 0,
+            snapshots: Vec::new(),
         }
     }
 
-    /// Runs `op` and checks the log's length and the count of live keys.
+    /// Runs `op` and checks the log's length, the count of live keys and
+    /// every snapshot kept.
     pub fn step(&mut self, op: &Op) {
         if let Op::Reopen = op {
             self.reopen();
+        } else if let Op::Snapshot = op {
+            let store = self.store.as_ref().expect("open between steps");
+            take(&mut self.snapshots, store, &self.state);
         } else {
             let store = self.store.as_ref().expect("open between steps");
             let compression = self.options.compression;
@@ -249,6 +336,10 @@ impl<F: Fs + Clone> Model<F> {
             assert_eq!(on_disk, self.log_len);
         }
         assert_eq!(self.store().len(), self.state.len() as u64);
+        for (snapshot, state) in &self.snapshots {
+            check_snapshot(snapshot, 0, state);
+            assert_eq!(snapshot.len(), state.len() as u64);
+        }
     }
 
     /// Reopens the store and checks every key.
@@ -324,6 +415,8 @@ mod tests {
             1 => Just(Op::Compact),
             2 => changes(value).prop_map(Op::Batch),
             1 => prop::collection::vec(changes(value), 1..4).prop_map(Op::Group),
+            1 => Just(Op::Snapshot),
+            1 => (0..KEY_SPACE, 0..KEY_SPACE, any::<bool>()).prop_map(|(lo, hi, back)| Op::Range(lo, hi, back)),
         ]
     }
 
@@ -379,29 +472,45 @@ mod tests {
     fn threads_match(options: Options, ops: &[Vec<Op>]) {
         let tmp = tempfile::tempdir().unwrap();
         let store = Store::open_in_background(OsFs, tmp.path(), options).unwrap();
-        let states: Vec<State> = thread::scope(|scope| {
+        let ended: Vec<(State, Vec<(Snapshot, State)>)> = thread::scope(|scope| {
             let threads: Vec<_> = ops
                 .iter()
                 .enumerate()
                 .map(|(t, ops)| {
                     let store = &store;
                     scope.spawn(move || {
+                        let t = t as u8;
                         let mut state = State::new();
+                        let mut snapshots = Vec::new();
                         for op in ops {
-                            let op = if let Op::Reopen = op {
-                                &Op::Compact
-                            } else {
-                                op
-                            };
-                            run(store, t as u8, &mut state, op, options.compression);
+                            match op {
+                                Op::Snapshot => take(&mut snapshots, store, &state),
+                                Op::Reopen => {
+                                    run(store, t, &mut state, &Op::Compact, options.compression);
+                                }
+                                op => {
+                                    run(store, t, &mut state, op, options.compression);
+                                }
+                            }
+                            for (snapshot, state) in &snapshots {
+                                check_snapshot(snapshot, t, state);
+                            }
                         }
-                        state
+                        (state, snapshots)
                     })
                 })
                 .collect();
             threads.into_iter().map(|t| t.join().unwrap()).collect()
         });
-        let live = states.iter().map(State::len).sum::<usize>() as u64;
+        let states: Vec<&State> = ended.iter().map(|(state, _)| state).collect();
+        let snapshots = || {
+            ended.iter().enumerate().flat_map(|(t, (_, snapshots))| {
+                snapshots
+                    .iter()
+                    .map(move |(snapshot, state)| (t as u8, snapshot, state))
+            })
+        };
+        let live = states.iter().map(|state| state.len()).sum::<usize>() as u64;
         for (t, state) in states.iter().enumerate() {
             check(&store, t as u8, state);
         }
@@ -414,6 +523,10 @@ mod tests {
         }
         assert_eq!(store.len(), live);
         store.verify().unwrap();
+        store.compact().unwrap();
+        for (t, snapshot, state) in snapshots() {
+            check_snapshot(snapshot, t, state);
+        }
     }
 
     /// The four-thread case an earlier model test shrank a failure to.
