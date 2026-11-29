@@ -3775,6 +3775,37 @@ fn a_failed_fsync_of_a_compactions_copy_leaves_the_store_as_it_was() {
     assert_eq!(get_on(&store, b"a").as_deref(), Some(&b"2"[..]));
 }
 
+/// Keys in order to one past a full branch, as a big batch or a bulk load
+/// writes them, then a delete of the last: the store, and the one `open`
+/// replays it into, keep every other key. 4,096 is a power of both the
+/// node size under test and the real one.
+#[test]
+fn a_delete_after_a_load_in_key_order_past_a_full_branch_keeps_the_rest_and_reopens() {
+    let fs = MemFs::new();
+    let n = 4_097u32;
+    let k = |i: u32| key(&i.to_be_bytes());
+    let mut batch = Batch::new();
+    for i in 0..n {
+        batch.set(k(i), value(b"v"));
+    }
+    open_on(&fs, segmented(1 << 20)).write(batch).unwrap();
+    let store = open_on(&fs, segmented(1 << 20));
+    store.delete(k(n - 1)).unwrap();
+    assert_eq!(
+        get_on(&store, &(n - 2).to_be_bytes()).as_deref(),
+        Some(&b"v"[..])
+    );
+    drop(store);
+    let store = open_on(&fs, segmented(1 << 20));
+    assert_eq!(
+        get_on(&store, &(n - 2).to_be_bytes()).as_deref(),
+        Some(&b"v"[..])
+    );
+    assert_eq!(get_on(&store, &(n - 1).to_be_bytes()), None);
+    assert_eq!(store.len(), u64::from(n - 1));
+    store.verify().unwrap();
+}
+
 #[test]
 fn a_read_that_finds_its_segment_removed_follows_the_key_to_its_copy() {
     let tmp = tempfile::tempdir().unwrap();

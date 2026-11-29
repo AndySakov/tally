@@ -114,7 +114,7 @@ const COMPACT_BUFFER: usize = 1 << 20;
 
 /// The leaves a repoint looks at each time it holds the index, so a group
 /// of writes waits for no more than these.
-const REPOINT_LEAVES: usize = 64;
+pub(super) const REPOINT_LEAVES: usize = 64;
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct SegmentSize {

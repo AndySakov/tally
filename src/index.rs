@@ -41,11 +41,18 @@ impl Entry {
     }
 }
 
-/// The most entries in a leaf, or children in a branch.
-const MAX: usize = 64;
+/// The most entries in a leaf, or children in a branch. Small under test,
+/// so tests of a few hundred keys reach the depths and full branches
+/// that at 64 take millions.
+#[cfg(not(test))]
+pub(crate) const MAX: usize = 64;
+#[cfg(test)]
+pub(crate) const MAX: usize = 8;
 /// A node with fewer after a removal is merged with a neighbour or takes
 /// some of its entries.
 const MIN: usize = MAX / 4;
+// A node of one child has no neighbour to its left in `rebalance`.
+const _: () = assert!(MIN >= 2);
 
 /// The keys of one node, in order.
 #[derive(Clone, Default)]
@@ -275,7 +282,8 @@ fn insert(node: &mut Arc<Node>, key: &[u8], entry: Entry) -> (Option<Entry>, Spl
             if children.len() <= MAX {
                 return (old, None);
             }
-            let at = split_at(i + 1);
+            // Never a branch of one child.
+            let at = split_at(i + 1).min(MAX - 1);
             let right_children = children.split_off(at);
             let mut right_keys = keys.split_off(at - 1);
             let up = right_keys.get(0).to_vec();
@@ -883,11 +891,23 @@ mod tests {
     }
 
     /// Keys from a small alphabet and of a few lengths, so they share
-    /// heads and prefixes.
+    /// heads and prefixes, and keys whose heads tie: one is the other's
+    /// first 8 bytes, or they differ only past them.
     fn key() -> impl Strategy<Value = Vec<u8>> {
         prop_oneof![
-            prop::collection::vec(0..4u8, 1..12),
-            (0..3000u32).prop_map(|i| format!("{i:05}").into_bytes()),
+            4 => prop::collection::vec(0..4u8, 1..12),
+            4 => (0..3000u32).prop_map(|i| format!("{i:05}").into_bytes()),
+            2 => (0..300u16).prop_map(|i| [&b"abcdefgh"[..], &i.to_be_bytes()].concat()),
+            1 => prop::sample::select(vec![
+                b"abcdefg".to_vec(),
+                b"abcdefgh".to_vec(),
+                b"abcdefgh\0".to_vec(),
+                vec![0],
+                vec![0, 0],
+                vec![0; 8],
+                vec![0; 9],
+                vec![255; 9],
+            ]),
         ]
     }
 
@@ -895,14 +915,30 @@ mod tests {
     enum Change {
         Insert(Vec<u8>, u64),
         Remove(Vec<u8>),
+        /// Keys `from` to `from + n` as 2 big-endian bytes, going up or
+        /// down, all set or all removed.
+        Run {
+            from: u16,
+            n: u16,
+            up: bool,
+            remove: bool,
+        },
         Snapshot,
+        /// A walk of the keys within two bounds, from the front or back as
+        /// each `bool` says, then from the front.
+        Range(Option<(Vec<u8>, bool)>, Option<(Vec<u8>, bool)>, Vec<bool>),
     }
 
     fn change() -> impl Strategy<Value = Change> {
+        let bound = || prop::option::of((key(), any::<bool>()));
         prop_oneof![
-            6 => (key(), any::<u64>()).prop_map(|(k, o)| Change::Insert(k, o)),
-            5 => key().prop_map(Change::Remove),
+            8 => (key(), any::<u64>()).prop_map(|(k, o)| Change::Insert(k, o)),
+            6 => key().prop_map(Change::Remove),
+            2 => (0..600u16, 1..400u16, any::<bool>(), any::<bool>())
+                .prop_map(|(from, n, up, remove)| Change::Run { from, n, up, remove }),
             1 => Just(Change::Snapshot),
+            2 => (bound(), bound(), prop::collection::vec(any::<bool>(), 0..60))
+                .prop_map(|(lower, upper, sides)| Change::Range(lower, upper, sides)),
         ]
     }
 
@@ -918,10 +954,45 @@ mod tests {
         bound.as_ref().map(Vec::as_slice)
     }
 
+    /// The keys within the bounds, a leaf at a time from whichever end
+    /// each of `sides` says, then from the front.
+    fn walk(
+        tree: &Tree,
+        mut lower: Bound<Vec<u8>>,
+        mut upper: Bound<Vec<u8>>,
+        sides: &[bool],
+    ) -> Vec<Vec<u8>> {
+        let (mut front, mut back) = (Vec::new(), Vec::new());
+        let mut buffer = Vec::new();
+        for from_front in sides.iter().copied().chain(std::iter::repeat(true)) {
+            buffer.clear();
+            if from_front {
+                tree.fill_front(as_ref(&lower), as_ref(&upper), &mut buffer);
+            } else {
+                tree.fill_back(as_ref(&lower), as_ref(&upper), &mut buffer);
+            }
+            let Some((last, _)) = buffer.last() else {
+                break;
+            };
+            let last = Bound::Excluded(last.to_vec());
+            let keys = buffer.iter().map(|(k, _)| k.to_vec());
+            if from_front {
+                front.extend(keys);
+                lower = last;
+            } else {
+                back.extend(keys);
+                upper = last;
+            }
+        }
+        back.reverse();
+        front.extend(back);
+        front
+    }
+
     proptest! {
         #[test]
-        fn a_tree_matches_a_map_and_its_old_versions_never_change(
-            changes in prop::collection::vec(change(), 1..3000),
+        fn a_tree_matches_a_map_after_every_change_and_its_old_versions_never_change(
+            changes in prop::collection::vec(change(), 1..600),
         ) {
             let mut tree = Tree::default();
             let mut model = BTreeMap::new();
@@ -932,16 +1003,67 @@ mod tests {
                         prop_assert_eq!(tree.insert(k, entry(*o)), model.insert(k.clone(), entry(*o)));
                     }
                     Change::Remove(k) => prop_assert_eq!(tree.remove(k), model.remove(k)),
+                    Change::Run { from, n, up, remove } => {
+                        for j in 0..*n {
+                            let i = if *up { from.wrapping_add(j) } else { from.wrapping_sub(j) };
+                            let k = i.to_be_bytes().to_vec();
+                            if *remove {
+                                prop_assert_eq!(tree.remove(&k), model.remove(&k));
+                            } else {
+                                let e = entry(i.into());
+                                prop_assert_eq!(tree.insert(&k, e), model.insert(k, e));
+                            }
+                        }
+                    }
                     Change::Snapshot => versions.push((tree.clone(), model.clone())),
+                    Change::Range(lower, upper, sides) => {
+                        let (lower, upper) = (bound(lower), bound(upper));
+                        let expected: Vec<Vec<u8>> = model
+                            .keys()
+                            .filter(|k| (as_ref(&lower), as_ref(&upper)).contains(k.as_slice()))
+                            .cloned()
+                            .collect();
+                        prop_assert_eq!(walk(&tree, lower, upper, sides), expected);
+                    }
                 }
-                for k in [b"0".as_slice(), b"00042", &[1, 2, 3]] {
-                    prop_assert_eq!(tree.get(k), model.get(k).copied());
-                }
+                check(&tree, &model);
             }
-            check(&tree, &model);
             for (tree, model) in &versions {
                 check(tree, model);
             }
+        }
+
+        #[test]
+        fn an_index_matches_a_map_after_every_window_on_any_threads(
+            base in prop::collection::vec((key(), any::<u64>()), 0..300),
+            changes in prop::collection::vec((key(), prop::option::of(any::<u64>())), 0..3000),
+            window in 1..1500usize,
+            threads in 1..6usize,
+            vary in any::<bool>(),
+        ) {
+            let mut model = BTreeMap::new();
+            let mut index = Index::new();
+            for (k, o) in &base {
+                prop_assert_eq!(index.insert(k, entry(*o)), model.insert(k.clone(), entry(*o)));
+            }
+            let changes: Vec<(&[u8], Option<Entry>)> =
+                changes.iter().map(|(k, o)| (k.as_slice(), o.map(entry))).collect();
+            for (n, window) in changes.chunks(window).enumerate() {
+                index.apply_in_order(if vary { 1 + n % threads } else { threads }, window);
+                for (k, change) in window {
+                    match change {
+                        Some(e) => model.insert(k.to_vec(), *e),
+                        None => model.remove(*k),
+                    };
+                }
+                let mut all = Vec::new();
+                index.for_each(|k, e| all.push((k.to_vec(), *e)));
+                let expected: Vec<(Vec<u8>, Entry)> =
+                    model.iter().map(|(k, e)| (k.clone(), *e)).collect();
+                prop_assert_eq!(all, expected);
+                prop_assert_eq!(index.len(), model.len() as u64);
+            }
+            check(&index.finish(), &model);
         }
 
         #[test]
@@ -990,6 +1112,36 @@ mod tests {
         match node {
             Node::Leaf { .. } => 1,
             Node::Branch { children, .. } => children.iter().map(|c| leaves(c)).sum(),
+        }
+    }
+
+    /// A full branch that takes a child at its end, as every load in key
+    /// order past `MAX` to a power does.
+    fn loaded(n: usize) -> (Tree, BTreeMap<Vec<u8>, Entry>) {
+        let mut tree = Tree::default();
+        let mut model = BTreeMap::new();
+        for i in 0..n as u32 {
+            tree.insert(&i.to_be_bytes(), entry(i.into()));
+            model.insert(i.to_be_bytes().to_vec(), entry(i.into()));
+        }
+        (tree, model)
+    }
+
+    #[test]
+    fn a_load_in_key_order_past_a_full_branch_leaves_no_branch_of_one_child() {
+        for n in [MAX * MAX + 1, MAX * MAX * MAX + 1] {
+            let (tree, model) = loaded(n);
+            check(&tree, &model);
+        }
+    }
+
+    #[test]
+    fn the_last_key_of_a_load_in_key_order_past_a_full_branch_can_be_removed() {
+        for n in [MAX * MAX + 1, MAX * MAX * MAX + 1] {
+            let (mut tree, mut model) = loaded(n);
+            let last = (n as u32 - 1).to_be_bytes();
+            assert_eq!(tree.remove(&last), model.remove(last.as_slice()));
+            check(&tree, &model);
         }
     }
 

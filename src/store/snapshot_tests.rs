@@ -239,7 +239,8 @@ fn a_write_between_runs_of_a_repoint_is_kept() {
     }
     store.compact().unwrap();
     let runs = runs.load(Ordering::Relaxed);
-    assert_eq!(runs, 20_000u64.div_ceil(64).div_ceil(64));
+    let leaves = 20_000usize.div_ceil(crate::index::MAX);
+    assert_eq!(runs, leaves.div_ceil(compact::REPOINT_LEAVES) as u64);
     for (i, k) in keys.iter().enumerate() {
         let want: Option<&[u8]> = match i as u64 {
             i if i < runs => Some(b"new"),
