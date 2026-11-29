@@ -287,6 +287,32 @@ fn a_synced_record_this_version_cannot_read_after_damage_keeps_the_damage_from_b
 }
 
 #[test]
+fn a_synced_header_whose_payload_fails_after_damage_is_a_torn_tail() {
+    let mut bytes = damage_then_a_set(true);
+    let last = bytes.len() - 1;
+    bytes[last] ^= 0x01;
+    let tmp = store_with_log(&bytes);
+    let store = Store::open(tmp.path()).unwrap();
+    assert_eq!(store.get(&key(b"a")).unwrap(), Some(value(b"hi")));
+    assert_eq!(store.get(&key(b"b")).unwrap(), None);
+    assert_eq!(log_bytes(tmp.path()), SET_A_HI);
+}
+
+#[test]
+fn a_record_with_a_reserved_bit_and_no_synced_after_damage_is_cut() {
+    let mut later = encoded_at(42, &[set_record(b"b", b"2")]);
+    later[4] = 0x35;
+    seal(&mut later[..HEADER_LEN], 42);
+    let mut bytes = set_a_hi_then(&DELETE_A);
+    bytes[22 + HEADER_LEN] ^= 0x01;
+    bytes.extend(later);
+    let tmp = store_with_log(&bytes);
+    let store = Store::open(tmp.path()).unwrap();
+    assert_eq!(store.get(&key(b"b")).unwrap(), None);
+    assert_eq!(log_bytes(tmp.path()), SET_A_HI);
+}
+
+#[test]
 fn a_valid_record_at_another_offset_fails_its_header_checksum() {
     let bytes = [&SET_A_HI[..], &SET_A_HI, &moved(&DELETE_A, 44)].concat();
     assert_open_fails_untouched(&bytes, 22, CorruptionReason::HeaderChecksum);
