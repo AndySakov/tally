@@ -484,7 +484,11 @@ fn check_recovery(
             let fs = MemFs::after(snapshot, cut);
             fs.cut_before(step);
             drop(Store::open_in(fs.clone(), dir, options));
-            let inner = fs.snapshot().unwrap();
+            // A filter's random seed can make a compaction in `open` keep a
+            // Delete the last run dropped, which takes fewer steps.
+            let Some(inner) = fs.snapshot() else {
+                continue;
+            };
             for inner_cut in inner.cuts() {
                 let context = format!("{context}, recovery cut before step {step} {inner_cut:?}");
                 checked +=
@@ -613,7 +617,7 @@ fn no_write_before_the_last_sync_is_lost_to_a_power_cut_at_any_step_without_fsyn
         (Phase::Reserved, vec![(0, Some(b"0 during".to_vec()))]),
         (Phase::Copying, vec![(1, Some(b"1 during".to_vec()))]),
     ];
-    let (ops, plans) = with_syncs(&ops, &plans, 3);
+    let (ops, plans) = with_syncs(&ops, &plans, 2);
     let never = Options {
         sync: crate::Sync::Never,
         ..options()

@@ -174,10 +174,10 @@ Each layer below was checked by breaking the code on purpose and watching it fai
   one. Every way the disk could be left is checked: any prefix of each file's unsynced writes, the next one torn,
   zeroed or landing its end without its start, one file's writes landing while another's don't, and any of the directory changes since the last directory sync, in any order that keeps each name's
   changes in order. `open` must then return every acknowledged write, and recovery is itself cut at every step.
-  The workload runs again with values compressed, and again with `Sync::Never`, a `sync` every three operations
+  The workload runs again with values compressed, and again with `Sync::Never`, a `sync` every two operations
   and writes during a compaction that overwrite keys it cleans, on a disk that lands unsynced writes as any set of
   16-byte blocks: a cut may then keep any prefix of the writes since the last sync, and `open` must never report
-  corruption, across 45.4 million disk states.
+  corruption, across 41.1 million disk states.
   The same is done for `repair`, moving damage aside and restoring it from parity, and every parity file a
   recovered store keeps must equal a fresh encode of its segment. When a compaction drops a Delete record, a single directory fsync after removing
   all of its cleaned segments, instead of one after each, fails it: a deleted key comes back.
