@@ -5,7 +5,7 @@ use std::ops::{Bound, RangeBounds};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use super::{Inner, Segments, holding, read_set};
+use super::{Inner, Segment, Segments, holding, read_set};
 use crate::fs::{Fs, OsFs};
 use crate::index::{Entry, Tree};
 use crate::{Error, Key, Value};
@@ -38,6 +38,20 @@ impl<F: Fs> Clone for Snapshot<F> {
             poisoned: Arc::clone(&self.poisoned),
         }
     }
+}
+
+/// `Poisoned` in place of `err`, from a read of `entry` in `segment`, if a
+/// failed sync has since cut the segment back to before it.
+pub(super) fn cut<L>(
+    segment: &Segment<L>,
+    entry: &Entry,
+    poisoned: &AtomicBool,
+    err: Error,
+) -> Error {
+    if poisoned.load(Ordering::Acquire) && !segment.holds(entry.offset) {
+        return Error::Poisoned;
+    }
+    err
 }
 
 /// `bound` with its key copied.
@@ -91,7 +105,8 @@ impl<F: Fs> Snapshot<F> {
 
     /// The Set record of `key` that `entry` points at. The snapshot holds
     /// every segment its index points into, so an entry no segment holds
-    /// lies past where a failed sync cut its segment back.
+    /// lies past where a failed sync cut its segment back, as does one
+    /// whose read fails because the cut landed while it read.
     fn read(&self, entry: &Entry, key: &[u8]) -> Result<(Key, Value), Error> {
         let Some(segment) = holding(&self.segments, entry.offset) else {
             if self.poisoned.load(Ordering::Acquire) {
@@ -99,7 +114,7 @@ impl<F: Fs> Snapshot<F> {
             }
             panic!("a snapshot's entry points outside its segments");
         };
-        read_set(&**segment, entry, key)
+        read_set(&**segment, entry, key).map_err(|err| cut(segment, entry, &self.poisoned, err))
     }
 }
 

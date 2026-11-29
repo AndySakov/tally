@@ -861,7 +861,9 @@ impl<F: Fs> Inner<F> {
         let Some((entry, segment)) = self.locate(key.as_bytes(), entry)? else {
             return Ok(None);
         };
-        read_set(&*segment, &entry, key.as_bytes()).map(|(_, value)| Some(value))
+        read_set(&*segment, &entry, key.as_bytes())
+            .map(|(_, value)| Some(value))
+            .map_err(|err| snapshot::cut(&segment, &entry, &self.poisoned, err))
     }
 
     /// The segment holding the byte at `offset`, if one does. Clones only

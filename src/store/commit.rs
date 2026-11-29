@@ -279,17 +279,18 @@ impl<F: Fs> Inner<F> {
     }
 
     /// After a failed fsync of `segment`: poisons the store, then cuts it
-    /// back to what was synced and fsyncs that, so pages Linux marked clean
-    /// can't read back after a reopen. Index entries past the cut then read
-    /// as `Poisoned`: a read that finds the segment's new end sees the
-    /// store poisoned, a snapshot's among them.
+    /// back to what was synced, in memory and then on disk, and fsyncs
+    /// that, so pages Linux marked clean can't read back after a reopen.
+    /// Index entries past the cut then read as `Poisoned`: a read that
+    /// finds the segment's new end sees the store poisoned, a snapshot's
+    /// among them, and so does one that fails as the file is cut.
     fn failed_sync(&self, segment: &Segment<F::File>, err: io::Error) -> Error {
         let err = self.poison(err);
         let synced = segment.synced();
+        segment.set_len_written(synced);
         let _ = segment
             .set_len(segment.base + synced)
             .and_then(|()| segment.sync());
-        segment.set_len_written(synced);
         err
     }
 
