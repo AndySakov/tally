@@ -8,11 +8,8 @@ use std::path::Path;
 use libfuzzer_sys::fuzz_target;
 use tally::fuzz::{MemFs, Model, Op, options};
 
-fuzz_target!(|input: (bool, Vec<Op>)| {
-    let (auto, ops) = input;
-    let mut model = Model::new(MemFs::new(), Path::new("/db"), options(auto));
-    for op in &ops {
-        model.step(op);
-    }
-    model.finish();
+fuzz_target!(|input: (bool, u8, Vec<Op>)| {
+    let (auto, cap, ops) = input;
+    let cap = [0, 300, 16 << 20][usize::from(cap % 3)];
+    Model::run(MemFs::new(), Path::new("/db"), options(auto), cap, &ops);
 });

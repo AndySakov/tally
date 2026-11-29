@@ -73,6 +73,8 @@ pub(crate) enum Phase {
     Unlisted,
     /// The parity of the sealed segment at this base is about to be written.
     Protecting(u64),
+    /// A batch of `Store::retain_in` is judged and not yet committed.
+    Judged,
 }
 
 /// Poisons the store and wakes writers waiting for compaction if the

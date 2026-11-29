@@ -1,14 +1,17 @@
 //! Writes: group commit and appends (DESIGN.md, Group commit).
 
-use std::collections::{HashMap, VecDeque};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io;
+use std::ops::Bound;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use super::transaction::Reads;
 use super::{
-    Inner, Writing, active_hint_file, hint_not_written, hold, holding, push_entry,
-    remove_if_present,
+    Inner, Writing, active_hint_file, hint_not_written, hold, holding, push_entry, read_set,
+    remove_if_present, snapshot,
 };
 use crate::fs::{Fs, LogFile};
 use crate::hint;
@@ -16,7 +19,8 @@ use crate::index::{Entry, Tree};
 use crate::manifest;
 use crate::options::SyncMode;
 use crate::record::{
-    BATCH_PAYLOAD_LEN, Fields, Op, Place, encode_batch, encode_op, mark_synced, record_len,
+    BATCH_PAYLOAD_LEN, Fields, Op, Place, decompress, encode_batch, encode_op, mark_synced,
+    record_len,
 };
 use crate::segment::{Segment, active_hint_name, create, hint_name, log_name};
 use crate::{Batch, Compression, Error, Key, Value};
@@ -25,13 +29,70 @@ use crate::{Batch, Compression, Error, Key, Value};
 pub(crate) enum Write {
     One(Op),
     Batch(Vec<Op>),
+    /// A transaction's writes, kept only if nothing it read was written
+    /// since `start`.
+    Commit {
+        start: u64,
+        reads: Reads,
+        ops: Vec<Op>,
+    },
+    /// Deletes, each kept only if its key was not written since `start`.
+    Remove {
+        start: u64,
+        ops: Vec<Op>,
+    },
+    /// A delete of the least live key, or the greatest, chosen by the
+    /// leader.
+    Pop {
+        first: bool,
+    },
+}
+
+/// What a write did.
+#[derive(Debug)]
+pub(crate) enum Did {
+    Wrote,
+    Popped(Option<(Key, Value)>),
+}
+
+/// What a write did, and where the leader put it among every write.
+#[derive(Debug)]
+pub(crate) struct Done {
+    pub(crate) did: Did,
+    #[cfg(test)]
+    order: u64,
+}
+
+#[cfg(test)]
+impl Done {
+    /// Where the leader put it, in the order it took writes, which tests
+    /// replay in.
+    pub(crate) fn order(&self) -> u64 {
+        self.order
+    }
+}
+
+/// An op a group writes: a caller's, or one the leader made for a pop.
+enum Kept<'w> {
+    Borrowed(&'w Op),
+    Owned(Op),
+}
+
+impl Kept<'_> {
+    fn op(&self) -> &Op {
+        match self {
+            Kept::Borrowed(op) => op,
+            Kept::Owned(op) => op,
+        }
+    }
 }
 
 impl Write {
     fn ops(&self) -> &[Op] {
         match self {
             Write::One(op) => std::slice::from_ref(op),
-            Write::Batch(ops) => ops,
+            Write::Batch(ops) | Write::Commit { ops, .. } | Write::Remove { ops, .. } => ops,
+            Write::Pop { .. } => &[],
         }
     }
 
@@ -44,6 +105,12 @@ impl Write {
             Write::Batch(ops) => {
                 Write::Batch(ops.into_iter().map(|op| op.compress(compression)).collect())
             }
+            Write::Commit { start, reads, ops } => Write::Commit {
+                start,
+                reads,
+                ops: ops.into_iter().map(|op| op.compress(compression)).collect(),
+            },
+            write => write,
         }
     }
 
@@ -57,7 +124,7 @@ impl Write {
 pub(super) struct Queue {
     pub(super) waiting: VecDeque<(u64, Write)>,
     next: u64,
-    done: HashMap<u64, Result<(), Error>>,
+    done: HashMap<u64, Result<Done, Error>>,
     /// Whether a leader is writing a group now.
     leading: bool,
     /// How many writes the last group took.
@@ -80,11 +147,11 @@ const GROUP_MOST_BYTES: usize = 4 << 20;
 struct Leader<'a, F: Fs> {
     store: &'a Inner<F>,
     tickets: Vec<u64>,
-    results: Option<Vec<Result<(), Error>>>,
+    results: Option<Vec<Result<Done, Error>>>,
 }
 
 impl<F: Fs> Leader<'_, F> {
-    fn finish(mut self, results: Vec<Result<(), Error>>) {
+    fn finish(mut self, results: Vec<Result<Done, Error>>) {
         self.results = Some(results);
     }
 }
@@ -125,21 +192,28 @@ impl Queue {
 
 /// `err` for each of `n` writes. `Error` isn't `Clone`: the first write
 /// gets `err` itself, and the rest an `Io` error with its kind and message.
-pub(super) fn each(err: Error, n: usize) -> Vec<Result<(), Error>> {
-    let copy = |err: &Error| match err {
-        Error::Poisoned => Error::Poisoned,
-        Error::Io(io) => Error::Io(io::Error::new(io.kind(), io.to_string())),
-        other => Error::Io(io::Error::other(other.to_string())),
-    };
-    let mut results: Vec<Result<(), Error>> = (1..n).map(|_| Err(copy(&err))).collect();
+pub(super) fn each<T>(err: Error, n: usize) -> Vec<Result<T, Error>> {
+    let mut results: Vec<Result<T, Error>> = (1..n).map(|_| Err(copy(&err))).collect();
     results.insert(0, Err(err));
     results
 }
 
+fn copy(err: &Error) -> Error {
+    match err {
+        Error::Poisoned => Error::Poisoned,
+        Error::Conflict => Error::Conflict,
+        Error::Io(io) => Error::Io(io::Error::new(io.kind(), io.to_string())),
+        other => Error::Io(io::Error::other(other.to_string())),
+    }
+}
+
+/// The keys a group has set (`true`) or deleted (`false`) so far.
+type Group<'w> = BTreeMap<Cow<'w, [u8]>, bool>;
+
 /// Whether `op` writes anything, given the keys a group has already set
-/// (`true`) or deleted (`false`) in `live`, which it then updates: a
-/// delete of a key that isn't live writes nothing.
-fn takes_effect<'w>(index: &Tree, op: &'w Op, live: &mut HashMap<&'w [u8], bool>) -> bool {
+/// or deleted in `live`, which it then updates: a delete of a key that
+/// isn't live writes nothing.
+fn takes_effect<'w>(index: &Tree, op: &'w Op, live: &mut Group<'w>) -> bool {
     let key = op.key().as_bytes();
     let is_set = matches!(op, Op::Set { .. });
     let was_live = live
@@ -149,8 +223,17 @@ fn takes_effect<'w>(index: &Tree, op: &'w Op, live: &mut HashMap<&'w [u8], bool>
     if !is_set && !was_live {
         return false;
     }
-    live.insert(key, is_set);
+    live.insert(Cow::Borrowed(key), is_set);
     true
+}
+
+/// The ops of `ops` that write anything, added to `kept`.
+fn take<'w>(index: &Tree, ops: &'w [Op], live: &mut Group<'w>, kept: &mut Vec<Kept<'w>>) {
+    for op in ops {
+        if takes_effect(index, op, live) {
+            kept.push(Kept::Borrowed(op));
+        }
+    }
 }
 
 impl<F: Fs> Inner<F> {
@@ -414,6 +497,7 @@ impl<F: Fs> Inner<F> {
             compressed: false,
         };
         self.submit(Write::One(op).compress(self.compression))
+            .map(|_| ())
     }
 
     pub(crate) fn write(&self, batch: Batch) -> Result<(), Error> {
@@ -421,20 +505,21 @@ impl<F: Fs> Inner<F> {
             return Ok(());
         }
         self.submit(Write::Batch(batch.ops).compress(self.compression))
+            .map(|_| ())
     }
 
     pub(crate) fn delete(&self, key: Key) -> Result<(), Error> {
         if self.entry(key.as_bytes()).is_none() {
             return Ok(());
         }
-        self.submit(Write::One(Op::Delete { key }))
+        self.submit(Write::One(Op::Delete { key })).map(|_| ())
     }
 
     /// Queues `write` and waits until it is done. If no group is being
     /// written, this thread leads: it takes the oldest writes waiting,
     /// writes them with one append and one fsync, and wakes their threads,
     /// then leads again if its own write was not among them.
-    fn submit(&self, write: Write) -> Result<(), Error> {
+    pub(super) fn submit(&self, write: Write) -> Result<Done, Error> {
         self.writable()?;
         let mut queue = hold(&self.queue);
         let ticket = queue.next;
@@ -503,7 +588,7 @@ impl<F: Fs> Inner<F> {
     /// Writes `writes` as one group and returns each one's result, in order,
     /// then compacts if that is due.
     #[cfg(any(test, fuzzing))]
-    pub(crate) fn commit(&self, writes: &[Write]) -> Vec<Result<(), Error>> {
+    pub(crate) fn commit(&self, writes: &[Write]) -> Vec<Result<Done, Error>> {
         let mut out = None;
         self.commit_then(writes, |results| out = Some(results));
         out.expect("commit_then hands the results over")
@@ -515,7 +600,7 @@ impl<F: Fs> Inner<F> {
     /// due, or without one compacts here. The results go out first: the
     /// writes are durable, and neither a slow nor a failed compaction
     /// changes that.
-    fn commit_then(&self, writes: &[Write], done: impl FnOnce(Vec<Result<(), Error>>)) {
+    fn commit_then(&self, writes: &[Write], done: impl FnOnce(Vec<Result<Done, Error>>)) {
         self.throttle();
         let writing = self.writer();
         let (results, wrote) = self.write_group(&writing, writes);
@@ -528,36 +613,172 @@ impl<F: Fs> Inner<F> {
 
     /// Writes a group with one append and one fsync, then updates the index.
     /// Returns each write's result in order, and whether it wrote anything.
-    fn write_group(&self, writing: &Writing, writes: &[Write]) -> (Vec<Result<(), Error>>, bool) {
+    /// Decides what each write does in queue order, with the group's
+    /// earlier writes in view: a transaction any of them, or a commit since
+    /// it began, wrote what it read conflicts and writes nothing.
+    fn write_group(&self, writing: &Writing, writes: &[Write]) -> (Vec<Result<Done, Error>>, bool) {
         if let Err(err) = self.writable() {
             return (each(err, writes.len()), false);
         }
-        let mut live = HashMap::new();
-        let tree = self.tree();
-        let ops: Vec<&Op> = writes
-            .iter()
-            .flat_map(Write::ops)
-            .filter(|op| takes_effect(&tree, op, &mut live))
-            .collect();
-        drop(tree);
-        if ops.is_empty() {
-            return (writes.iter().map(|_| Ok(())).collect(), false);
+        let tree = self.tree().clone();
+        let mut live = Group::new();
+        let mut kept = Vec::new();
+        let mut results = Vec::with_capacity(writes.len());
+        let history = hold(&self.history);
+        for write in writes {
+            let did = match write {
+                Write::One(_) | Write::Batch(_) => {
+                    take(&tree, write.ops(), &mut live, &mut kept);
+                    Ok(Did::Wrote)
+                }
+                Write::Commit { start, reads, ops } => {
+                    if history.expired(*start) || reads.changed(&history, &live, *start) {
+                        Err(Error::Conflict)
+                    } else {
+                        take(&tree, ops, &mut live, &mut kept);
+                        Ok(Did::Wrote)
+                    }
+                }
+                Write::Remove { start, ops } => {
+                    if history.expired(*start) {
+                        Err(Error::Conflict)
+                    } else {
+                        for op in ops {
+                            if !history.touched(&live, op.key().as_bytes(), *start)
+                                && takes_effect(&tree, op, &mut live)
+                            {
+                                kept.push(Kept::Borrowed(op));
+                            }
+                        }
+                        Ok(Did::Wrote)
+                    }
+                }
+                Write::Pop { first } => self
+                    .pop_in_group(&tree, *first, &mut live, &mut kept)
+                    .map(Did::Popped),
+            };
+            results.push(did.map(|did| Done {
+                did,
+                #[cfg(test)]
+                order: self.order.fetch_add(1, Ordering::Relaxed),
+            }));
         }
+        drop(history);
+        #[cfg(test)]
+        if let Some(validated) = self.validated.get() {
+            validated();
+        }
+        if kept.is_empty() {
+            return (results, false);
+        }
+        let ops: Vec<&Op> = kept.iter().map(Kept::op).collect();
         let offsets = match self.append(writing, &ops) {
             Ok(offsets) => offsets,
-            Err(err) => return (each(err, writes.len()), false),
+            Err(err) => {
+                let mut errors = each(err, writes.len()).into_iter();
+                let results = results
+                    .into_iter()
+                    .map(|result| {
+                        let error = errors.next().expect("one for each write");
+                        result.and(error)
+                    })
+                    .collect();
+                return (results, false);
+            }
         };
+        let at = offsets[0];
+        let end = self.active().end();
         let segments = self.segments();
-        let mut live = self.live.load(Ordering::Relaxed);
+        let mut count = self.live.load(Ordering::Relaxed);
         let mut tree = hold(&self.indexing);
         for (op, offset) in ops.into_iter().zip(offsets) {
-            self.indexed(&mut tree, &segments, op, offset, &mut live);
+            self.indexed(&mut tree, &segments, op, offset, &mut count);
         }
-        // All at once, so a snapshot holds all of a group or none of it.
-        self.publish(&tree);
+        let mut history = hold(&self.history);
+        history.record(at, live.keys().map(|key| &**key));
+        // All at once, so a snapshot holds all of a group or none of it,
+        // and with the history held, so a transaction that begins now
+        // either is recorded or sees the group.
+        self.publish_group(&tree, end);
+        #[cfg(test)]
+        self.published_order
+            .store(self.order.load(Ordering::Relaxed), Ordering::Relaxed);
+        drop(history);
         drop(tree);
-        self.live.store(live, Ordering::Relaxed);
-        (writes.iter().map(|_| Ok(())).collect(), true)
+        self.live.store(count, Ordering::Relaxed);
+        (results, true)
+    }
+
+    /// The least live key, or the greatest, given what the group has set
+    /// and deleted so far, and its value; a delete of it joins the group.
+    fn pop_in_group<'w>(
+        &self,
+        tree: &Tree,
+        first: bool,
+        live: &mut Group<'w>,
+        kept: &mut Vec<Kept<'w>>,
+    ) -> Result<Option<(Key, Value)>, Error> {
+        let mut bound: Bound<Box<[u8]>> = Bound::Unbounded;
+        let in_tree = loop {
+            let found = if first {
+                tree.first_in(snapshot::as_ref(&bound), Bound::Unbounded)
+            } else {
+                tree.last_in(Bound::Unbounded, snapshot::as_ref(&bound))
+            };
+            match found {
+                Some((key, _)) if live.get(&*key) == Some(&false) => bound = Bound::Excluded(key),
+                found => break found,
+            }
+        };
+        let mut set = live.iter().filter(|(_, set)| **set).map(|(key, _)| key);
+        let in_group = if first { set.next() } else { set.next_back() };
+        let from_group = match (&in_tree, in_group) {
+            (_, None) => false,
+            (None, Some(_)) => true,
+            (Some((key, _)), Some(set)) => {
+                if first {
+                    **set <= **key
+                } else {
+                    **set >= **key
+                }
+            }
+        };
+        let (key, value) = if from_group {
+            let key: Box<[u8]> = Box::from(&**in_group.expect("from the group"));
+            let Some(Op::Set {
+                value, compressed, ..
+            }) = kept
+                .iter()
+                .rev()
+                .map(Kept::op)
+                .find(|op| op.key().as_bytes() == &*key)
+            else {
+                unreachable!("a key the group set has its Set");
+            };
+            let value = if *compressed {
+                decompress(value.as_bytes()).expect("the group compressed it")
+            } else {
+                Value::try_from(value.as_bytes()).expect("a value is a value")
+            };
+            (key, value)
+        } else {
+            let Some((key, entry)) = in_tree else {
+                return Ok(None);
+            };
+            let Some((entry, segment)) = self.locate(&key, entry)? else {
+                unreachable!("only the writer deletes, and this is it");
+            };
+            let (_, value) = read_set(&*segment, &entry, &key)
+                .map_err(|err| snapshot::cut(&segment, &entry, &self.poisoned, err))?;
+            (key, value)
+        };
+        let popped = Key::try_from(&*key).expect("a key is a key");
+        live.insert(Cow::Owned(key.into_vec()), false);
+        let delete = Op::Delete {
+            key: Key::try_from(popped.as_bytes()).expect("a key is a key"),
+        };
+        kept.push(Kept::Owned(delete));
+        Ok(Some((popped, value)))
     }
 
     /// Updates `tree`, the dead bytes and `live`, the count of live keys,

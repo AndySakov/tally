@@ -31,17 +31,20 @@ mod repair;
 mod scan;
 mod snapshot;
 mod timer;
+mod transaction;
 
 use background::Background;
 #[cfg(test)]
 pub(crate) use background::Phase;
 use commit::Queue;
 #[cfg(any(test, fuzzing))]
-pub(crate) use commit::Write;
+pub(crate) use commit::{Did, Write};
 use open::{Opened, load, open_segments};
 use scan::scan;
 pub use snapshot::{Iter, Snapshot};
 use timer::Timer;
+use transaction::History;
+pub use transaction::{ExtractIf, Transaction, TxIter};
 
 /// The one-file log of tally before segments, which this version refuses.
 pub(crate) const LOG_FILE_NAME: &str = "tally.log";
@@ -151,6 +154,14 @@ pub struct Inner<F: Fs> {
     /// repoint, which reads and snapshots take. Its write lock is held
     /// only to replace it.
     index: RwLock<Tree>,
+    /// The end of the last group of writes published to `index`, set
+    /// under its write lock: where a snapshot of it stands in the log.
+    published_end: AtomicU64,
+    /// What groups wrote while a transaction is live, for the leader to
+    /// check transactions against (DESIGN.md, Transactions). A leader
+    /// holds it while it publishes a group, and a transaction begins
+    /// under it.
+    history: Mutex<History>,
     /// The index those change, which they publish to `index` once they
     /// have: a group of writes all at once, and a repoint a run of leaves
     /// at a time.
@@ -211,6 +222,16 @@ pub struct Inner<F: Fs> {
     /// in the middle of one.
     #[cfg(test)]
     between: std::sync::OnceLock<Between<F>>,
+    /// Writes the leader has taken, in order, and as of the last group
+    /// published, for tests that replay what committed in order.
+    #[cfg(test)]
+    order: AtomicU64,
+    #[cfg(test)]
+    published_order: AtomicU64,
+    /// Called by a leader once it has decided what its group writes,
+    /// before it appends.
+    #[cfg(test)]
+    validated: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
 }
 
 /// Log offsets from `base` to `end` that a compaction's copies may take.
@@ -538,6 +559,67 @@ impl<F: Fs> Store<F> {
         self.inner.snapshot().iter()
     }
 
+    /// The least live key and its value, as of now, or `None` if none is.
+    pub fn first(&self) -> Result<Option<(Key, Value)>, Error> {
+        self.iter().next().transpose()
+    }
+
+    /// The greatest live key and its value, as of now, or `None` if none is.
+    pub fn last(&self) -> Result<Option<(Key, Value)>, Error> {
+        self.iter().next_back().transpose()
+    }
+
+    /// Begins a transaction: see [`Transaction`]. It reads from a snapshot
+    /// taken now, with its own writes over it, and commits them as one
+    /// group if nothing it read was written since (DESIGN.md,
+    /// Transactions). Transactions are serializable: each one that commits
+    /// behaves as if it ran alone at its place in the log, and that order
+    /// respects real time.
+    pub fn transaction(&self) -> Transaction<'_, F> {
+        self.inner.transaction()
+    }
+
+    /// Removes the least live key and returns it with its value, or `None`
+    /// if no key is live, writing nothing. The leader of the group it joins
+    /// chooses the key, with the group's earlier writes in view, so it
+    /// never conflicts: two pops never take the same key, and it is
+    /// linearizable at its group. Durable, and failing, as `delete` is.
+    pub fn pop_first(&self) -> Result<Option<(Key, Value)>, Error> {
+        self.inner.pop(true)
+    }
+
+    /// Removes the greatest live key and returns it with its value, as
+    /// [`pop_first`](Self::pop_first) does the least. It never conflicts,
+    /// and is linearizable at its group.
+    pub fn pop_last(&self) -> Result<Option<(Key, Value)>, Error> {
+        self.inner.pop(false)
+    }
+
+    /// Deletes every live key for which `keep` is false, as
+    /// [`retain_in`](Self::retain_in) does over the whole store.
+    pub fn retain(&self, keep: impl FnMut(&Key, &Value) -> bool) -> Result<(), Error> {
+        self.inner.retain_in::<&[u8], _>(.., keep)
+    }
+
+    /// Deletes each live key within `range` for which `keep` is false.
+    ///
+    /// Not atomic: it judges and deletes the keys in batches of 1,024, in
+    /// key order, each batch read from a snapshot of its own and committed
+    /// as one write, so a reader sees a batch's deletes all or none. A key
+    /// written after its batch's snapshot is left as that write left it,
+    /// neither judged again nor deleted, so every key it deletes held the
+    /// value `keep` judged. Keys added behind it are not judged. It never
+    /// returns `Conflict`. A key that fails to read stops it with that
+    /// error, as does a failed write; the batches before it stay deleted.
+    /// For all or nothing, use [`Transaction::retain_in`].
+    pub fn retain_in<K: AsRef<[u8]>, R: RangeBounds<K>>(
+        &self,
+        range: R,
+        keep: impl FnMut(&Key, &Value) -> bool,
+    ) -> Result<(), Error> {
+        self.inner.retain_in(range, keep)
+    }
+
     /// Appends a Set record, fsyncs, then points the index at it.
     ///
     /// Writes from several threads share an fsync (DESIGN.md, Group
@@ -696,6 +778,7 @@ impl<F: Fs> Inner<F> {
         let (index, active_hint) = load(&fs, dir, &mut segments, spill_at)?;
         let index = index.finish();
         let live = AtomicU64::new(index.len());
+        let end = segments.last().expect("there is always a segment").end();
         if !listed {
             let bases: Vec<u64> = segments.iter().map(|s| s.base).collect();
             manifest::write(&fs, dir, &bases)?;
@@ -709,6 +792,8 @@ impl<F: Fs> Inner<F> {
             auto_compact: options.auto_compact,
             auto_failed: AtomicBool::new(false),
             index: RwLock::new(index.clone()),
+            published_end: AtomicU64::new(end),
+            history: Mutex::new(History::new()),
             indexing: Mutex::new(index),
             live,
             writing: Mutex::new(None),
@@ -736,6 +821,12 @@ impl<F: Fs> Inner<F> {
             log_syncs: AtomicU64::new(0),
             #[cfg(test)]
             between: std::sync::OnceLock::new(),
+            #[cfg(test)]
+            order: AtomicU64::new(0),
+            #[cfg(test)]
+            published_order: AtomicU64::new(0),
+            #[cfg(test)]
+            validated: std::sync::OnceLock::new(),
         };
         if options.parity {
             let mut queue = hold(&store.unprotected);
@@ -854,6 +945,30 @@ impl<F: Fs> Inner<F> {
         *self.index.write().unwrap_or_else(PoisonError::into_inner) = tree.clone();
     }
 
+    /// `publish`, for a group of writes that ends at `end`.
+    fn publish_group(&self, tree: &Tree, end: u64) {
+        let mut index = self.index.write().unwrap_or_else(PoisonError::into_inner);
+        *index = tree.clone();
+        self.published_end.store(end, Ordering::Relaxed);
+    }
+
+    /// Sets how many bytes of history transactions keep before the oldest
+    /// expire, for tests that reach the cap.
+    #[cfg(any(test, fuzzing))]
+    pub(crate) fn set_history_cap(&self, cap: usize) {
+        hold(&self.history).set_cap(cap);
+    }
+
+    /// Calls `hook` in every leader once it has decided what its group
+    /// writes, before it appends.
+    #[cfg(test)]
+    pub(crate) fn on_validated(&self, hook: impl Fn() + Send + Sync + 'static) {
+        assert!(
+            self.validated.set(Box::new(hook)).is_ok(),
+            "one hook per store"
+        );
+    }
+
     pub(crate) fn get(&self, key: &Key) -> Result<Option<Value>, Error> {
         let Some(entry) = self.entry(key.as_bytes()) else {
             return Ok(None);
@@ -962,3 +1077,5 @@ mod snapshot_tests;
 mod sync_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod transaction_tests;

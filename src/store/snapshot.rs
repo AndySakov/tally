@@ -25,7 +25,7 @@ use crate::{Error, Key, Value};
 /// On the real file system it is `Send` and `Sync`, and cloning it is
 /// O(1).
 pub struct Snapshot<F: Fs = OsFs> {
-    tree: Tree,
+    pub(super) tree: Tree,
     segments: Segments<F::File>,
     poisoned: Arc<AtomicBool>,
 }
@@ -55,11 +55,11 @@ pub(super) fn cut<L>(
 }
 
 /// `bound` with its key copied.
-fn owned<K: AsRef<[u8]>>(bound: Bound<&K>) -> Bound<Box<[u8]>> {
+pub(super) fn owned<K: AsRef<[u8]>>(bound: Bound<&K>) -> Bound<Box<[u8]>> {
     bound.map(|key| Box::from(key.as_ref()))
 }
 
-fn as_ref(bound: &Bound<Box<[u8]>>) -> Bound<&[u8]> {
+pub(super) fn as_ref(bound: &Bound<Box<[u8]>>) -> Bound<&[u8]> {
     bound.as_ref().map(|key| &**key)
 }
 
@@ -87,6 +87,16 @@ impl<F: Fs> Snapshot<F> {
         self.iter_from(Bound::Unbounded, Bound::Unbounded)
     }
 
+    /// The least live key and its value, or `None` if none was live.
+    pub fn first(&self) -> Result<Option<(Key, Value)>, Error> {
+        self.iter().next().transpose()
+    }
+
+    /// The greatest live key and its value, or `None` if none was live.
+    pub fn last(&self) -> Result<Option<(Key, Value)>, Error> {
+        self.iter().next_back().transpose()
+    }
+
     /// How many keys were live.
     #[expect(clippy::len_without_is_empty)]
     pub fn len(&self) -> u64 {
@@ -107,7 +117,7 @@ impl<F: Fs> Snapshot<F> {
     /// every segment its index points into, so an entry no segment holds
     /// lies past where a failed sync cut its segment back, as does one
     /// whose read fails because the cut landed while it read.
-    fn read(&self, entry: &Entry, key: &[u8]) -> Result<(Key, Value), Error> {
+    pub(super) fn read(&self, entry: &Entry, key: &[u8]) -> Result<(Key, Value), Error> {
         let Some(segment) = holding(&self.segments, entry.offset) else {
             if self.poisoned.load(Ordering::Acquire) {
                 return Err(Error::Poisoned);
@@ -198,12 +208,18 @@ impl<F: Fs> Inner<F> {
     /// published while the lock is held, so the list holds every one this
     /// index points into.
     pub(crate) fn snapshot(&self) -> Snapshot<F> {
+        self.snapshot_at().0
+    }
+
+    /// `snapshot`, and the end of the last group of writes it holds.
+    pub(crate) fn snapshot_at(&self) -> (Snapshot<F>, u64) {
         let tree = self.tree();
-        Snapshot {
+        let snapshot = Snapshot {
             tree: tree.clone(),
             segments: self.segments(),
             poisoned: Arc::clone(&self.poisoned),
-        }
+        };
+        (snapshot, self.published_end.load(Ordering::Relaxed))
     }
 
     pub(crate) fn range<K: AsRef<[u8]>, R: RangeBounds<K>>(&self, range: R) -> Iter<F> {

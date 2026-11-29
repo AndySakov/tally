@@ -172,6 +172,11 @@ pub enum Error {
     /// the store is reopened, which reads what the disk does hold. Reads
     /// still work.
     Poisoned,
+    /// A transaction's commit wrote nothing: a write committed after it
+    /// began set or deleted a key it read, or one inside a range it read,
+    /// or it began so long ago that the record of what was written since
+    /// was dropped. Run it again from the start.
+    Conflict,
 }
 
 impl Display for Error {
@@ -194,6 +199,10 @@ impl Display for Error {
             Error::Poisoned => write!(
                 f,
                 "an earlier write could not be made durable; reopen the store to write again"
+            ),
+            Error::Conflict => write!(
+                f,
+                "a key this transaction read was written after it began; run it again"
             ),
             Error::SideFileExists(path) => write!(
                 f,
@@ -383,6 +392,10 @@ mod tests {
             Error::SideFileExists("/db/tally.log.corrupt-18".into()).to_string(),
             "/db/tally.log.corrupt-18 already holds bytes from an earlier repair; \
              move it aside and rerun repair"
+        );
+        assert_eq!(
+            Error::Conflict.to_string(),
+            "a key this transaction read was written after it began; run it again"
         );
     }
 
