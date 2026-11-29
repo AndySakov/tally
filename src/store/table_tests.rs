@@ -539,7 +539,7 @@ fn a_read_of_one_table_does_not_conflict_with_a_write_of_another() {
 }
 
 #[test]
-fn a_drop_of_a_table_a_transaction_read_conflicts_with_it() {
+fn a_drop_of_a_table_a_transaction_read_a_key_of_conflicts_with_it() {
     let fs = MemFs::new();
     let store = open_on(&fs);
     let a = store.table("a").unwrap();
@@ -549,7 +549,13 @@ fn a_drop_of_a_table_a_transaction_read_conflicts_with_it() {
     store.drop_table("a").unwrap();
     tx.set(key(b"out"), value(b"v"));
     assert!(matches!(tx.commit(), Err(Error::Conflict)));
+    assert_eq!(store.get(&key(b"out")).unwrap(), None);
+}
 
+#[test]
+fn a_drop_of_a_table_a_transaction_read_an_empty_range_of_conflicts_with_it() {
+    let fs = MemFs::new();
+    let store = open_on(&fs);
     let empty = store.table("empty").unwrap();
     let mut tx = store.transaction();
     assert!(keys(tx.table(&empty).range(&b"a"[..]..&b"z"[..])).is_empty());
