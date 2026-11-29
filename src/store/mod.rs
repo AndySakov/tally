@@ -533,10 +533,11 @@ impl<F: Fs> Store<F> {
     }
 }
 
-/// Stops the store's thread, after the compaction it is running if any, or
+/// Stops the store's thread and waits for it, after the compaction it is
+/// running stops or, once its copy has a segment's name, finishes, and
 /// partway through the parity it is writing, which the next `open` removes
-/// and writes again, and waits for it. Every write is durable before it
-/// returns, so this adds nothing to durability; it is so the lock is free
+/// and writes again (DESIGN.md, When it runs). Every write is durable before
+/// it returns, so this adds nothing to durability; it is so the lock is free
 /// once the store is.
 impl<F: Fs> Drop for Store<F> {
     fn drop(&mut self) {

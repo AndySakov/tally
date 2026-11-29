@@ -2,7 +2,7 @@
 //! segments, and the stalls that keep writes from outrunning compaction
 //! (DESIGN.md, When it runs).
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -24,6 +24,9 @@ pub(super) struct Background {
     caught_up: Condvar,
     /// Taken to join the thread when the store is dropped.
     thread: Mutex<Option<JoinHandle<()>>>,
+    /// Set when the store is dropped, for a running compaction or parity
+    /// encode to stop.
+    stopping: AtomicBool,
     slowed: AtomicU64,
     stopped: AtomicU64,
     stopped_nanos: AtomicU64,
@@ -38,10 +41,6 @@ impl Background {
     pub(super) fn protect(&self) {
         hold(&self.signal).protect = true;
         self.wake.notify_one();
-    }
-
-    fn stopping(&self) -> bool {
-        hold(&self.signal).stop
     }
 }
 
@@ -58,6 +57,11 @@ struct Signal {
 pub(crate) enum Phase {
     /// The offsets of the copies are reserved; nothing is copied yet.
     Reserved,
+    /// At each record read from the segments being cleaned, while the copy
+    /// is under its temporary name.
+    Copying,
+    /// The copy has the segment's name; it is not in the list yet.
+    Renamed,
     /// The copies are durable under the segment's name, and in the list.
     Copied,
     /// The index points at the copies; the cleaned segments are still there.
@@ -112,7 +116,7 @@ impl<F: Fs> Inner<F> {
                 )
             };
             if protect {
-                let more = self.protect_one(&|| background.stopping());
+                let more = self.protect_one(&|| self.stopping());
                 let mut signal = hold(&background.signal);
                 if signal.stop {
                     return;
@@ -132,12 +136,16 @@ impl<F: Fs> Inner<F> {
         }
     }
 
-    /// Stops the store's thread, after the compaction it is running if any,
-    /// or partway through the parity it is writing, and waits for it.
+    /// Stops the store's thread and waits for it. A compaction it is
+    /// running stops if its copy has not yet taken a segment's name, and
+    /// finishes otherwise. Parity it is writing stops within the MiB or
+    /// chunk at hand, leaving a file the next `open` removes and writes
+    /// again.
     pub(super) fn stop_background(&self) {
         let Some(background) = &self.background else {
             return;
         };
+        background.stopping.store(true, Ordering::Relaxed);
         hold(&background.signal).stop = true;
         background.wake.notify_one();
         if let Some(thread) = hold(&background.thread).take() {
@@ -221,6 +229,13 @@ impl<F: Fs> Inner<F> {
         );
     }
 
+    /// Whether the store is being dropped.
+    pub(super) fn stopping(&self) -> bool {
+        self.background
+            .as_ref()
+            .is_some_and(|background| background.stopping.load(Ordering::Relaxed))
+    }
+
     pub(super) fn stalls(&self) -> Stalls {
         let Some(background) = &self.background else {
             return Stalls::default();
@@ -262,6 +277,7 @@ impl<F: Fs> Inner<F> {
     #[cfg(test)]
     pub(crate) fn ask_to_stop(&self) {
         if let Some(background) = &self.background {
+            background.stopping.store(true, Ordering::Relaxed);
             hold(&background.signal).stop = true;
             background.wake.notify_one();
         }
