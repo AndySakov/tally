@@ -69,8 +69,17 @@ pub(crate) enum Did {
     Popped(Option<(Key, Value)>),
     /// The id of the table named.
     Created(u32),
-    /// The tree of the table dropped, if there was one.
-    Dropped(Option<Tree>),
+    /// The table dropped, if there was one.
+    Dropped(Option<Dropped>),
+}
+
+/// A table a group dropped.
+#[derive(Debug)]
+pub(crate) struct Dropped {
+    pub(crate) tree: Tree,
+    /// The recounts of dead bytes before the group published the drop.
+    /// A segment recounted since counts the tree's records already.
+    pub(crate) published: u64,
 }
 
 /// What a write did, and where the leader put it among every write.
@@ -877,9 +886,10 @@ impl<F: Fs> Inner<F> {
             self.indexed(&mut tables, &segments, op, offset, &mut count);
         }
         for &(id, result) in &group.dropped {
-            let tree = tables.remove(id);
+            let published = self.recounts.load(Ordering::Relaxed);
+            let dropped = tables.remove(id).map(|tree| Dropped { tree, published });
             if let Ok(done) = &mut results[result] {
-                done.did = Did::Dropped(tree);
+                done.did = Did::Dropped(dropped);
             }
         }
         let mut history = hold(&self.history);

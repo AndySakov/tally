@@ -8,7 +8,7 @@ use super::*;
 use crate::error::Field;
 use crate::mem_fs::MemFs;
 use crate::record::{Op, Place, Record, encode};
-use crate::segment::log_name;
+use crate::segment::{hint_name, log_name};
 
 fn key(bytes: &[u8]) -> Key {
     Key::try_from(bytes).unwrap()
@@ -285,6 +285,47 @@ fn a_drop_counts_its_tables_records_as_dead() {
     drop(store);
     let store = open_on(&fs);
     assert_eq!(store.dead() - dead, 10 * 23 + 25 + 21);
+}
+
+/// Drops a table "a" of ten keys, running `between` after the drop is
+/// published and before its records are counted dead. Returns the dead
+/// bytes before the drop.
+fn dropped_across(fs: &MemFs, between: impl FnOnce(&Store<MemFs>)) -> (Store<MemFs>, u64) {
+    let store = open_on(fs);
+    let a = store.table("a").unwrap();
+    for i in 0..10u8 {
+        a.set(key(&[b'k', b'0' + i]), value(b"v")).unwrap();
+    }
+    let dead = store.dead();
+    let Did::Dropped(Some(dropped)) = store.submit(Write::Drop { name: key(b"a") }).unwrap().did
+    else {
+        panic!("a drop drops");
+    };
+    between(&store);
+    store.count_dropped(&dropped);
+    (store, dead)
+}
+
+#[test]
+fn a_recount_between_a_drop_and_its_walk_counts_the_tables_records_once() {
+    let fs = MemFs::new();
+    let (store, dead) = dropped_across(&fs, |store| store.count_dead(&store.writer()));
+    assert_eq!(store.dead() - dead, 10 * 23 + 25 + 21);
+}
+
+#[test]
+fn a_segment_listed_again_between_a_drop_and_its_walk_is_dead_no_more_than_its_length() {
+    let fs = MemFs::new();
+    let (store, _) = dropped_across(&fs, |store| {
+        fs.fail_removes_after(0);
+        store.compact().unwrap_err();
+    });
+    let dead: Vec<(u64, u64)> = store
+        .segments()
+        .iter()
+        .map(|s| (s.len(), s.dead()))
+        .collect();
+    assert_eq!(dead, [(83 + 230 + 21, 83 + 230 + 21), (31, 0)]);
 }
 
 #[test]
@@ -616,7 +657,7 @@ fn a_group_sees_its_own_creates_and_drops_in_order() {
         .map(|result| match result {
             Ok(done) => match done.did {
                 Did::Created(id) => format!("created {id}"),
-                Did::Dropped(tree) => format!("dropped {:?}", tree.map(|t| t.len())),
+                Did::Dropped(tree) => format!("dropped {:?}", tree.map(|t| t.tree.len())),
                 Did::Wrote => "wrote".into(),
                 Did::Popped(_) => "popped".into(),
             },
@@ -749,7 +790,8 @@ fn a_table_0_key_that_starts_like_a_tables_id_stays_table_0s() {
     store.verify().unwrap();
 }
 
-fn catalog_set(id: &[u8]) -> Vec<u8> {
+/// A catalog's records: the next id, then each name and its id.
+fn catalog(next: u32, names: &[(&[u8], &[u8])]) -> Vec<u8> {
     let mut log = Vec::new();
     let set = |table, k: &[u8], v: &[u8]| Record::Set {
         table,
@@ -758,27 +800,36 @@ fn catalog_set(id: &[u8]) -> Vec<u8> {
         compressed: false,
     };
     encode(
-        &set(2, b"next_id", &4u32.to_le_bytes()),
+        &set(2, b"next_id", &next.to_le_bytes()),
         Place::Top,
         0,
         &mut log,
     );
-    let at = log.len() as u64;
-    encode(&set(1, b"a", id), Place::Top, at, &mut log);
+    for (name, id) in names {
+        let at = log.len() as u64;
+        encode(&set(1, name, id), Place::Top, at, &mut log);
+    }
     log
 }
 
 #[test]
 fn a_catalog_no_tally_writes_fails_open() {
-    for (id, offset) in [
-        (&3u32.to_le_bytes()[..], None),
-        (&[3, 0, 0][..], Some(31)),
-        (&2u32.to_le_bytes()[..], Some(31)),
-        (&4u32.to_le_bytes()[..], Some(31)),
+    let three = &3u32.to_le_bytes()[..];
+    for (next, catalogued, offset) in [
+        (4, vec![(&b"a"[..], three)], None),
+        (4, vec![(&b"a"[..], &[3, 0, 0][..])], Some(31)),
+        (4, vec![(&b"a"[..], &2u32.to_le_bytes()[..])], Some(31)),
+        (4, vec![(&b"a"[..], &4u32.to_le_bytes()[..])], Some(31)),
+        (
+            5,
+            vec![(&b"a"[..], three), (&b"b"[..], three)],
+            Some(31 + 25),
+        ),
+        (2, vec![], Some(0)),
     ] {
         let fs = MemFs::new();
         let mut file = crate::segment::file_header(0).to_vec();
-        file.extend_from_slice(&catalog_set(id));
+        file.extend_from_slice(&catalog(next, &catalogued));
         fs.create_dir(Path::new("/db")).unwrap();
         fs.put(&Path::new("/db").join(log_name(0)), &file);
         let opened = Store::open_in(fs.clone(), Path::new("/db"), options());
@@ -792,7 +843,7 @@ fn a_catalog_no_tally_writes_fails_open() {
                         reason: CorruptionReason::Catalog
                     }) if at == offset
                 ),
-                "{id:?}"
+                "{next} {catalogued:?}"
             ),
         }
     }
@@ -999,4 +1050,127 @@ fn a_carried_delete_is_of_its_own_table() {
         [0; 45]
     );
     store.verify().unwrap();
+}
+
+/// A store as main wrote it before tables: `a` = `hi`, then a batch of
+/// `b` = `x` and a delete of `a`, then `c` = `yy`, in segments of 40 bytes,
+/// so the first is sealed with a hint.
+const MAIN_SEGMENT_0: [u8; 107] = [
+    0x54, 0x4c, 0x59, 0x53, // "TLYS"
+    0x04, // version
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // base: 0
+    0x50, 0x3c, 0x48, 0x7c, // CRC32C of the 13 bytes before
+    0x17, 0x19, 0x2e, 0x26, // header checksum
+    0x09, // type: Set, synced
+    0x01, 0x00, 0x02, 0x00, 0x00, 0x00, // key_len 1, value_len 2
+    0x31, 0x8d, 0xe2, 0x77, 0x90, 0x61, 0xc1, 0x8f, // payload checksum
+    0x61, 0x68, 0x69, // "a", "hi"
+    0xdc, 0xbf, 0xc1, 0x46, // header checksum
+    0x0b, // type: Batch, synced
+    0x00, 0x00, 0x08, 0x00, 0x00, 0x00, // key_len 0, value_len 8
+    0x36, 0x56, 0x8a, 0x46, 0xf1, 0x75, 0xde, 0xf8, // payload checksum
+    0x29, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // 41 bytes of records in the batch
+    0xf9, 0x3a, 0xdb, 0xc2, // header checksum
+    0x41, // type: Set, in a batch
+    0x01, 0x00, 0x01, 0x00, 0x00, 0x00, // key_len 1, value_len 1
+    0xe4, 0x25, 0x26, 0x84, 0xd9, 0x9d, 0x2c, 0x76, // payload checksum
+    0x62, 0x78, // "b", "x"
+    0xfb, 0xfd, 0x0f, 0x59, // header checksum
+    0x42, // type: Delete, in a batch
+    0x01, 0x00, 0x00, 0x00, 0x00, 0x00, // key_len 1, value_len 0
+    0x3c, 0xfc, 0xcb, 0xb4, 0x45, 0x84, 0x2f, 0x8c, // payload checksum
+    0x61, // "a"
+];
+
+const MAIN_HINT_0: [u8; 60] = [
+    0x54, 0x4c, 0x59, 0x48, // "TLYH"
+    0x04, // version
+    0x01, 0x01, 0x00, 0x02, 0x00, 0x00, 0x00, 0x61, // Set, 1, 2, "a"
+    0x03, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, // Batch, 0, 8
+    0x41, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x62, // Set in a batch, 1, 1, "b"
+    0x42, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x61, // Delete in a batch, 1, 0, "a"
+    2, 0, 0, 0, 0, 0, 0, 0, // Set entries
+    90, 0, 0, 0, 0, 0, 0, 0, // log_len
+    0x0e, 0x15, 0xda, 0x30, 0xdf, 0x8a, 0xc2, 0x8e, // CRC64 of the bytes before
+];
+
+const MAIN_SEGMENT_90: [u8; 39] = [
+    0x54, 0x4c, 0x59, 0x53, // "TLYS"
+    0x04, // version
+    0x5a, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // base: 90
+    0x42, 0x00, 0x7d, 0x32, // CRC32C of the 13 bytes before
+    0xde, 0xb5, 0x3a, 0x5c, // header checksum
+    0x09, // type: Set, synced
+    0x01, 0x00, 0x02, 0x00, 0x00, 0x00, // key_len 1, value_len 2
+    0x6d, 0x21, 0x00, 0xef, 0xa5, 0x0e, 0x28, 0x5f, // payload checksum
+    0x63, 0x79, 0x79, // "c", "yy"
+];
+
+const MAIN_MANIFEST: [u8; 33] = [
+    0x54, 0x4c, 0x59, 0x4d, // "TLYM"
+    0x04, // version
+    2, 0, 0, 0, 0, 0, 0, 0, // count
+    0, 0, 0, 0, 0, 0, 0, 0, // base: 0
+    90, 0, 0, 0, 0, 0, 0, 0, // base: 90
+    0xa8, 0x35, 0x25, 0xcc, // CRC32C of the 29 bytes before
+];
+
+#[test]
+fn a_store_main_wrote_opens_through_its_hint_as_table_0s_keys() {
+    let fs = MemFs::new();
+    let dir = Path::new("/db");
+    fs.create_dir(dir).unwrap();
+    fs.put(&dir.join(log_name(0)), &MAIN_SEGMENT_0);
+    fs.put(&dir.join(hint_name(0)), &MAIN_HINT_0);
+    fs.put(&dir.join(log_name(90)), &MAIN_SEGMENT_90);
+    fs.put(&dir.join(crate::manifest::MANIFEST_NAME), &MAIN_MANIFEST);
+    let store = open_on(&fs);
+    // The sealed segment's header: its hint holds the rest.
+    assert_eq!(fs.bytes_read(&dir.join(log_name(0))), 17);
+    assert_eq!(keys(store.iter()), [b"b".to_vec(), b"c".to_vec()]);
+    assert_eq!(store.get(&key(b"b")).unwrap().unwrap().as_bytes(), b"x");
+    assert_eq!(store.get(&key(b"c")).unwrap().unwrap().as_bytes(), b"yy");
+    assert_eq!(store.len(), 2);
+    assert!(store.table_names().is_empty());
+    store.verify().unwrap();
+    assert_eq!(fs.read(&dir.join(log_name(0))).unwrap(), MAIN_SEGMENT_0);
+    assert_eq!(store.table("t").unwrap().id(), 3);
+}
+
+/// Table 0 writes of every kind, across segments, a compaction and a
+/// reopen. Returns the bytes of every segment file, in log order.
+fn table_0_workload(fs: &MemFs) -> Vec<u8> {
+    let options = Options {
+        segment_bytes: 64,
+        ..options()
+    };
+    let store = open_with(fs, options);
+    for i in 0..20u8 {
+        store.set(key(&[b'k', i]), value(&[i; 10])).unwrap();
+    }
+    for i in (0..20u8).step_by(3) {
+        store.delete(key(&[b'k', i])).unwrap();
+    }
+    let mut batch = Batch::new();
+    batch.set(key(b"b"), value(b"x"));
+    batch.delete(key(&[b'k', 1]));
+    store.write(batch).unwrap();
+    store.pop_first().unwrap();
+    store.compact().unwrap();
+    drop(store);
+    let store = open_with(fs, options);
+    store.set(key(b"after"), value(b"a reopen")).unwrap();
+    let dir = Path::new("/db");
+    store
+        .segments()
+        .iter()
+        .flat_map(|segment| fs.read(&dir.join(log_name(segment.base))).unwrap())
+        .collect()
+}
+
+#[test]
+fn table_0s_records_are_the_bytes_main_wrote() {
+    let log = table_0_workload(&MemFs::new());
+    // As main before tables wrote them.
+    assert_eq!((log.len(), crc32c::crc32c(&log)), (438, 1_191_555_183));
 }

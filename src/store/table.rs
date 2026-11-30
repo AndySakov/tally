@@ -2,11 +2,10 @@
 
 use std::ops::RangeBounds;
 
-use super::commit::{Did, Write};
+use super::commit::{Did, Dropped, Write};
 use super::transaction::{ExtractIf, Transaction, TxIter};
 use super::{Inner, Iter, Snapshot};
 use crate::fs::{Fs, OsFs};
-use crate::index::Tree;
 use crate::{Error, Key, Value};
 
 /// A named table of a store, from [`Store::table`](crate::Store::table):
@@ -237,17 +236,32 @@ impl<F: Fs> Inner<F> {
         let Did::Dropped(dropped) = self.submit(Write::Drop { name })?.did else {
             unreachable!("a drop drops");
         };
-        if let Some(tree) = dropped {
-            self.count_dropped(&tree);
+        if let Some(dropped) = dropped {
+            self.count_dropped(&dropped);
         }
         Ok(())
     }
 
-    /// Counts every record a dropped table's `tree` pointed at as dead,
-    /// then wakes compaction if that makes it due.
-    pub(crate) fn count_dropped(&self, tree: &Tree) {
+    /// Counts every record a dropped table's tree pointed at as dead, in
+    /// each segment no recount has counted it in since, then wakes
+    /// compaction if that makes it due. The walk takes no lock.
+    pub(crate) fn count_dropped(&self, dropped: &Dropped) {
         let segments = self.segments();
-        tree.for_each(|_, entry| self.died(&segments, entry.offset, entry.record_len()));
+        let mut dead = vec![0u64; segments.len()];
+        dropped.tree.for_each(|_, entry| {
+            let after = segments.partition_point(|s| s.base <= entry.offset);
+            if after > 0 && segments[after - 1].holds(entry.offset) {
+                dead[after - 1] += entry.record_len();
+            }
+        });
+        {
+            let _writing = self.writer();
+            for (segment, dead) in segments.iter().zip(dead) {
+                if segment.recounted() <= dropped.published {
+                    segment.add_dead(dead);
+                }
+            }
+        }
         self.after_group();
     }
 

@@ -422,9 +422,10 @@ impl<F: Fs> Inner<F> {
             if let Err(err) = removed {
                 // Still there, so listed again, for a later compaction.
                 let writing = self.writer();
+                let recount = self.recount(&writing);
                 let mut next = self.segments().to_vec();
                 for segment in segments.iter().filter(|s| chosen[i..].contains(&s.base)) {
-                    segment.set_dead(segment.len());
+                    segment.set_dead(segment.len(), recount);
                     next.push(Arc::clone(segment));
                 }
                 next.sort_by_key(|s| s.base);

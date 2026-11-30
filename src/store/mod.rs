@@ -175,6 +175,9 @@ pub struct Inner<F: Fs> {
     /// How many keys table 0 holds, set by the holder of `writing` once a
     /// group's changes are all in it.
     live: AtomicU64,
+    /// How many times the holder of `writing` has set segments' dead bytes
+    /// outright rather than added to them.
+    recounts: AtomicU64,
     /// Held by whoever appends to the log or changes its segments: the
     /// leader of a group of writes, a compaction for each change it makes
     /// to the list, or `verify`. Holds the offsets a running compaction has
@@ -878,6 +881,7 @@ impl<F: Fs> Inner<F> {
             committed: Condvar::new(),
             arrived: Condvar::new(),
             last_sync_nanos: AtomicU64::new(0),
+            recounts: AtomicU64::new(0),
             poisoned: Arc::new(AtomicBool::new(false)),
             #[cfg(test)]
             commits: AtomicU64::new(0),
@@ -937,7 +941,8 @@ impl<F: Fs> Inner<F> {
     }
 
     /// Sets each segment's dead bytes from the index: what no entry covers.
-    fn count_dead(&self, _: &Writing) {
+    fn count_dead(&self, writing: &Writing) {
+        let recount = self.recount(writing);
         let segments = self.segments();
         let mut live = vec![0u64; segments.len()];
         let tables = self.tables().clone();
@@ -945,8 +950,13 @@ impl<F: Fs> Inner<F> {
             live[segment_of(&segments, entry.offset)] += entry.record_len();
         });
         for (segment, live) in segments.iter().zip(live) {
-            segment.set_dead(segment.len() - live);
+            segment.set_dead(segment.len() - live, recount);
         }
+    }
+
+    /// The number of a new recount of dead bytes.
+    fn recount(&self, _: &Writing) -> u64 {
+        self.recounts.fetch_add(1, Ordering::Relaxed) + 1
     }
 
     fn writer(&self) -> Writing<'_> {
