@@ -77,12 +77,14 @@ pub enum Op {
     Use(u8),
     /// `Store::table` of a name, keeping the handle.
     CreateTable(u8),
+    /// Drops the name the number picks among those the thread holds a
+    /// handle to, or any of its names if it holds none.
     DropTable(u8),
     RenameTable(u8, u8),
     /// A batch across table 0 and the tables the thread holds handles to.
     TableBatch(Vec<(u8, Change)>),
-    /// Points a transaction's later reads and writes at a table, through
-    /// the thread's handle to it.
+    /// Points a transaction's later reads and writes at the table the
+    /// number picks among table 0 and those the thread holds a handle to.
     TxUse(u8, u8),
 }
 
@@ -94,6 +96,7 @@ pub enum Joined {
     Commit(u8),
     Pop(bool),
     Create(u8),
+    /// Picks the name to drop as [`Op::DropTable`] does.
     Drop(u8),
     Rename(u8, u8),
 }
@@ -849,7 +852,7 @@ impl<'s, F: Fs> Thread<'s, F> {
                 0 => 0,
                 n => self.open(n),
             },
-            Op::DropTable(n) => match n % TABLES {
+            Op::DropTable(n) => match self.held(&self.named, *n) {
                 0 => 0,
                 n => {
                     store.drop_table(name(t, n)).unwrap();
@@ -885,7 +888,7 @@ impl<'s, F: Fs> Thread<'s, F> {
             }
             Op::TableBatch(changes) => self.table_batch(state, changes),
             Op::TxUse(s, n) => {
-                let n = n % TABLES;
+                let n = self.tx_table(*n);
                 let handle = self.handles[n as usize];
                 if let Some(Slot { tx, on, .. }) = self.slots[slot(s)].as_mut() {
                     match (n, handle) {
@@ -901,17 +904,21 @@ impl<'s, F: Fs> Thread<'s, F> {
                 let start = self.history.begin();
                 let mut views = self.named.keys.clone();
                 views.insert(0, state.clone());
+                let on = match self.current {
+                    0 => None,
+                    n => self.handles[n as usize],
+                };
                 let tx = Tx {
                     start,
                     views,
                     writes: BTreeMap::new(),
                     reads: Reads::default(),
-                    on: 0,
+                    on: on.map_or(0, |table| table.id()),
                 };
                 self.slots[slot(s)] = Some(Slot {
                     real: store.transaction(),
                     tx,
-                    on: None,
+                    on,
                 });
                 0
             }
@@ -973,6 +980,30 @@ impl<'s, F: Fs> Thread<'s, F> {
                 bytes
             }
         }
+    }
+
+    /// The name `i` picks among those the thread holds a handle to that
+    /// `named` still gives that handle's table, or `i % TABLES` if none.
+    fn held(&self, named: &Named, i: u8) -> u8 {
+        let held: Vec<u8> = (1..TABLES)
+            .filter(|&n| match (self.handles[n as usize], named.ids.get(&n)) {
+                (Some(table), Some(&id)) => table.id() == id,
+                _ => false,
+            })
+            .collect();
+        match held.len() {
+            0 => i % TABLES,
+            len => held[i as usize % len],
+        }
+    }
+
+    /// The table `i` picks among table 0 and those the thread holds a
+    /// handle to.
+    fn tx_table(&self, i: u8) -> u8 {
+        let held: Vec<u8> = (0..TABLES)
+            .filter(|&n| n == 0 || self.handles[n as usize].is_some())
+            .collect();
+        held[i as usize % held.len()]
     }
 
     /// Opens the thread's name `n` through `Store::table`, which creates
@@ -1299,7 +1330,7 @@ impl<'s, F: Fs> Thread<'s, F> {
                     expected.push(Got::Created(id));
                 }
                 Joined::Drop(n) => {
-                    let n = n % TABLES;
+                    let n = self.held(&named, *n);
                     if n == 0 {
                         continue;
                     }
@@ -1804,9 +1835,45 @@ mod tests {
         ]
     }
 
-    fn op() -> impl Strategy<Value = Op> {
-        op_of(random)
+    /// A transaction on a named table that reads it, runs other
+    /// operations, writes a table, and commits after a drop: on its own,
+    /// or in a group with the commit. Random operations alone almost never
+    /// line these up.
+    fn drop_template(value: fn() -> BoxedStrategy<Vec<u8>>) -> impl Strategy<Value = Vec<Op>> {
+        let slot = 0..SLOTS as u8;
+        let key = 0..KEY_SPACE / 2;
+        (
+            (1..TABLES, slot, key.clone(), key),
+            prop::collection::vec(op_of(value), 0..6),
+            (any::<u8>(), value(), any::<u8>(), any::<bool>()),
+        )
+            .prop_map(|((n, s, k, j), middle, (table, v, dropped, grouped))| {
+                let mut ops = vec![Op::Use(n), Op::Begin(s), Op::TxGet(s, k)];
+                ops.extend(middle);
+                ops.extend([Op::TxUse(s, table), Op::TxSet(s, j, v)]);
+                ops.push(match grouped {
+                    true => Op::Mixed(vec![Joined::Drop(dropped), Joined::Commit(s)]),
+                    false => Op::DropTable(dropped),
+                });
+                ops.push(Op::Commit(s));
+                ops
+            })
     }
+
+    /// Up to `len` operations, each now and then a [`drop_template`].
+    fn ops_of(
+        value: fn() -> BoxedStrategy<Vec<u8>>,
+        len: std::ops::Range<usize>,
+    ) -> impl Strategy<Value = Vec<Op>> {
+        let one = prop_oneof![
+            TEMPLATE_ODDS => op_of(value).prop_map(|op| vec![op]),
+            1 => drop_template(value),
+        ];
+        prop::collection::vec(one, len).prop_map(|ops| ops.concat())
+    }
+
+    /// One element in this many of [`ops_of`] is a template plus one.
+    const TEMPLATE_ODDS: u32 = 99;
 
     const CAP: usize = 16 << 20;
 
@@ -1871,6 +1938,193 @@ mod tests {
         for ops in cases {
             let fs = crate::mem_fs::MemFs::new();
             Model::run(fs, Path::new("/db"), options(false), CAP, &ops);
+        }
+    }
+
+    /// Counts, in `cases` sequences of `strategy` from a fixed seed, those
+    /// where (A) a transaction reads a table, the table is dropped, and the
+    /// transaction then commits with writes, and those with (B) a group
+    /// that drops a table and then commits a transaction that wrote it.
+    /// It follows the model's rules for names, handles and picks without
+    /// running a store. A TxRetain, TxExtract or TxPop counts as a read
+    /// only, so a commit whose only writes come from them is missed.
+    fn drop_reach(strategy: impl Strategy<Value = Vec<Op>>, cases: u32) -> (u32, u32) {
+        use proptest::strategy::ValueTree;
+        use proptest::test_runner::{Config, RngAlgorithm, TestRng, TestRunner};
+
+        #[derive(Default)]
+        struct Tx {
+            on: u32,
+            read: BTreeSet<u32>,
+            wrote: bool,
+            wrote_in: BTreeSet<u32>,
+            read_dropped: bool,
+        }
+        #[derive(Default)]
+        struct Reach {
+            names: BTreeMap<u8, u32>,
+            next: u32,
+            handles: [Option<u32>; TABLES as usize],
+            current: u8,
+            slots: [Option<Tx>; SLOTS],
+            a: bool,
+            b: bool,
+        }
+        impl Reach {
+            fn open(&mut self, n: u8) {
+                let next = &mut self.next;
+                let id = *self.names.entry(n).or_insert_with(|| {
+                    *next += 1;
+                    *next - 1
+                });
+                self.handles[n as usize] = Some(id);
+            }
+            fn create(&mut self, n: u8) {
+                if !self.names.contains_key(&n) {
+                    self.names.insert(n, self.next);
+                    self.next += 1;
+                }
+            }
+            fn held(&self, i: u8) -> u8 {
+                let held: Vec<u8> = (1..TABLES)
+                    .filter(|&n| {
+                        self.handles[n as usize].is_some()
+                            && self.handles[n as usize] == self.names.get(&n).copied()
+                    })
+                    .collect();
+                match held.len() {
+                    0 => i % TABLES,
+                    len => held[i as usize % len],
+                }
+            }
+            fn drop_name(&mut self, i: u8) -> Option<u32> {
+                let id = match self.held(i) {
+                    0 => None,
+                    n => self.names.remove(&n),
+                }?;
+                for tx in self.slots.iter_mut().flatten() {
+                    tx.read_dropped |= tx.read.contains(&id);
+                }
+                Some(id)
+            }
+            fn rename(&mut self, n: u8, m: u8) {
+                let (n, m) = (n % TABLES, m % TABLES);
+                if n != 0
+                    && m != 0
+                    && n != m
+                    && !self.names.contains_key(&m)
+                    && let Some(id) = self.names.remove(&n)
+                {
+                    self.names.insert(m, id);
+                }
+            }
+            fn commit(&mut self, s: u8, group: &BTreeSet<u32>) {
+                if let Some(tx) = self.slots[s as usize % SLOTS].take() {
+                    self.a |= tx.read_dropped && tx.wrote;
+                    self.b |= tx.wrote_in.iter().any(|id| group.contains(id));
+                }
+            }
+            fn step(&mut self, op: &Op) {
+                let slot = |s: &u8| *s as usize % SLOTS;
+                match op {
+                    Op::Use(n) => {
+                        self.current = n % TABLES;
+                        if self.current != 0 {
+                            self.open(self.current);
+                        }
+                    }
+                    Op::CreateTable(n) if n % TABLES != 0 => self.open(n % TABLES),
+                    Op::DropTable(i) => {
+                        self.drop_name(*i);
+                    }
+                    Op::RenameTable(n, m) => self.rename(*n, *m),
+                    Op::Begin(s) => {
+                        let on = match self.current {
+                            0 => 0,
+                            n => self.handles[n as usize].unwrap(),
+                        };
+                        self.slots[slot(s)] = Some(Tx {
+                            on,
+                            ..Tx::default()
+                        });
+                    }
+                    Op::TxUse(s, i) => {
+                        let held: Vec<u8> = (0..TABLES)
+                            .filter(|&n| n == 0 || self.handles[n as usize].is_some())
+                            .collect();
+                        let n = held[*i as usize % held.len()];
+                        let on = match n {
+                            0 => 0,
+                            n => self.handles[n as usize].unwrap(),
+                        };
+                        if let Some(tx) = self.slots[slot(s)].as_mut() {
+                            tx.on = on;
+                        }
+                    }
+                    Op::TxGet(s, ..)
+                    | Op::TxRange(s, ..)
+                    | Op::TxRetain(s, ..)
+                    | Op::TxExtract(s, ..)
+                    | Op::TxPop(s, ..) => {
+                        if let Some(tx) = self.slots[slot(s)].as_mut() {
+                            tx.read.insert(tx.on);
+                        }
+                    }
+                    Op::TxSet(s, ..) | Op::TxDelete(s, ..) => {
+                        if let Some(tx) = self.slots[slot(s)].as_mut() {
+                            tx.wrote = true;
+                            tx.wrote_in.insert(tx.on);
+                        }
+                    }
+                    Op::Commit(s) => self.commit(*s, &BTreeSet::new()),
+                    Op::Abort(s) => self.slots[slot(s)] = None,
+                    Op::Reopen => {
+                        (self.handles, self.current) = Default::default();
+                        self.slots = Default::default();
+                    }
+                    Op::Mixed(joined) => {
+                        let mut group = BTreeSet::new();
+                        for joined in joined {
+                            match joined {
+                                Joined::Create(n) if n % TABLES != 0 => self.create(n % TABLES),
+                                Joined::Drop(i) => group.extend(self.drop_name(*i)),
+                                Joined::Rename(n, m) => self.rename(*n, *m),
+                                Joined::Commit(s) => self.commit(*s, &group),
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let seed = TestRng::from_seed(RngAlgorithm::ChaCha, &[7; 32]);
+        let mut runner = TestRunner::new_with_rng(Config::default(), seed);
+        let (mut a, mut b) = (0, 0);
+        for _ in 0..cases {
+            let ops = strategy.new_tree(&mut runner).unwrap().current();
+            let mut reach = Reach {
+                next: 3,
+                ..Reach::default()
+            };
+            for op in &ops {
+                reach.step(op);
+            }
+            a += u32::from(reach.a);
+            b += u32::from(reach.b);
+        }
+        (a, b)
+    }
+
+    /// Prints how often the model's sequences line up a drop with a
+    /// transaction: `cargo test --release model::tests::drop_reach -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn drop_reach_of_the_model_s_sequences() {
+        for len in [1..40, 1..60] {
+            let (a, b) = drop_reach(ops_of(random, len.clone()), 20_000);
+            println!("{len:?}: (A) {a}, (B) {b} of 20000");
         }
     }
 
@@ -2111,7 +2365,7 @@ mod tests {
         #![proptest_config(ProptestConfig::with_cases(cases()))]
 
         #[test]
-        fn the_store_matches_a_map(auto in any::<bool>(), ops in prop::collection::vec(op(), 1..40)) {
+        fn the_store_matches_a_map(auto in any::<bool>(), ops in ops_of(random, 1..40)) {
             matches_a_map(options(auto), &ops);
         }
 
@@ -2129,7 +2383,7 @@ mod tests {
         #[test]
         fn a_compressing_store_matches_a_map(
             auto in any::<bool>(),
-            ops in prop::collection::vec(op_of(compressible), 1..40),
+            ops in ops_of(compressible, 1..40),
         ) {
             matches_a_map(compressing(auto), &ops);
         }
@@ -2156,7 +2410,7 @@ mod tests {
         fn transactions_match_a_map_as_their_history_fills(
             auto in any::<bool>(),
             cap in prop_oneof![Just(0), Just(3 * HISTORY_ENTRY), Just(CAP)],
-            ops in prop::collection::vec(op(), 1..60),
+            ops in ops_of(random, 1..60),
         ) {
             let fs = crate::mem_fs::MemFs::new();
             Model::run(fs, Path::new("/db"), options(auto), cap, &ops);
