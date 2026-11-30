@@ -3477,6 +3477,36 @@ fn a_compaction_that_cannot_list_the_segments_it_keeps_poisons_the_store() {
     );
 }
 
+/// The compaction meets the entry before any recount could count bytes
+/// past the log as live in its last segment.
+#[test]
+fn a_compaction_that_meets_an_entry_past_the_log_fails_and_counts_no_bytes_past_it() {
+    let fs = MemFs::new();
+    let store = open_on(&fs, segmented(1));
+    for k in [b"a", b"b", b"c"] {
+        store.set(key(k), value(b"1")).unwrap();
+    }
+    change_index(&store, |tree| {
+        let mut entry = tree.get(b"a").unwrap().unwrap();
+        entry.offset = 1 << 40;
+        tree.insert(b"a", entry).unwrap();
+    });
+    fs.fail_one_sync_after(3);
+    let err = store.compact().unwrap_err();
+    fs.fail_syncs(false);
+    assert_eq!(format!("{:?}", Err::<(), _>(err)), mismatch_at(1 << 40));
+    let dead: Vec<(u64, u64)> = store
+        .segments()
+        .iter()
+        .map(|s| (s.len(), s.dead()))
+        .collect();
+    assert_eq!(dead, [(21, 0), (21, 0), (21, 0)]);
+    assert_eq!(
+        format!("{:?}", store.count_dead(&store.writer())),
+        mismatch_at(1 << 40)
+    );
+}
+
 #[test]
 fn a_compaction_whose_hint_fsync_fails_keeps_both_and_stays_writable() {
     let fs = MemFs::new();

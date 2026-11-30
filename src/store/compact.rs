@@ -366,11 +366,12 @@ impl<F: Fs> Inner<F> {
         listed: Option<Segments<F::File>>,
         dropped_delete: bool,
     ) -> Result<bool, Error> {
-        let segments = self.segments();
         // The index as published: a snapshot taken from now on reads the
         // list without them. Every live key in them is copied, unless an
-        // entry points at no record the copy read.
+        // entry points at no record the copy read. The list is taken after
+        // it, so it holds every segment the index points into.
         let tables = self.tables().clone();
+        let segments = self.segments();
         tables.for_each(|_, _, entry| {
             if chosen.contains(&segments[segment_of(&segments, entry)?].base) {
                 return Err(Error::Corruption {
@@ -481,10 +482,13 @@ impl<F: Fs> Inner<F> {
         // Where the index points into the chosen segments, in order: while
         // it is unchanged, a record is live if it is here, which spares a
         // lookup in a tree too big for the cache per record.
+        // The list is taken after it, so it holds the segments writes
+        // started since the reservation too.
         let walked = self.tables().clone();
+        let listed = self.segments();
         let mut pointed = Vec::new();
         walked.for_each(|_, _, entry| {
-            if chosen.contains(&segments[segment_of(segments, entry)?].base) {
+            if chosen.contains(&listed[segment_of(&listed, entry)?].base) {
                 pointed.push(entry.offset);
             }
             Ok(())

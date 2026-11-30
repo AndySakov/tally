@@ -474,18 +474,8 @@ fn insert(
             let Node::Branch { keys, children } = node else {
                 unreachable!("matched above");
             };
-            let at = split_branch(keys, children.len(), i + 2 == children.len());
-            let right_children = children.split_off(at);
-            let mut right_keys = keys.split_off(at - 1);
-            let up = right_keys.get(0).to_vec();
-            right_keys.remove(0);
-            keys.shrink();
-            children.shrink_to_fit();
-            let right = Node::Branch {
-                keys: right_keys,
-                children: right_children,
-            };
-            return Ok((old, Some((up, Arc::new(right)))));
+            let appended = i + 2 == children.len();
+            return Ok((old, Some(split_full_branch(keys, children, appended))));
         }
     }
     if !node.overfull(cx.page_size) {
@@ -507,9 +497,32 @@ fn insert(
     Ok((None, Some((least, Arc::new(right)))))
 }
 
+/// Splits an overfull branch, keeping the left part, and returns the key
+/// that goes up and the right part.
+fn split_full_branch(
+    keys: &mut Keys,
+    children: &mut Vec<Child>,
+    appended: bool,
+) -> (Vec<u8>, Arc<Node>) {
+    let at = split_branch(keys, children.len(), appended);
+    let right_children = children.split_off(at);
+    let mut right_keys = keys.split_off(at - 1);
+    let up = right_keys.get(0).to_vec();
+    right_keys.remove(0);
+    keys.shrink();
+    children.shrink_to_fit();
+    let right = Node::Branch {
+        keys: right_keys,
+        children: right_children,
+    };
+    (up, Arc::new(right))
+}
+
 /// Removes `key` below `node`. Every node it could change is read on the
 /// way down, the neighbour a child would merge with too, so an error
-/// leaves the tree as it was.
+/// leaves the tree as it was. A child that shares its entries with a
+/// neighbour changes the key between them, which can be longer, so a
+/// branch can outgrow its page and split, as an insert splits it.
 fn remove(
     node: &mut Arc<Node>,
     key: &[u8],
@@ -517,33 +530,46 @@ fn remove(
     height: u8,
     lower: Option<&[u8]>,
     upper: Option<&[u8]>,
-) -> Result<Option<Entry>, Error> {
-    match Arc::make_mut(node) {
-        Node::Leaf { keys, entries } => {
-            let Ok(i) = keys.search(key) else {
-                return Ok(None);
-            };
-            keys.remove(i);
-            Ok(Some(entries.remove(i)))
-        }
-        Node::Branch { keys, children } => {
-            let i = keys.rank(key);
-            let l = if i + 1 < children.len() { i } else { i - 1 };
-            for side in [l, l + 1] {
-                let (lo, hi) = bounds(keys, side, lower, upper);
-                children[side].node_mut(cx, height - 1, lo, hi)?;
-            }
-            let (lo, hi) = bounds(keys, i, lower, upper);
-            let child = children[i].node_mut(cx, height - 1, lo, hi)?;
-            let Some(old) = remove(child, key, cx, height - 1, lo, hi)? else {
-                return Ok(None);
-            };
-            if child.underfull(cx.page_size) {
-                rebalance(keys, children, l, cx.page_size);
-            }
-            Ok(Some(old))
-        }
+) -> Result<(Option<Entry>, Split), Error> {
+    let node = Arc::make_mut(node);
+    let Node::Branch { keys, children } = node else {
+        let Node::Leaf { keys, entries } = node else {
+            unreachable!("a node is a leaf or a branch");
+        };
+        let Ok(i) = keys.search(key) else {
+            return Ok((None, None));
+        };
+        keys.remove(i);
+        return Ok((Some(entries.remove(i)), None));
+    };
+    let i = keys.rank(key);
+    let l = if i + 1 < children.len() { i } else { i - 1 };
+    for side in [l, l + 1] {
+        let (lo, hi) = bounds(keys, side, lower, upper);
+        children[side].node_mut(cx, height - 1, lo, hi)?;
     }
+    let (lo, hi) = bounds(keys, i, lower, upper);
+    let child = children[i].node_mut(cx, height - 1, lo, hi)?;
+    let (old, split) = remove(child, key, cx, height - 1, lo, hi)?;
+    let Some(old) = old else {
+        return Ok((None, None));
+    };
+    let underfull = child.underfull(cx.page_size);
+    match split {
+        Some((least, right)) => {
+            keys.insert(i, &least);
+            children.insert(i + 1, Child::Node(right));
+        }
+        None if underfull => rebalance(keys, children, l, cx.page_size),
+        None => {}
+    }
+    if !node.overfull(cx.page_size) {
+        return Ok((Some(old), None));
+    }
+    let Node::Branch { keys, children } = node else {
+        unreachable!("matched above");
+    };
+    Ok((Some(old), Some(split_full_branch(keys, children, false))))
 }
 
 /// The node child `i` holds, which a removal read into memory.
@@ -770,20 +796,26 @@ impl Tree {
             pages: self.pages.as_deref(),
         };
         let (old, split) = insert(&mut self.root, key, entry, cx, self.height, None, None)?;
-        if let Some((least, right)) = split {
-            let mut keys = Keys::default();
-            keys.push(&least);
-            let left = mem::replace(&mut self.root, Arc::new(Node::empty()));
-            self.root = Arc::new(Node::Branch {
-                keys,
-                children: vec![Child::Node(left), Child::Node(right)],
-            });
-            self.height += 1;
-        }
+        self.grow(split);
         if old.is_none() {
             self.len += 1;
         }
         Ok(old)
+    }
+
+    /// Puts a root above the old one and what split off it, if it split.
+    fn grow(&mut self, split: Split) {
+        let Some((least, right)) = split else {
+            return;
+        };
+        let mut keys = Keys::default();
+        keys.push(&least);
+        let left = mem::replace(&mut self.root, Arc::new(Node::empty()));
+        self.root = Arc::new(Node::Branch {
+            keys,
+            children: vec![Child::Node(left), Child::Node(right)],
+        });
+        self.height += 1;
     }
 
     pub(crate) fn remove(&mut self, key: &[u8]) -> Result<Option<Entry>, Error> {
@@ -795,7 +827,7 @@ impl Tree {
             page_size: self.page_size,
             pages: self.pages.as_deref(),
         };
-        let old = remove(&mut self.root, key, cx, self.height, None, None)?;
+        let (old, split) = remove(&mut self.root, key, cx, self.height, None, None)?;
         let only = match &*self.root {
             Node::Branch { children, .. } if children.len() == 1 => {
                 Some(children[0].node(cx, self.height - 1, None, None)?)
@@ -806,6 +838,7 @@ impl Tree {
             self.root = only;
             self.height -= 1;
         }
+        self.grow(split);
         if old.is_some() {
             self.len -= 1;
         }
@@ -1578,6 +1611,42 @@ mod tests {
         ]
     }
 
+    /// `change`, with more removals, and more runs of them.
+    fn removing_change() -> impl Strategy<Value = Change> {
+        prop_oneof![
+            6 => (key(), any::<u64>()).prop_map(|(k, o)| Change::Insert(k, o)),
+            6 => key().prop_map(Change::Remove),
+            2 => (0..2000u16, 1..400u16, any::<bool>())
+                .prop_map(|(from, n, up)| Change::Run { from, n, up, remove: false }),
+            4 => (0..2000u16, 1..400u16, any::<bool>())
+                .prop_map(|(from, n, up)| Change::Run { from, n, up, remove: true }),
+            1 => Just(Change::Snapshot),
+            1 => Just(Change::Evict),
+            1 => Just(Change::Reload),
+        ]
+    }
+
+    /// `k`, prefixed by its length and padded to a length from 1 byte past
+    /// it up to `longest`, which `k` decides: short, any, or the longest.
+    fn mixed(k: &[u8], longest: usize) -> Vec<u8> {
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        for &b in k {
+            hash = (hash ^ u64::from(b)).wrapping_mul(0x100_0000_01b3);
+        }
+        let room = longest - (k.len() + 1);
+        let spread = (hash >> 2) as usize;
+        let pad = match hash % 4 {
+            0 => 0,
+            1 => spread % 8,
+            2 => spread % (room + 1),
+            _ => room,
+        };
+        let mut wide = vec![k.len() as u8];
+        wide.extend_from_slice(k);
+        wide.resize(k.len() + 1 + pad, 0xab);
+        wide
+    }
+
     fn bound(b: &Option<(Vec<u8>, bool)>, widen: &impl Fn(&[u8]) -> Vec<u8>) -> Bound<Vec<u8>> {
         match b {
             None => Bound::Unbounded,
@@ -1739,6 +1808,18 @@ mod tests {
         ) {
             let page_size = if large { 256 } else { 128 };
             differential(&changes, page_size, 0, <[u8]>::to_vec);
+        }
+
+        /// Keys from 1 byte to the longest of which a page holds a branch
+        /// of 3 children, the most that does not split, or 1,024 bytes at
+        /// 4 KiB, mixed in one case.
+        #[test]
+        fn a_tree_of_keys_of_mixed_lengths_matches_a_map(
+            changes in prop::collection::vec(removing_change(), 1..200),
+            page_size in prop::sample::select(vec![128usize, 256, 4096]),
+        ) {
+            let longest = ((page_size - 44) / 2).min(1024);
+            differential(&changes, page_size, 0, |k| mixed(k, longest));
         }
 
         #[test]
@@ -2127,6 +2208,93 @@ mod tests {
             }
         }
         assert_eq!(capacities, [4, 8, 16, 32, 64, 128, 192, 256, 320]);
+    }
+
+    /// The second removal makes a leaf share its entries with its
+    /// neighbour, and the key between them, now longer, overfills their
+    /// parent, which splits.
+    /// A removal shares out two leaves, and the key between them goes
+    /// from 300 bytes to 1,024 in a root that was full.
+    #[test]
+    fn a_removal_that_lengthens_a_key_in_a_full_root_adds_a_level() {
+        let ops: [(u8, usize, bool); 22] = [
+            (13, 300, true),
+            (8, 300, true),
+            (3, 1024, true),
+            (19, 700, true),
+            (8, 700, true),
+            (16, 1024, true),
+            (16, 1024, false),
+            (26, 1024, true),
+            (8, 2, true),
+            (21, 1024, true),
+            (32, 1024, true),
+            (24, 1024, true),
+            (23, 700, true),
+            (18, 300, true),
+            (8, 2, false),
+            (2, 300, true),
+            (9, 1024, true),
+            (5, 700, true),
+            (17, 1024, true),
+            (14, 1024, true),
+            (9, 1024, false),
+            (8, 300, false),
+        ];
+        let mut tree = Tree::with_page_size(4096);
+        for (first, len, insert) in ops {
+            let key = vec![first; len];
+            if insert {
+                tree.insert(&key, entry(&key, 1)).unwrap();
+            } else {
+                tree.remove(&key).unwrap();
+            }
+            check_node(&tree, &tree.root, tree.height, true, None, None);
+        }
+        assert_eq!((tree.len(), tree.height), (14, 2));
+    }
+
+    #[test]
+    fn a_removal_that_lengthens_a_key_in_a_full_branch_splits_it() {
+        let ops: [(&[u8], bool); 27] = [
+            (&[0, 0, 3], true),
+            (&[3, 0, 0], true),
+            (&[1, 0, 0], true),
+            (&[3, 1, 0, 0, 3, 0], true),
+            (&[1, 1, 0, 0, 0, 0, 0, 0], true),
+            (&[0, 1, 1, 0, 0, 0], true),
+            (&[3, 2], true),
+            (&[3, 1, 1], true),
+            (&[3, 0, 0, 0, 0, 0, 0], true),
+            (&[0, 0, 0, 0, 0, 0], true),
+            (&[3, 0], true),
+            (&[1, 1, 0, 0, 0, 0, 1], true),
+            (&[3, 0, 0, 0, 0, 0, 1], true),
+            (&[1, 2], true),
+            (&[2], true),
+            (&[1, 3], true),
+            (&[2, 0], true),
+            (&[2], true),
+            (&[0], true),
+            (&[0, 2, 1, 1, 3, 0, 0, 0, 0, 0], true),
+            (&[2], true),
+            (&[0, 0, 3], false),
+            (&[3], true),
+            (&[0, 1, 2], true),
+            (&[0, 3], true),
+            (&[1, 1, 1], true),
+            (&[0], false),
+        ];
+        let mut tree = Tree::with_page_size(128);
+        for (key, insert) in ops {
+            if insert {
+                tree.insert(key, entry_in(key, 0, 1)).unwrap();
+            } else {
+                tree.remove(key).unwrap();
+            }
+            check_node(&tree, &tree.root, tree.height, true, None, None);
+        }
+        assert_eq!((tree.len(), tree.height), (21, 2));
     }
 
     /// Store tests run on 128-byte pages with keys of up to 1 KiB: nodes

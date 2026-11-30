@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io;
 use std::ops::Bound;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use super::tables::{CATALOG, COUNTER, Catalog, NEXT_ID, Tables, tagged, tagged_range, untag};
@@ -84,6 +84,53 @@ pub(crate) struct Dropped {
     /// The recounts of dead bytes before the group published the drop.
     /// A segment recounted since counts the tree's records already.
     pub(crate) published: u64,
+    _counting: Counting,
+}
+
+/// How many dropped tables' dead bytes their callers have yet to add.
+#[derive(Debug, Default)]
+pub(crate) struct Dropping {
+    count: Mutex<usize>,
+    counted: Condvar,
+}
+
+impl Dropping {
+    /// Waits until no dropped table's dead bytes are left to add.
+    pub(super) fn wait(&self) {
+        let mut count = hold(&self.count);
+        while *count > 0 {
+            count = self
+                .counted
+                .wait(count)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    /// Whether every dropped table's dead bytes are added. Asked under the
+    /// writer lock, under which a drop is published, it stays so.
+    pub(super) fn none(&self) -> bool {
+        *hold(&self.count) == 0
+    }
+}
+
+/// A dropped table whose dead bytes its caller has yet to add: from the
+/// group that publishes the drop until its `Dropped` goes, after the
+/// caller adds them or fails to.
+#[derive(Debug)]
+struct Counting(Arc<Dropping>);
+
+impl Counting {
+    fn new(dropping: &Arc<Dropping>) -> Counting {
+        *hold(&dropping.count) += 1;
+        Counting(Arc::clone(dropping))
+    }
+}
+
+impl Drop for Counting {
+    fn drop(&mut self) {
+        *hold(&self.0.count) -= 1;
+        self.0.counted.notify_all();
+    }
 }
 
 /// What a write did, and where the leader put it among every write.
@@ -891,7 +938,11 @@ impl<F: Fs> Inner<F> {
         }
         for &(id, result) in &group.dropped {
             let published = self.recounts.load(Ordering::Relaxed);
-            let dropped = tables.remove(id).map(|tree| Dropped { tree, published });
+            let dropped = tables.remove(id).map(|tree| Dropped {
+                tree,
+                published,
+                _counting: Counting::new(&self.dropping),
+            });
             if let Ok(done) = &mut results[result] {
                 done.did = Did::Dropped(dropped);
             }

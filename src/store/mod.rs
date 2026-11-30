@@ -38,9 +38,9 @@ mod transaction;
 use background::Background;
 #[cfg(test)]
 pub(crate) use background::Phase;
-use commit::Queue;
 #[cfg(any(test, fuzzing))]
 pub(crate) use commit::{Did, Write};
+use commit::{Dropping, Queue};
 use open::{Opened, load, open_segments};
 use scan::scan;
 pub use snapshot::{Iter, Snapshot};
@@ -178,6 +178,8 @@ pub struct Inner<F: Fs> {
     /// How many times the holder of `writing` has set segments' dead bytes
     /// outright rather than added to them.
     recounts: AtomicU64,
+    /// Dropped tables whose dead bytes their callers have yet to add.
+    dropping: Arc<Dropping>,
     /// Held by whoever appends to the log or changes its segments: the
     /// leader of a group of writes, a compaction for each change it makes
     /// to the list, or `verify`. Holds the offsets a running compaction has
@@ -377,18 +379,37 @@ impl Store {
 static STORES: AtomicU64 = AtomicU64::new(0);
 
 /// The index in `segments` of the segment holding the record an index
-/// entry points at, or `IndexMismatch` corruption at it if none does. The
-/// index may be newer than `segments`, so the last segment holds whatever
-/// is past its base.
+/// entry points at, or `IndexMismatch` corruption at it if none does.
+/// `segments` must be no older than the index.
 fn segment_of<L>(segments: &[Arc<Segment<L>>], entry: &Entry) -> Result<usize, Error> {
     let after = segments.partition_point(|s| s.base <= entry.offset);
     match after.checked_sub(1) {
-        Some(i) if after == segments.len() || segments[i].holds(entry.offset) => Ok(i),
+        Some(i) if segments[i].holds(entry.offset) => Ok(i),
         _ => Err(Error::Corruption {
             offset: entry.offset,
             reason: CorruptionReason::IndexMismatch,
         }),
     }
+}
+
+/// Each segment's bytes no entry of `tables` covers, or `IndexMismatch`
+/// at a segment its entries cover more of than it holds.
+fn dead_bytes<L>(segments: &[Arc<Segment<L>>], tables: &Tables) -> Result<Vec<u64>, Error> {
+    let mut live = vec![0u64; segments.len()];
+    tables.for_each(|_, _, entry| {
+        live[segment_of(segments, entry)?] += entry.record_len();
+        Ok(())
+    })?;
+    segments
+        .iter()
+        .zip(live)
+        .map(|(segment, live)| {
+            segment.len().checked_sub(live).ok_or(Error::Corruption {
+                offset: segment.base,
+                reason: CorruptionReason::IndexMismatch,
+            })
+        })
+        .collect()
 }
 
 /// The segment in `segments` holding the byte at `offset`, if one does.
@@ -892,6 +913,7 @@ impl<F: Fs> Inner<F> {
             arrived: Condvar::new(),
             last_sync_nanos: AtomicU64::new(0),
             recounts: AtomicU64::new(0),
+            dropping: Arc::default(),
             poisoned: Arc::new(AtomicBool::new(false)),
             #[cfg(test)]
             commits: AtomicU64::new(0),
@@ -951,17 +973,14 @@ impl<F: Fs> Inner<F> {
     }
 
     /// Sets each segment's dead bytes from the index: what no entry covers.
+    /// Sets none if the index points at more than a segment holds.
     fn count_dead(&self, writing: &Writing) -> Result<(), Error> {
-        let recount = self.recount(writing);
         let segments = self.segments();
-        let mut live = vec![0u64; segments.len()];
         let tables = self.tables().clone();
-        tables.for_each(|_, _, entry| {
-            live[segment_of(&segments, entry)?] += entry.record_len();
-            Ok(())
-        })?;
-        for (segment, live) in segments.iter().zip(live) {
-            segment.set_dead(segment.len() - live, recount);
+        let dead = dead_bytes(&segments, &tables)?;
+        let recount = self.recount(writing);
+        for (segment, dead) in segments.iter().zip(dead) {
+            segment.set_dead(dead, recount);
         }
         Ok(())
     }
@@ -1109,8 +1128,17 @@ impl<F: Fs> Inner<F> {
     }
 
     pub(crate) fn verify(&self) -> Result<(), Error> {
-        let _compacting = self.compacting();
-        let _writing = self.writer();
+        // A dropped table's dead bytes are added after its drop is
+        // published, by the caller, without a lock, so a check of dead
+        // bytes waits for them.
+        let (_compacting, _writing) = loop {
+            self.dropping.wait();
+            let compacting = self.compacting();
+            let writing = self.writer();
+            if self.dropping.none() {
+                break (compacting, writing);
+            }
+        };
         let mismatch = |offset| Error::Corruption {
             offset,
             reason: CorruptionReason::IndexMismatch,
@@ -1175,14 +1203,11 @@ impl<F: Fs> Inner<F> {
         if let Some(offset) = first_difference {
             return Err(mismatch(offset));
         }
-        let mut live = vec![0u64; segments.len()];
-        for entry in &ours {
-            live[segment_of(&segments, entry)?] += entry.record_len();
-        }
+        let dead = dead_bytes(&segments, &tables)?;
         if let Some((segment, _)) = segments
             .iter()
-            .zip(live)
-            .find(|(segment, live)| segment.dead() != segment.len() - live)
+            .zip(dead)
+            .find(|(segment, dead)| segment.dead() != *dead)
         {
             return Err(mismatch(segment.base));
         }
