@@ -840,8 +840,19 @@ impl<F: Fs> Inner<F> {
         let writing = self.writer();
         let (results, wrote) = self.write_group(&writing, writes);
         drop(writing);
+        // A drop's caller wakes compaction once it has added the dropped
+        // table's dead bytes, which a compaction must not run without.
+        let dropped = results.iter().any(|result| {
+            matches!(
+                result,
+                Ok(Done {
+                    did: Did::Dropped(Some(_)),
+                    ..
+                })
+            )
+        });
         done(results);
-        if wrote {
+        if wrote && !dropped {
             self.after_group();
         }
     }

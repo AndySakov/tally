@@ -302,7 +302,7 @@ fn dropped_across(fs: &MemFs, between: impl FnOnce(&Store<MemFs>)) -> (Store<Mem
         panic!("a drop drops");
     };
     between(&store);
-    store.count_dropped(&dropped).unwrap();
+    store.count_dropped(dropped).unwrap();
     (store, dead)
 }
 
@@ -324,8 +324,7 @@ fn verify_during_a_drop_waits_for_its_dead_bytes() {
         let verified = scope.spawn(|| store.verify());
         // Time for a verify that does not wait to finish first.
         std::thread::sleep(std::time::Duration::from_millis(100));
-        store.count_dropped(&dropped).unwrap();
-        drop(dropped);
+        store.count_dropped(dropped).unwrap();
         assert_eq!(format!("{:?}", verified.join().unwrap()), "Ok(())");
     });
 }
@@ -337,13 +336,15 @@ fn a_recount_between_a_drop_and_its_walk_counts_the_tables_records_once() {
     assert_eq!(store.dead() - dead, 10 * 23 + 25 + 21);
 }
 
+/// A compaction waits for a drop's walk before it removes what it
+/// cleaned, so a segment it lists again after a failed removal is listed
+/// after the walk.
 #[test]
-fn a_segment_listed_again_between_a_drop_and_its_walk_is_dead_no_more_than_its_length() {
+fn a_segment_listed_again_after_a_drop_is_dead_no_more_than_its_length() {
     let fs = MemFs::new();
-    let (store, _) = dropped_across(&fs, |store| {
-        fs.fail_removes_after(0);
-        store.compact().unwrap_err();
-    });
+    let (store, _) = dropped_across(&fs, |_| {});
+    fs.fail_removes_after(0);
+    store.compact().unwrap_err();
     let dead: Vec<(u64, u64)> = store
         .segments()
         .iter()

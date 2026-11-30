@@ -67,6 +67,13 @@ impl Entry {
 #[cfg(test)]
 thread_local! {
     pub(crate) static DESCENTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Leaves a walk, a lookup by key or a repoint reached.
+    pub(crate) static LEAVES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn reached_leaf() {
+    LEAVES.with(|l| l.set(l.get() + 1));
 }
 
 /// The bytes of a page of `tally.index`, which bound each node. Small
@@ -634,8 +641,9 @@ fn rebalance(keys: &mut Keys, children: &mut Vec<Child>, l: usize, page_size: us
     children.remove(l + 1);
 }
 
-/// Calls `f` with the entries of the leaf where `key` belongs, copying
-/// the path to it that another version holds.
+/// Calls `f` with the keys and entries of the leaf where `key` belongs,
+/// and the bound every key in it is below, copying the path to it that
+/// another version holds.
 fn leaf_mut(
     node: &mut Arc<Node>,
     key: &[u8],
@@ -643,7 +651,7 @@ fn leaf_mut(
     height: u8,
     lower: Option<&[u8]>,
     upper: Option<&[u8]>,
-    f: &mut impl FnMut(&mut [Entry]),
+    f: &mut impl FnMut(&Keys, &mut [Entry], Option<&[u8]>),
 ) -> Result<(), Error> {
     match Arc::make_mut(node) {
         Node::Branch { keys, children } => {
@@ -652,8 +660,10 @@ fn leaf_mut(
             let child = children[i].node_mut(cx, height - 1, lo, hi)?;
             leaf_mut(child, key, cx, height - 1, lo, hi, f)
         }
-        Node::Leaf { entries, .. } => {
-            f(entries);
+        Node::Leaf { keys, entries } => {
+            #[cfg(test)]
+            reached_leaf();
+            f(keys, entries, upper);
             Ok(())
         }
     }
@@ -673,6 +683,10 @@ pub(crate) type Found = Option<(Box<[u8]>, Entry)>;
 /// The greatest key a repoint looked at, unless it reached the last leaf,
 /// and the bytes of the records whose entries it moved.
 pub(crate) type Repointed = (Option<Box<[u8]>>, u64);
+
+/// A key a compaction copied, the offset of the record copied and the
+/// offset of its copy.
+pub(crate) type Move = (Box<[u8]>, u64, u64);
 
 /// The branches from a root down, each with the child taken.
 type Steps = Vec<(Arc<Node>, usize)>;
@@ -784,11 +798,6 @@ impl Tree {
         }
     }
 
-    /// Whether `other` is this version, unchanged.
-    pub(crate) fn same(&self, other: &Tree) -> bool {
-        Arc::ptr_eq(&self.root, &other.root)
-    }
-
     /// Points `key` at `entry`, returning the entry it replaced.
     pub(crate) fn insert(&mut self, key: &[u8], entry: Entry) -> Result<Option<Entry>, Error> {
         let cx = Cx {
@@ -861,6 +870,8 @@ impl Tree {
         ) -> Result<(), Error> {
             match node {
                 Node::Leaf { keys, entries } => {
+                    #[cfg(test)]
+                    reached_leaf();
                     for (i, entry) in entries.iter().enumerate() {
                         f(keys.get(i), entry)?;
                     }
@@ -1031,15 +1042,18 @@ impl Tree {
 
     /// Points each entry at an old offset in `moved` at the new one beside
     /// it, in up to `leaves` leaves from the one holding the least key
-    /// within `lower`. `moved` is in order of old offset. Copies only the
+    /// within `lower`, and calls `on_move` with the old offset and record
+    /// length of each. `moved` is in order of old offset. Copies only the
     /// leaves it changes and the paths to them. Returns the greatest key
     /// it looked at, unless it reached the last leaf, and the bytes of the
-    /// records whose entries it moved.
+    /// records whose entries it moved. A compaction whose hint failed
+    /// does this, without the keys to repoint by.
     pub(crate) fn repoint(
         &mut self,
         lower: Bound<&[u8]>,
         leaves: usize,
         moved: &[(u64, u64)],
+        on_move: &mut impl FnMut(u64, u64),
     ) -> Result<Repointed, Error> {
         let new_offset = |offset: u64| {
             moved
@@ -1058,6 +1072,8 @@ impl Tree {
                 looked = None;
                 break;
             };
+            #[cfg(test)]
+            reached_leaf();
             let (keys, entries) = leaf(&node);
             if entries.iter().any(|e| new_offset(e.offset).is_some()) {
                 changed.push(Box::<[u8]>::from(keys.get(0)));
@@ -1077,9 +1093,10 @@ impl Tree {
                 self.height,
                 None,
                 None,
-                &mut |entries| {
+                &mut |_, entries, _| {
                     for entry in entries {
                         if let Some(offset) = new_offset(entry.offset) {
+                            on_move(entry.offset, entry.record_len());
                             entry.offset = offset;
                             bytes += entry.record_len();
                         }
@@ -1088,6 +1105,83 @@ impl Tree {
             )?;
         }
         Ok((looked, bytes))
+    }
+
+    /// Calls `found` with the place in `keys` and the entry of each key,
+    /// descending once for each leaf they are in. `keys` are in order.
+    pub(crate) fn get_sorted<K: AsRef<[u8]>>(
+        &self,
+        keys: &[K],
+        mut found: impl FnMut(usize, Option<Entry>),
+    ) -> Result<(), Error> {
+        let mut i = 0;
+        while i < keys.len() {
+            let mut steps: Steps = Vec::new();
+            let mut node = Arc::clone(&self.root);
+            while let Node::Branch { keys: below, .. } = &*node {
+                let at = below.rank(keys[i].as_ref());
+                steps.push((node, at));
+                node = self.step(&steps)?;
+            }
+            #[cfg(test)]
+            reached_leaf();
+            let upper = path_bounds(&steps).1;
+            let (held, entries) = leaf(&node);
+            loop {
+                found(i, held.search(keys[i].as_ref()).ok().map(|j| entries[j]));
+                i += 1;
+                if i == keys.len() || upper.is_some_and(|upper| keys[i].as_ref() >= upper) {
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Points the entry of each key in `moves`, which are in key order, at
+    /// its new offset if it still points at its old one: offsets are never
+    /// reused, so then no write has changed it since. Goes through the
+    /// keys of up to `leaves` leaves, descending once for each, and calls
+    /// `on_move` with the old offset and record length of each entry it
+    /// moved. Returns how many of `moves` it went through.
+    pub(crate) fn repoint_sorted(
+        &mut self,
+        moves: &[Move],
+        leaves: usize,
+        on_move: &mut impl FnMut(u64, u64),
+    ) -> Result<usize, Error> {
+        let cx = Cx {
+            page_size: self.page_size,
+            pages: self.pages.as_deref(),
+        };
+        let mut i = 0;
+        for _ in 0..leaves {
+            if i == moves.len() {
+                break;
+            }
+            leaf_mut(
+                &mut self.root,
+                &moves[i].0,
+                cx,
+                self.height,
+                None,
+                None,
+                &mut |keys, entries, upper| loop {
+                    let (key, old, new) = &moves[i];
+                    if let Ok(j) = keys.search(key)
+                        && entries[j].offset == *old
+                    {
+                        on_move(*old, entries[j].record_len());
+                        entries[j].offset = *new;
+                    }
+                    i += 1;
+                    if i == moves.len() || upper.is_some_and(|upper| &*moves[i].0 >= upper) {
+                        break;
+                    }
+                },
+            )?;
+        }
+        Ok(i)
     }
 
     /// One tree of `trees`, built in memory, which hold keys in ranges
@@ -2128,7 +2222,7 @@ mod tests {
                 None => Bound::Unbounded,
                 Some(key) => Bound::Excluded(&**key),
             };
-            let (next, moved_bytes) = tree.repoint(lower, 3, &moved).unwrap();
+            let (next, moved_bytes) = tree.repoint(lower, 3, &moved, &mut |_, _| {}).unwrap();
             bytes += moved_bytes;
             runs += 1;
             resume = next;
@@ -2149,6 +2243,178 @@ mod tests {
             let k = i.to_be_bytes();
             assert_eq!(tree.get(&k).unwrap().unwrap().offset, now, "key {i}");
             assert_eq!(before.get(&k).unwrap().unwrap().offset, was, "key {i}");
+        }
+    }
+
+    /// How many leaves `f` reached.
+    fn reaching(f: impl FnOnce()) -> u64 {
+        let before = LEAVES.with(std::cell::Cell::get);
+        f();
+        LEAVES.with(std::cell::Cell::get) - before
+    }
+
+    /// Keys 0 to 999 as 8 bytes, each at 10 times itself, but key 4, which
+    /// a write moved to 77,777.
+    fn thousand() -> Tree {
+        let mut tree = Tree::default();
+        for i in 0..1_000u64 {
+            let offset = if i == 4 { 77_777 } else { i * 10 };
+            tree.insert(&i.to_be_bytes(), entry(&i.to_be_bytes(), offset))
+                .unwrap();
+        }
+        tree
+    }
+
+    #[test]
+    fn get_sorted_reaches_each_leaf_once_and_finds_what_get_does() {
+        let tree = thousand();
+        assert_eq!(leaves(&tree), 200);
+        // Every third key from 0 to 1,998: the last half are in no leaf.
+        let keys: Vec<[u8; 8]> = (0..2_000u64).step_by(3).map(u64::to_be_bytes).collect();
+        let mut found = Vec::new();
+        let reached = reaching(|| {
+            tree.get_sorted(&keys, |i, entry| found.push((i, entry.map(|e| e.offset))))
+                .unwrap();
+        });
+        assert_eq!(reached, 200);
+        let want: Vec<(usize, Option<u64>)> = (0..2_000u64)
+            .step_by(3)
+            .enumerate()
+            .map(|(i, k)| match k {
+                k if k >= 1_000 => (i, None),
+                _ => (i, Some(k * 10)),
+            })
+            .collect();
+        assert_eq!(found, want);
+    }
+
+    #[test]
+    fn repoint_sorted_moves_entries_still_at_old_offsets_a_run_of_leaves_at_a_time() {
+        let mut tree = thousand();
+        let before = tree.clone();
+        let moves: Vec<Move> = (0..1_000u64)
+            .step_by(2)
+            .map(|i| (Box::from(&i.to_be_bytes()[..]), i * 10, 100_000 + i * 10))
+            .collect();
+        let mut moved = Vec::new();
+        let mut runs = 0;
+        let reached = reaching(|| {
+            let mut rest = &moves[..];
+            while !rest.is_empty() {
+                let went = tree
+                    .repoint_sorted(rest, 3, &mut |old, len| moved.push((old, len)))
+                    .unwrap();
+                rest = &rest[went..];
+                runs += 1;
+            }
+        });
+        assert_eq!((runs, reached), (67, 200));
+        let len = entry(&[0; 8], 0).record_len();
+        assert_eq!(moved.len(), 499);
+        assert!(moved.iter().all(|&(_, moved)| moved == len));
+        for i in 0..1_000u64 {
+            let was = if i == 4 { 77_777 } else { i * 10 };
+            let now = if i % 2 == 0 && i != 4 {
+                100_000 + i * 10
+            } else {
+                was
+            };
+            let k = i.to_be_bytes();
+            assert_eq!(tree.get(&k).unwrap().unwrap().offset, now, "key {i}");
+            assert_eq!(before.get(&k).unwrap().unwrap().offset, was, "key {i}");
+        }
+    }
+
+    proptest! {
+        /// Repointing by key leaves the tree, and moves the records, that
+        /// repointing by a walk of the tree does, for keys that are there
+        /// or not, at the offset moved from or not.
+        #[test]
+        fn repoint_sorted_matches_repoint(
+            keys in prop::collection::btree_set(any::<u16>(), 0..600),
+            moves in prop::collection::btree_map(any::<u16>(), any::<bool>(), 0..600),
+            leaves in 1..5usize,
+        ) {
+            let mut tree = Tree::with_page_size(128);
+            for &k in &keys {
+                tree.insert(&k.to_be_bytes(), entry(&k.to_be_bytes(), u64::from(k) * 10))
+                    .unwrap();
+            }
+            let at = |k: u16, still: bool| u64::from(k) * 10 + u64::from(!still);
+            let by_key: Vec<Move> = moves
+                .iter()
+                .map(|(&k, &still)| (Box::from(&k.to_be_bytes()[..]), at(k, still), 1_000_000 + u64::from(k)))
+                .collect();
+            let mut by_offset: Vec<(u64, u64)> =
+                by_key.iter().map(|(_, old, new)| (*old, *new)).collect();
+            by_offset.sort_unstable();
+
+            let mut sorted = tree.clone();
+            let mut moved_sorted = Vec::new();
+            let mut rest = &by_key[..];
+            while !rest.is_empty() {
+                let went = sorted
+                    .repoint_sorted(rest, leaves, &mut |old, len| moved_sorted.push((old, len)))
+                    .unwrap();
+                prop_assert!(went > 0);
+                rest = &rest[went..];
+            }
+
+            let mut walked = tree.clone();
+            let mut moved_walked = Vec::new();
+            let mut bytes = 0;
+            let mut after: Option<Box<[u8]>> = None;
+            loop {
+                let lower = after.as_deref().map_or(Bound::Unbounded, Bound::Excluded);
+                let (next, moved) = walked
+                    .repoint(lower, leaves, &by_offset, &mut |old, len| moved_walked.push((old, len)))
+                    .unwrap();
+                bytes += moved;
+                match next {
+                    Some(key) => after = Some(key),
+                    None => break,
+                }
+            }
+
+            moved_sorted.sort_unstable();
+            moved_walked.sort_unstable();
+            prop_assert_eq!(&moved_sorted, &moved_walked);
+            prop_assert_eq!(moved_sorted.iter().map(|(_, len)| len).sum::<u64>(), bytes);
+            let all = |tree: &Tree| -> Vec<(Box<[u8]>, Entry)> {
+                let mut all = Vec::new();
+                tree.for_each(|key, entry| {
+                    all.push((Box::from(key), *entry));
+                    Ok(())
+                })
+                .unwrap();
+                all
+            };
+            prop_assert_eq!(all(&sorted), all(&walked));
+        }
+
+        /// Finding sorted keys finds what `get` does, keys there or not,
+        /// some more than once, as a compaction finds two records of one
+        /// key.
+        #[test]
+        fn get_sorted_matches_get(
+            keys in prop::collection::btree_set(any::<u16>(), 0..600),
+            mut wanted in prop::collection::vec(any::<u16>(), 0..600),
+        ) {
+            let mut tree = Tree::with_page_size(128);
+            for &k in &keys {
+                tree.insert(&k.to_be_bytes(), entry(&k.to_be_bytes(), u64::from(k)))
+                    .unwrap();
+            }
+            wanted.sort_unstable();
+            let wanted: Vec<[u8; 2]> = wanted.into_iter().map(u16::to_be_bytes).collect();
+            let mut found = Vec::new();
+            tree.get_sorted(&wanted, |i, entry| found.push((i, entry))).unwrap();
+            let want: Vec<(usize, Option<Entry>)> = wanted
+                .iter()
+                .enumerate()
+                .map(|(i, k)| (i, tree.get(k).unwrap()))
+                .collect();
+            prop_assert_eq!(found, want);
         }
     }
 
