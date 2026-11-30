@@ -9,7 +9,8 @@ use crate::fs::{Fs, LogFile};
 use crate::segment::parse_log_name;
 use crate::store::{Did, Inner, Write};
 use crate::{
-    AutoCompact, Batch, Compression, Error, Key, Options, Snapshot, Store, Transaction, Value,
+    AutoCompact, Batch, Compression, Error, Key, Options, Snapshot, Store, Table, Transaction,
+    TxTable, Value,
 };
 
 /// Keys a thread's operations reach. Few, so overwrites, deletes of live
@@ -69,6 +70,20 @@ pub enum Op {
     Retain(u8, u8, u8),
     /// Writes, transactions and pops committed as one group.
     Mixed(Vec<Joined>),
+    /// Points the thread's later sets, gets, deletes, batches, ranges,
+    /// pops and retains at table `n % TABLES`: 0 is table 0, and the others
+    /// the thread's names `[t, n]`, opened through `Store::table`, which
+    /// creates a missing one, and kept as a handle.
+    Use(u8),
+    /// `Store::table` of a name, keeping the handle.
+    CreateTable(u8),
+    DropTable(u8),
+    RenameTable(u8, u8),
+    /// A batch across table 0 and the tables the thread holds handles to.
+    TableBatch(Vec<(u8, Change)>),
+    /// Points a transaction's later reads and writes at a table, through
+    /// the thread's handle to it.
+    TxUse(u8, u8),
 }
 
 /// One write of a [`Op::Mixed`] group.
@@ -78,10 +93,16 @@ pub enum Joined {
     Changes(Vec<Change>),
     Commit(u8),
     Pop(bool),
+    Create(u8),
+    Drop(u8),
+    Rename(u8, u8),
 }
 
 /// How many transactions a thread keeps open at once.
 pub const SLOTS: usize = 3;
+
+/// The tables a thread's key operations reach: table 0, and three names.
+pub const TABLES: u8 = 4;
 
 /// The keys a batch of `Store::retain_in` judges in tests, written out.
 const RETAIN_BATCH: usize = 2;
@@ -105,6 +126,31 @@ const BATCH_LEN: u64 = HEADER_LEN + 8;
 const FILE_HEADER_LEN: u64 = 17;
 /// A compressed value's codec byte and length.
 const COMPRESSED_PREFIX_LEN: u64 = 5;
+/// The key the catalog keeps the next id under, `next_id`.
+const NEXT_ID_LEN: u64 = 7;
+/// A name's Set in the catalog: its key in table 1, and a 4-byte id.
+const NAME_LEN: u64 = HEADER_LEN + 1 + KEY_LEN + 4;
+/// The next id's Set, in table 2.
+const COUNTER_LEN: u64 = HEADER_LEN + 1 + NEXT_ID_LEN + 4;
+/// A create: a Batch of the name's Set and the next id's.
+const CREATE_LEN: u64 = BATCH_LEN + NAME_LEN + COUNTER_LEN;
+/// A drop: the name's Delete.
+const DROP_LEN: u64 = HEADER_LEN + 1 + KEY_LEN;
+/// A rename: a Batch of the old name's Delete and the new one's Set.
+const RENAME_LEN: u64 = BATCH_LEN + DROP_LEN + NAME_LEN;
+
+/// The bytes of the id a key of table `id` carries before it: none for
+/// table 0, else LEB128, 7 bits a byte.
+fn id_len(id: u32) -> u64 {
+    match id {
+        0 => 0,
+        1..=127 => 1,
+        128..=16_383 => 2,
+        16_384..=2_097_151 => 3,
+        2_097_152..=268_435_455 => 4,
+        _ => 5,
+    }
+}
 
 /// The bytes `v` takes in its record: an LZ4 block and its prefix, if
 /// `compression` is on and that is shorter, else `v` itself.
@@ -335,13 +381,55 @@ pub fn compressing(auto: bool) -> Options {
     }
 }
 
+/// What a group wrote that a transaction can conflict with or the history
+/// counts: a key of a table (0 for table 0), one of the thread's names or
+/// the next id in the catalog, or a table's drop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Written {
+    Key(u32, u8),
+    Name(u8),
+    Counter,
+    Drop(u32),
+}
+
+impl Written {
+    /// What it costs the history: its key's length and 96, or 96 for a
+    /// drop.
+    fn bytes(self) -> usize {
+        match self {
+            Written::Key(..) | Written::Name(_) => HISTORY_ENTRY,
+            Written::Counter => NEXT_ID_LEN as usize + 96,
+            Written::Drop(_) => 96,
+        }
+    }
+
+    /// The same, with the ids `fresh` holds for the placeholders a group's
+    /// creates had.
+    fn resolved(self, fresh: &BTreeMap<u32, u32>) -> Written {
+        let id = |id: u32| fresh.get(&id).copied().unwrap_or(id);
+        match self {
+            Written::Key(table, k) => Written::Key(id(table), k),
+            Written::Drop(table) => Written::Drop(id(table)),
+            other => other,
+        }
+    }
+}
+
+/// What a transaction read: keys of tables, and the tables it read
+/// anything of.
+#[derive(Debug, Default)]
+struct Reads {
+    keys: BTreeSet<(u32, u8)>,
+    tables: BTreeSet<u32>,
+}
+
 /// The keys written since each live transaction began, kept as the
 /// store's history keeps them, with groups counted in place of log
 /// offsets: when each would expire, and what each would conflict with.
 struct History {
     live: BTreeMap<u64, usize>,
     expired_below: u64,
-    written: VecDeque<(u64, u8)>,
+    written: VecDeque<(u64, Written)>,
     bytes: usize,
     cap: usize,
     /// Groups published so far.
@@ -380,13 +468,13 @@ impl History {
     fn prune(&mut self) {
         let oldest = self.live.keys().next().copied().unwrap_or(u64::MAX);
         while self.written.front().is_some_and(|(at, _)| *at < oldest) {
-            self.written.pop_front();
-            self.bytes -= HISTORY_ENTRY;
+            let (_, written) = self.written.pop_front().unwrap();
+            self.bytes -= written.bytes();
         }
     }
 
     /// A group that wrote `keys`, if it wrote any.
-    fn publish(&mut self, keys: &BTreeSet<u8>) {
+    fn publish(&mut self, keys: &BTreeSet<Written>) {
         if keys.is_empty() {
             return;
         }
@@ -395,9 +483,9 @@ impl History {
         if self.live.is_empty() {
             return;
         }
-        for &k in keys {
-            self.written.push_back((at, k));
-            self.bytes += HISTORY_ENTRY;
+        for &written in keys {
+            self.written.push_back((at, written));
+            self.bytes += written.bytes();
         }
         while self.bytes > self.cap {
             let Some((&oldest, _)) = self.live.first_key_value() else {
@@ -415,45 +503,223 @@ impl History {
 
     /// Whether a transaction that began at `start` and read `reads`
     /// conflicts, given what its group wrote before it in `group`.
-    fn conflicts(&self, start: u64, reads: &BTreeSet<u8>, group: &BTreeSet<u8>) -> bool {
+    fn conflicts(&self, start: u64, reads: &Reads, group: &BTreeSet<Written>) -> bool {
+        let hits = |written: &Written| match written {
+            Written::Key(table, k) => reads.keys.contains(&(*table, *k)),
+            Written::Drop(table) => reads.tables.contains(table),
+            Written::Name(_) | Written::Counter => false,
+        };
         self.expired(start)
-            || reads.iter().any(|k| {
-                group.contains(k)
-                    || self
-                        .written
-                        .iter()
-                        .any(|(at, key)| key == k && *at >= start)
-            })
+            || group.iter().any(hits)
+            || self
+                .written
+                .iter()
+                .any(|(at, written)| *at >= start && hits(written))
+    }
+}
+
+/// How a write the model predicts fails.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Failed {
+    Conflict,
+    NoSuchTable,
+    TableExists,
+}
+
+impl Failed {
+    fn of(err: &Error) -> Failed {
+        match err {
+            Error::Conflict => Failed::Conflict,
+            Error::NoSuchTable => Failed::NoSuchTable,
+            Error::TableExists => Failed::TableExists,
+            err => panic!("{err}"),
+        }
+    }
+}
+
+/// A thread's named tables as the store must hold them.
+#[derive(Debug, Clone, Default)]
+pub struct Named {
+    /// Each of the thread's names the catalog holds, by `n`, and its id.
+    ids: BTreeMap<u8, u32>,
+    /// The keys of each table the catalog names.
+    keys: BTreeMap<u32, State>,
+    /// The greatest id the thread was handed.
+    last: u32,
+    /// Whether a create has written the next id.
+    counted: bool,
+}
+
+impl Named {
+    fn created(&mut self, n: u8, id: u32) {
+        self.ids.insert(n, id);
+        self.keys.insert(id, State::new());
+    }
+
+    fn dropped(&mut self, n: u8) -> Option<u32> {
+        let id = self.ids.remove(&n)?;
+        self.keys.remove(&id);
+        Some(id)
+    }
+
+    /// Renames `n` to `m`, as the catalog does. Returns whether it wrote
+    /// anything.
+    fn renamed(&mut self, n: u8, m: u8) -> Result<bool, Failed> {
+        let Some(&id) = self.ids.get(&n) else {
+            return Err(Failed::NoSuchTable);
+        };
+        if n == m {
+            return Ok(false);
+        }
+        if self.ids.contains_key(&m) {
+            return Err(Failed::TableExists);
+        }
+        self.ids.remove(&n);
+        self.ids.insert(m, id);
+        Ok(true)
+    }
+
+    /// Takes the ids `fresh` holds for the placeholders a group's creates
+    /// had, checking each is above every id handed out before.
+    fn resolve(&mut self, fresh: &BTreeMap<u32, u32>) {
+        for (placeholder, &id) in fresh {
+            self.handed(id);
+            for named in self.ids.values_mut() {
+                if named == placeholder {
+                    *named = id;
+                }
+            }
+            if let Some(keys) = self.keys.remove(placeholder) {
+                self.keys.insert(id, keys);
+            }
+        }
+    }
+
+    /// The keys of table `id`, if it is table 0, `state`, or a live table.
+    fn of<'m>(&'m mut self, state: &'m mut State, id: u32) -> Option<&'m mut State> {
+        match id {
+            0 => Some(state),
+            id => self.keys.get_mut(&id),
+        }
+    }
+
+    /// Checks `id`, just handed out, is above every id handed out before.
+    fn handed(&mut self, id: u32) {
+        assert!(id > self.last, "id {id} handed out again");
+        self.last = id;
+    }
+
+    fn has(&self, id: u32) -> bool {
+        id == 0 || self.keys.contains_key(&id)
+    }
+}
+
+/// Bytes of record the live keys of `named`, its names and the next id
+/// take.
+pub fn named_live_len(named: &Named, compression: Compression) -> u64 {
+    let keys: u64 = named
+        .keys
+        .iter()
+        .flat_map(|(&id, state)| {
+            state
+                .values()
+                .map(move |v| HEADER_LEN + id_len(id) + KEY_LEN + stored_len(compression, v))
+        })
+        .sum();
+    let counter = if named.counted { COUNTER_LEN } else { 0 };
+    keys + named.ids.len() as u64 * NAME_LEN + counter
+}
+
+/// What a group appends: the bytes of its records, and how many.
+#[derive(Default)]
+struct Append {
+    bytes: u64,
+    records: u64,
+}
+
+impl Append {
+    /// A record of a key and value `len` bytes long.
+    fn record(&mut self, len: u64) {
+        self.bytes += HEADER_LEN + len;
+        self.records += 1;
+    }
+
+    /// The bytes it takes: more than one record goes inside a Batch
+    /// record.
+    fn len(&self) -> u64 {
+        self.bytes + if self.records > 1 { BATCH_LEN } else { 0 }
+    }
+}
+
+/// Applies `changes`, each of a table by id, to `state` and `named` as
+/// part of `append`, adding what they write to `keys`: a delete of a key
+/// that isn't live writes nothing.
+fn apply_changes(
+    state: &mut State,
+    named: &mut Named,
+    changes: &[(u32, Change)],
+    compression: Compression,
+    append: &mut Append,
+    keys: &mut BTreeSet<Written>,
+) {
+    for (id, (k, v)) in changes {
+        let keys_of = named.of(state, *id).expect("a write to a live table");
+        let k = k % KEY_SPACE;
+        let len = match v {
+            Some(v) => {
+                keys_of.insert(k, v.clone());
+                stored_len(compression, v)
+            }
+            None if keys_of.remove(&k).is_some() => 0,
+            None => continue,
+        };
+        append.record(id_len(*id) + KEY_LEN + len);
+        keys.insert(Written::Key(*id, k));
     }
 }
 
 /// A transaction as the map sees it.
 struct Tx {
     start: u64,
-    /// The map as it began, with its own writes over it.
-    view: State,
-    writes: BTreeMap<u8, Option<Vec<u8>>>,
-    /// The keys it read, and those within the ranges it read.
-    reads: BTreeSet<u8>,
+    /// Each table as it began, by id, with its own writes over it.
+    views: BTreeMap<u32, State>,
+    writes: BTreeMap<(u32, u8), Option<Vec<u8>>>,
+    reads: Reads,
+    /// The table its reads and writes reach.
+    on: u32,
 }
 
 impl Tx {
-    fn changes(&self) -> Vec<Change> {
-        self.writes.iter().map(|(k, v)| (*k, v.clone())).collect()
+    fn changes(&self) -> Vec<(u32, Change)> {
+        self.writes
+            .iter()
+            .map(|((id, k), v)| (*id, (*k, v.clone())))
+            .collect()
+    }
+
+    fn view(&mut self) -> &mut State {
+        self.views.entry(self.on).or_default()
     }
 
     fn write(&mut self, k: u8, v: Option<Vec<u8>>) {
         match &v {
-            Some(v) => self.view.insert(k, v.clone()),
-            None => self.view.remove(&k),
+            Some(v) => self.view().insert(k, v.clone()),
+            None => self.view().remove(&k),
         };
-        self.writes.insert(k, v);
+        self.writes.insert((self.on, k), v);
+    }
+
+    /// A read of the table it reaches, of `keys`.
+    fn read(&mut self, keys: impl IntoIterator<Item = u8>) {
+        self.reads.tables.insert(self.on);
+        let on = self.on;
+        self.reads.keys.extend(keys.into_iter().map(|k| (on, k)));
     }
 }
 
 /// The keys `changes` would write to `state`: a delete of a key that
 /// isn't live writes nothing.
-fn written(state: &State, changes: &[Change]) -> BTreeSet<u8> {
+fn written(state: &State, changes: &[Change]) -> BTreeSet<Written> {
     let mut state = state.clone();
     let mut keys = BTreeSet::new();
     for (k, v) in changes {
@@ -466,7 +732,7 @@ fn written(state: &State, changes: &[Change]) -> BTreeSet<u8> {
             None => state.remove(&k).is_some(),
         };
         if wrote {
-            keys.insert(k);
+            keys.insert(Written::Key(0, k));
         }
     }
     keys
@@ -478,14 +744,47 @@ fn within(lo: u8, hi: u8) -> std::ops::Range<u8> {
     lo..hi.max(lo)
 }
 
-/// One thread's transactions, and the writes since they began, run
-/// against a store and checked against its map.
+/// Name `n` of thread `t`.
+fn name(t: u8, n: u8) -> [u8; 2] {
+    [t, n % TABLES]
+}
+
+/// A transaction in a slot, with the handle of the named table its reads
+/// and writes reach, if they reach one.
+struct Slot<'s, F: Fs> {
+    real: Transaction<'s, F>,
+    tx: Tx,
+    on: Option<Table<'s, F>>,
+}
+
+/// A placeholder for the id a create in a group gets, which only the
+/// group's results tell: above any id a test hands out.
+const FRESH: u32 = u32::MAX - 64;
+
+/// What one write of a group did.
+#[derive(Debug, PartialEq, Eq)]
+enum Got {
+    Wrote,
+    Popped(Option<(u8, Vec<u8>)>),
+    Created(u32),
+    Dropped,
+    Failed(Failed),
+}
+
+/// One thread's transactions, tables, and the writes since they began,
+/// run against a store and checked against its maps.
 pub struct Thread<'s, F: Fs> {
     store: &'s Store<F>,
     t: u8,
     compression: Compression,
-    slots: [Option<(Transaction<'s, F>, Tx)>; SLOTS],
+    slots: [Option<Slot<'s, F>>; SLOTS],
     history: History,
+    /// The thread's named tables as the store must hold them.
+    pub named: Named,
+    /// The handle of each of the thread's names it opened, by `n`.
+    handles: [Option<Table<'s, F>>; TABLES as usize],
+    /// The table its key operations reach: 0, or one of `handles`.
+    current: u8,
 }
 
 impl<'s, F: Fs> Thread<'s, F> {
@@ -497,11 +796,15 @@ impl<'s, F: Fs> Thread<'s, F> {
             compression: store.compression(),
             slots: Default::default(),
             history: History::new(cap),
+            named: Named::default(),
+            handles: Default::default(),
+            current: 0,
         }
     }
 
     /// Runs `op`, anything but `Reopen` and `Snapshot`, and applies it to
-    /// `state`, checking what it reads. Returns the bytes of log it wrote.
+    /// `state` and the named tables, checking what it reads. Returns the
+    /// bytes of log it wrote.
     pub fn run(&mut self, state: &mut State, op: &Op) -> u64 {
         let (store, t) = (self.store, self.t);
         let slot = |s: &u8| *s as usize % SLOTS;
@@ -510,24 +813,106 @@ impl<'s, F: Fs> Thread<'s, F> {
         | Op::TxDelete(s, ..)
         | Op::TxRange(s, ..)
         | Op::TxRetain(s, ..)
-        | Op::TxExtract(s, ..) = op
+        | Op::TxExtract(s, ..)
+        | Op::TxPop(s, ..) = op
         {
-            if let Some((real, tx)) = self.slots[slot(s)].as_mut() {
-                tx_step(real, tx, t, op);
+            if let Some(Slot { real, tx, on }) = self.slots[slot(s)].as_mut() {
+                let mut view = match on {
+                    Some(table) => real.table(table),
+                    None => real.table0(),
+                };
+                tx_step(&mut view, tx, t, op);
             }
             return 0;
         }
+        if self.current != 0
+            && let Op::Set(..)
+            | Op::Get(_)
+            | Op::Delete(_)
+            | Op::Batch(_)
+            | Op::Range(..)
+            | Op::Pop(_)
+            | Op::Retain(..) = op
+        {
+            let table = self.handles[self.current as usize].expect("a table in use is open");
+            return self.run_in(state, table, op);
+        }
         match op {
+            Op::Use(n) => {
+                self.current = n % TABLES;
+                match self.current {
+                    0 => 0,
+                    n => self.open(n),
+                }
+            }
+            Op::CreateTable(n) => match n % TABLES {
+                0 => 0,
+                n => self.open(n),
+            },
+            Op::DropTable(n) => match n % TABLES {
+                0 => 0,
+                n => {
+                    store.drop_table(name(t, n)).unwrap();
+                    let Some(id) = self.named.dropped(n) else {
+                        return 0;
+                    };
+                    self.history
+                        .publish(&BTreeSet::from([Written::Name(n), Written::Drop(id)]));
+                    DROP_LEN
+                }
+            },
+            Op::RenameTable(n, m) => {
+                let (n, m) = (n % TABLES, m % TABLES);
+                if n == 0 || m == 0 {
+                    return 0;
+                }
+                let result = store.rename_table(name(t, n), name(t, m));
+                match self.named.renamed(n, m) {
+                    Ok(wrote) => {
+                        result.unwrap();
+                        if !wrote {
+                            return 0;
+                        }
+                        self.history
+                            .publish(&BTreeSet::from([Written::Name(n), Written::Name(m)]));
+                        RENAME_LEN
+                    }
+                    Err(failed) => {
+                        assert_eq!(result.as_ref().map_err(Failed::of), Err(failed));
+                        0
+                    }
+                }
+            }
+            Op::TableBatch(changes) => self.table_batch(state, changes),
+            Op::TxUse(s, n) => {
+                let n = n % TABLES;
+                let handle = self.handles[n as usize];
+                if let Some(Slot { tx, on, .. }) = self.slots[slot(s)].as_mut() {
+                    match (n, handle) {
+                        (0, _) => (*on, tx.on) = (None, 0),
+                        (_, Some(table)) => (*on, tx.on) = (Some(table), table.id()),
+                        (_, None) => {}
+                    }
+                }
+                0
+            }
             Op::Begin(s) => {
                 self.abort(slot(s));
                 let start = self.history.begin();
+                let mut views = self.named.keys.clone();
+                views.insert(0, state.clone());
                 let tx = Tx {
                     start,
-                    view: state.clone(),
+                    views,
                     writes: BTreeMap::new(),
-                    reads: BTreeSet::new(),
+                    reads: Reads::default(),
+                    on: 0,
                 };
-                self.slots[slot(s)] = Some((store.transaction(), tx));
+                self.slots[slot(s)] = Some(Slot {
+                    real: store.transaction(),
+                    tx,
+                    on: None,
+                });
                 0
             }
             Op::Abort(s) => {
@@ -535,49 +920,23 @@ impl<'s, F: Fs> Thread<'s, F> {
                 0
             }
             Op::Commit(s) => {
-                let Some((real, tx)) = self.slots[slot(s)].take() else {
+                let Some(Slot { real, tx, .. }) = self.slots[slot(s)].take() else {
                     return 0;
                 };
-                let conflicts = !tx.writes.is_empty()
-                    && self
-                        .history
-                        .conflicts(tx.start, &tx.reads, &BTreeSet::new());
+                let outcome = self.outcome(&tx, &self.named, &BTreeSet::new());
                 let result = real.commit();
-                let bytes = if conflicts {
-                    assert!(matches!(result, Err(Error::Conflict)), "{result:?}");
-                    0
-                } else {
-                    result.unwrap();
-                    self.publish(state, &tx.changes())
+                let bytes = match outcome {
+                    Ok(()) => {
+                        result.unwrap();
+                        self.publish(state, &tx.changes())
+                    }
+                    Err(failed) => {
+                        assert_eq!(result.as_ref().map_err(Failed::of), Err(failed));
+                        0
+                    }
                 };
                 self.history.end(tx.start);
                 bytes
-            }
-            Op::TxPop(s, first) => {
-                let Some((real, tx)) = self.slots[slot(s)].as_mut() else {
-                    return 0;
-                };
-                let got = if *first {
-                    real.pop_first()
-                } else {
-                    real.pop_last()
-                };
-                let popped = if *first {
-                    tx.view.first_key_value()
-                } else {
-                    tx.view.last_key_value()
-                }
-                .map(|(k, v)| (*k, v.clone()));
-                match &popped {
-                    Some((k, _)) if *first => tx.reads.extend(0..=*k),
-                    Some((k, _)) => tx.reads.extend(*k..KEY_SPACE),
-                    None => tx.reads.extend(0..KEY_SPACE),
-                }
-                assert_eq!(got.unwrap().map(|item| read(t, Ok(item))), popped);
-                if let Some((k, _)) = popped {
-                    tx.write(k, None);
-                }
-                0
             }
             Op::Pop(first) => {
                 let got = if *first {
@@ -593,7 +952,7 @@ impl<'s, F: Fs> Thread<'s, F> {
                 .map(|(k, v)| (*k, v.clone()));
                 assert_eq!(got.unwrap().map(|item| read(t, Ok(item))), popped);
                 match popped {
-                    Some((k, _)) => self.publish(state, &[(k, None)]),
+                    Some((k, _)) => self.publish(state, &[(0, (k, None))]),
                     None => 0,
                 }
             }
@@ -604,19 +963,7 @@ impl<'s, F: Fs> Thread<'s, F> {
                         mask & (1 << key.as_bytes()[1]) != 0
                     })
                     .unwrap();
-                let keys: Vec<u8> = state.range(range).map(|(k, _)| *k).collect();
-                let mut bytes = 0;
-                for batch in keys.chunks(RETAIN_BATCH) {
-                    let start = self.history.begin();
-                    let removed: Vec<Change> = batch
-                        .iter()
-                        .filter(|k| mask & (1 << **k) == 0)
-                        .map(|k| (*k, None))
-                        .collect();
-                    bytes += self.publish(state, &removed);
-                    self.history.end(start);
-                }
-                bytes
+                self.retained(state, 0, range, *mask)
             }
             Op::Mixed(joined) => self.mixed(state, joined),
             op => {
@@ -628,50 +975,285 @@ impl<'s, F: Fs> Thread<'s, F> {
         }
     }
 
+    /// Opens the thread's name `n` through `Store::table`, which creates
+    /// it if it is missing, and keeps the handle.
+    fn open(&mut self, n: u8) -> u64 {
+        let table = self.store.table(name(self.t, n)).unwrap();
+        self.handles[n as usize] = Some(table);
+        if let Some(&id) = self.named.ids.get(&n) {
+            assert_eq!(table.id(), id, "name {n}");
+            return 0;
+        }
+        let id = table.id();
+        self.named.handed(id);
+        self.named.created(n, id);
+        self.named.counted = true;
+        self.history
+            .publish(&BTreeSet::from([Written::Name(n), Written::Counter]));
+        CREATE_LEN
+    }
+
+    /// Runs a key operation `op` on the named table `table`, which may be
+    /// dropped: then its reads are empty and its writes `NoSuchTable`.
+    fn run_in(&mut self, state: &mut State, table: Table<'s, F>, op: &Op) -> u64 {
+        let (t, id) = (self.t, table.id());
+        let live = self.named.has(id);
+        let keys = self.named.keys.get(&id).cloned().unwrap_or_default();
+        let wrote = |result: Result<(), Error>| match live {
+            true => {
+                result.unwrap();
+                true
+            }
+            false => {
+                assert!(matches!(result, Err(Error::NoSuchTable)), "{result:?}");
+                false
+            }
+        };
+        let in_table = |changes: &[Change]| -> Vec<(u32, Change)> {
+            changes.iter().map(|change| (id, change.clone())).collect()
+        };
+        match op {
+            Op::Get(k) => {
+                let got = table.get(&key(t, *k)).unwrap();
+                assert_eq!(
+                    got.as_ref().map(Value::as_bytes),
+                    keys.get(&(k % KEY_SPACE)).map(Vec::as_slice),
+                    "thread {t}, table {id}, key {}",
+                    k % KEY_SPACE
+                );
+                0
+            }
+            Op::Range(lo, hi, back) => {
+                let range = within(*lo, *hi);
+                let iter = table.range(key(t, range.start)..key(t, range.end));
+                let got: Vec<_> = if *back {
+                    iter.rev().map(|item| read(t, item)).collect()
+                } else {
+                    iter.map(|item| read(t, item)).collect()
+                };
+                let mut expected: Vec<_> =
+                    keys.range(range).map(|(k, v)| (*k, v.clone())).collect();
+                if *back {
+                    expected.reverse();
+                }
+                assert_eq!(got, expected, "thread {t}, table {id}, {op:?}");
+                0
+            }
+            Op::Set(k, v) => match wrote(table.set(key(t, *k), value(v))) {
+                true => self.publish(state, &in_table(&[(*k, Some(v.clone()))])),
+                false => 0,
+            },
+            Op::Delete(k) => match wrote(table.delete(key(t, *k))) {
+                true => self.publish(state, &in_table(&[(*k, None)])),
+                false => 0,
+            },
+            Op::Batch(changes) => {
+                let mut batch = Batch::new();
+                for (k, v) in changes {
+                    match v {
+                        Some(v) => batch.set_in(&table, key(t, *k), value(v)),
+                        None => batch.delete_in(&table, key(t, *k)),
+                    };
+                }
+                let result = self.store.write(batch);
+                if changes.is_empty() {
+                    result.unwrap();
+                    return 0;
+                }
+                match wrote(result) {
+                    true => self.publish(state, &in_table(changes)),
+                    false => 0,
+                }
+            }
+            Op::Pop(first) => {
+                let got = if *first {
+                    table.pop_first()
+                } else {
+                    table.pop_last()
+                };
+                if !live {
+                    assert!(matches!(got, Err(Error::NoSuchTable)), "{got:?}");
+                    return 0;
+                }
+                let popped = if *first {
+                    keys.first_key_value()
+                } else {
+                    keys.last_key_value()
+                }
+                .map(|(k, v)| (*k, v.clone()));
+                assert_eq!(got.unwrap().map(|item| read(t, Ok(item))), popped);
+                match popped {
+                    Some((k, _)) => self.publish(state, &[(id, (k, None))]),
+                    None => 0,
+                }
+            }
+            Op::Retain(lo, hi, mask) => {
+                let range = within(*lo, *hi);
+                let result = table.retain_in(key(t, range.start)..key(t, range.end), |key, _| {
+                    mask & (1 << key.as_bytes()[1]) != 0
+                });
+                match wrote(result) {
+                    true => self.retained(state, id, range, *mask),
+                    false => 0,
+                }
+            }
+            _ => unreachable!("not a key operation"),
+        }
+    }
+
+    /// Applies a `retain_in` of `range` of table `id`, keeping the keys
+    /// whose bit is set in `mask`, in batches as the store commits them.
+    fn retained(
+        &mut self,
+        state: &mut State,
+        id: u32,
+        range: std::ops::Range<u8>,
+        mask: u8,
+    ) -> u64 {
+        let keys: Vec<u8> = self
+            .named
+            .of(state, id)
+            .expect("a live table")
+            .range(range)
+            .map(|(k, _)| *k)
+            .collect();
+        let mut bytes = 0;
+        for batch in keys.chunks(RETAIN_BATCH) {
+            let start = self.history.begin();
+            let removed: Vec<(u32, Change)> = batch
+                .iter()
+                .filter(|k| mask & (1 << **k) == 0)
+                .map(|k| (id, (*k, None)))
+                .collect();
+            bytes += self.publish(state, &removed);
+            self.history.end(start);
+        }
+        bytes
+    }
+
+    /// A batch across table 0 and the tables the thread holds handles to,
+    /// which fails whole with `NoSuchTable` if one of them is dropped.
+    fn table_batch(&mut self, state: &mut State, changes: &[(u8, Change)]) -> u64 {
+        let t = self.t;
+        let mut batch = Batch::new();
+        let mut ops = Vec::new();
+        for (n, (k, v)) in changes {
+            let table = match n % TABLES {
+                0 => None,
+                n => match self.handles[n as usize] {
+                    Some(table) => Some(table),
+                    None => continue,
+                },
+            };
+            match (&table, v) {
+                (None, Some(v)) => batch.set(key(t, *k), value(v)),
+                (None, None) => batch.delete(key(t, *k)),
+                (Some(table), Some(v)) => batch.set_in(table, key(t, *k), value(v)),
+                (Some(table), None) => batch.delete_in(table, key(t, *k)),
+            };
+            ops.push((table.map_or(0, |table| table.id()), (*k, v.clone())));
+        }
+        let result = self.store.write(batch);
+        if ops.iter().all(|(id, _)| self.named.has(*id)) {
+            result.unwrap();
+            self.publish(state, &ops)
+        } else {
+            assert!(matches!(result, Err(Error::NoSuchTable)), "{result:?}");
+            0
+        }
+    }
+
     fn abort(&mut self, slot: usize) {
-        if let Some((_, tx)) = self.slots[slot].take() {
+        if let Some(Slot { tx, .. }) = self.slots[slot].take() {
             self.history.end(tx.start);
         }
     }
 
-    /// Applies a group's `changes` to `state` and the history, returning
+    /// How `tx` commits, with `named` as the catalog has it and `group`
+    /// what its group wrote before it: `NoSuchTable` if it writes a table
+    /// that is gone, checked before a conflict.
+    fn outcome(&self, tx: &Tx, named: &Named, group: &BTreeSet<Written>) -> Result<(), Failed> {
+        if tx.writes.is_empty() {
+            return Ok(());
+        }
+        if tx.writes.keys().any(|(id, _)| !named.has(*id)) {
+            return Err(Failed::NoSuchTable);
+        }
+        if self.history.conflicts(tx.start, &tx.reads, group) {
+            return Err(Failed::Conflict);
+        }
+        Ok(())
+    }
+
+    /// Applies a group's `changes` to the tables and the history, returning
     /// the bytes of log they take.
-    fn publish(&mut self, state: &mut State, changes: &[Change]) -> u64 {
-        let keys = written(state, changes);
-        let bytes = apply(state, changes, self.compression);
+    fn publish(&mut self, state: &mut State, changes: &[(u32, Change)]) -> u64 {
+        let mut append = Append::default();
+        let mut keys = BTreeSet::new();
+        apply_changes(
+            state,
+            &mut self.named,
+            changes,
+            self.compression,
+            &mut append,
+            &mut keys,
+        );
         self.history.publish(&keys);
-        bytes
+        append.len()
     }
 
     fn mixed(&mut self, state: &mut State, joined: &[Joined]) -> u64 {
-        let (store, t) = (self.store, self.t);
+        let (store, t, compression) = (self.store, self.t, self.compression);
         let mut writes = Vec::new();
         let mut expected = Vec::new();
         let mut ended = Vec::new();
         let mut group = BTreeSet::new();
-        let mut changes = Vec::new();
+        let mut append = Append::default();
         let mut after = state.clone();
+        let mut named = self.named.clone();
+        let mut placeholders = FRESH..;
+        let name_key = |n: u8| Key::try_from(&name(t, n)[..]).unwrap();
         for joined in joined {
-            let mine = match joined {
+            match joined {
                 Joined::Changes(c) => {
-                    writes.push(Write::Batch(batch(t, c).ops).compress(self.compression));
-                    expected.push(Ok(None));
-                    c.clone()
+                    writes.push(Write::Batch(batch(t, c).ops).compress(compression));
+                    expected.push(Got::Wrote);
+                    let c: Vec<_> = c.iter().map(|change| (0, change.clone())).collect();
+                    apply_changes(
+                        &mut after,
+                        &mut named,
+                        &c,
+                        compression,
+                        &mut append,
+                        &mut group,
+                    );
                 }
                 Joined::Pop(first) => {
-                    writes.push(Write::Pop { first: *first });
+                    writes.push(Write::Pop {
+                        table: 0,
+                        first: *first,
+                    });
                     let popped = if *first {
                         after.first_key_value()
                     } else {
                         after.last_key_value()
                     }
                     .map(|(k, v)| (*k, v.clone()));
-                    let mine = popped.iter().map(|(k, _)| (*k, None)).collect();
-                    expected.push(Ok(popped));
-                    mine
+                    if let Some((k, _)) = &popped {
+                        let c = [(0, (*k, None))];
+                        apply_changes(
+                            &mut after,
+                            &mut named,
+                            &c,
+                            compression,
+                            &mut append,
+                            &mut group,
+                        );
+                    }
+                    expected.push(Got::Popped(popped));
                 }
                 Joined::Commit(s) => {
-                    let Some((real, tx)) = self.slots[*s as usize % SLOTS].take() else {
+                    let Some(Slot { real, tx, .. }) = self.slots[*s as usize % SLOTS].take() else {
                         continue;
                     };
                     let (write, registered) = real.into_write();
@@ -679,58 +1261,135 @@ impl<'s, F: Fs> Thread<'s, F> {
                     let Some(write) = write else {
                         continue;
                     };
-                    writes.push(write.compress(self.compression));
-                    if self.history.conflicts(tx.start, &tx.reads, &group) {
-                        expected.push(Err(()));
-                        Vec::new()
-                    } else {
-                        expected.push(Ok(None));
-                        tx.changes()
+                    writes.push(write.compress(compression));
+                    match self.outcome(&tx, &named, &group) {
+                        Ok(()) => {
+                            expected.push(Got::Wrote);
+                            let c = tx.changes();
+                            apply_changes(
+                                &mut after,
+                                &mut named,
+                                &c,
+                                compression,
+                                &mut append,
+                                &mut group,
+                            );
+                        }
+                        Err(failed) => expected.push(Got::Failed(failed)),
                     }
                 }
-            };
-            group.extend(written(&after, &mine));
-            apply(&mut after, &mine, self.compression);
-            changes.extend(mine);
+                Joined::Create(n) => {
+                    let n = n % TABLES;
+                    if n == 0 {
+                        continue;
+                    }
+                    writes.push(Write::Create { name: name_key(n) });
+                    let id = match named.ids.get(&n) {
+                        Some(&id) => id,
+                        None => {
+                            let id = placeholders.next().unwrap();
+                            named.created(n, id);
+                            named.counted = true;
+                            append.record(id_len(1) + KEY_LEN + 4);
+                            append.record(id_len(2) + NEXT_ID_LEN + 4);
+                            group.extend([Written::Name(n), Written::Counter]);
+                            id
+                        }
+                    };
+                    expected.push(Got::Created(id));
+                }
+                Joined::Drop(n) => {
+                    let n = n % TABLES;
+                    if n == 0 {
+                        continue;
+                    }
+                    writes.push(Write::Drop { name: name_key(n) });
+                    if let Some(id) = named.dropped(n) {
+                        append.record(id_len(1) + KEY_LEN);
+                        group.extend([Written::Name(n), Written::Drop(id)]);
+                    }
+                    expected.push(Got::Dropped);
+                }
+                Joined::Rename(n, m) => {
+                    let (n, m) = (n % TABLES, m % TABLES);
+                    if n == 0 || m == 0 {
+                        continue;
+                    }
+                    writes.push(Write::Rename {
+                        from: name_key(n),
+                        to: name_key(m),
+                    });
+                    match named.renamed(n, m) {
+                        Ok(wrote) => {
+                            if wrote {
+                                append.record(id_len(1) + KEY_LEN);
+                                append.record(id_len(1) + KEY_LEN + 4);
+                                group.extend([Written::Name(n), Written::Name(m)]);
+                            }
+                            expected.push(Got::Wrote);
+                        }
+                        Err(failed) => expected.push(Got::Failed(failed)),
+                    }
+                }
+            }
         }
+        let mut fresh = BTreeMap::new();
         if !writes.is_empty() {
             let results = store.commit(&writes);
             let got: Vec<_> = results
                 .into_iter()
                 .map(|result| match result {
                     Ok(done) => match done.did {
-                        Did::Popped(popped) => Ok(popped.map(|item| read(t, Ok(item)))),
-                        Did::Wrote => Ok(None),
+                        Did::Popped(popped) => Got::Popped(popped.map(|item| read(t, Ok(item)))),
+                        Did::Wrote => Got::Wrote,
+                        Did::Created(id) => Got::Created(id),
+                        Did::Dropped(tree) => {
+                            if let Some(tree) = tree {
+                                store.count_dropped(&tree);
+                            }
+                            Got::Dropped
+                        }
                     },
-                    Err(Error::Conflict) => Err(()),
-                    Err(err) => panic!("{err}"),
+                    Err(err) => Got::Failed(Failed::of(&err)),
                 })
                 .collect();
+            for (expected, got) in expected.iter_mut().zip(&got) {
+                if let (Got::Created(placeholder), Got::Created(id)) = (&mut *expected, got)
+                    && *placeholder >= FRESH
+                {
+                    *placeholder = *fresh.entry(*placeholder).or_insert(*id);
+                }
+            }
             assert_eq!(got, expected, "thread {t}, {joined:?}");
         }
-        let bytes = self.publish(state, &changes);
+        named.resolve(&fresh);
+        *state = after;
+        self.named = named;
+        let group = group.into_iter().map(|w| w.resolved(&fresh)).collect();
+        self.history.publish(&group);
         for (registered, start) in ended {
             drop(registered);
             self.history.end(start);
         }
-        bytes
+        append.len()
     }
 }
 
-/// Runs a transaction's read or write, anything but a pop, on `real` and
-/// on `tx`, checking what it reads.
-fn tx_step<F: Fs>(real: &mut Transaction<'_, F>, tx: &mut Tx, t: u8, op: &Op) {
+/// Runs a transaction's read or write on `real`, its view of the table
+/// `tx` reaches, and on `tx`, checking what it reads.
+fn tx_step<F: Fs>(real: &mut TxTable<'_, '_, F>, tx: &mut Tx, t: u8, op: &Op) {
     match op {
         Op::TxGet(_, k) => {
             let k = k % KEY_SPACE;
             let got = real.get(&key(t, k)).unwrap();
+            let on = tx.on;
             assert_eq!(
                 got.as_ref().map(Value::as_bytes),
-                tx.view.get(&k).map(Vec::as_slice),
-                "a transaction of thread {t}, key {k}"
+                tx.view().get(&k).map(Vec::as_slice),
+                "a transaction of thread {t}, table {on}, key {k}"
             );
-            if !tx.writes.contains_key(&k) {
-                tx.reads.insert(k);
+            if !tx.writes.contains_key(&(tx.on, k)) {
+                tx.read([k]);
             }
         }
         Op::TxSet(_, k, v) => {
@@ -751,7 +1410,7 @@ fn tx_step<F: Fs>(real: &mut Transaction<'_, F>, tx: &mut Tx, t: u8, op: &Op) {
                 iter.take(take).map(|item| read(t, item)).collect()
             };
             let mut all: Vec<_> = tx
-                .view
+                .view()
                 .range(range.clone())
                 .map(|(k, v)| (*k, v.clone()))
                 .collect();
@@ -760,7 +1419,29 @@ fn tx_step<F: Fs>(real: &mut Transaction<'_, F>, tx: &mut Tx, t: u8, op: &Op) {
             }
             let expected: Vec<_> = all.iter().take(take).cloned().collect();
             assert_eq!(got, expected, "a transaction of thread {t}, {op:?}");
-            tx.reads.extend(read_extent(range, *back, take, &expected));
+            tx.read(read_extent(range, *back, take, &expected));
+        }
+        Op::TxPop(_, first) => {
+            let got = if *first {
+                real.pop_first()
+            } else {
+                real.pop_last()
+            };
+            let popped = if *first {
+                tx.view().first_key_value()
+            } else {
+                tx.view().last_key_value()
+            }
+            .map(|(k, v)| (*k, v.clone()));
+            match &popped {
+                Some((k, _)) if *first => tx.read(0..=*k),
+                Some((k, _)) => tx.read(*k..KEY_SPACE),
+                None => tx.read(0..KEY_SPACE),
+            }
+            assert_eq!(got.unwrap().map(|item| read(t, Ok(item))), popped);
+            if let Some((k, _)) = popped {
+                tx.write(k, None);
+            }
         }
         Op::TxRetain(_, lo, hi, mask) => {
             let range = within(*lo, *hi);
@@ -769,12 +1450,12 @@ fn tx_step<F: Fs>(real: &mut Transaction<'_, F>, tx: &mut Tx, t: u8, op: &Op) {
             })
             .unwrap();
             let removed: Vec<u8> = tx
-                .view
+                .view()
                 .range(range.clone())
                 .map(|(k, _)| *k)
                 .filter(|k| mask & (1 << k) == 0)
                 .collect();
-            tx.reads.extend(range);
+            tx.read(range);
             for k in removed {
                 tx.write(k, None);
             }
@@ -790,14 +1471,14 @@ fn tx_step<F: Fs>(real: &mut Transaction<'_, F>, tx: &mut Tx, t: u8, op: &Op) {
                 .map(|item| read(t, item))
                 .collect();
             let expected: Vec<_> = tx
-                .view
+                .view()
                 .range(range.clone())
                 .filter(|(k, _)| mask & (1 << **k) != 0)
                 .take(take)
                 .map(|(k, v)| (*k, v.clone()))
                 .collect();
             assert_eq!(got, expected, "a transaction of thread {t}, {op:?}");
-            tx.reads.extend(read_extent(range, false, take, &expected));
+            tx.read(read_extent(range, false, take, &expected));
             for (k, _) in expected {
                 tx.write(k, None);
             }
@@ -823,6 +1504,26 @@ fn read_extent(
     }
 }
 
+/// Checks that each of thread `t`'s names `named` holds reaches its
+/// table, which holds its keys, and that no other of its names does.
+pub fn check_named<F: Fs>(store: &Store<F>, t: u8, named: &Named) {
+    let names: Vec<Vec<u8>> = store
+        .table_names()
+        .iter()
+        .map(|name| name.as_bytes().to_vec())
+        .filter(|name| name[0] == t)
+        .collect();
+    let expected: Vec<Vec<u8>> = named.ids.keys().map(|n| name(t, *n).to_vec()).collect();
+    assert_eq!(names, expected, "thread {t}'s names");
+    for (n, id) in &named.ids {
+        let table = store.table(name(t, *n)).unwrap();
+        assert_eq!(table.id(), *id, "thread {t}, name {n}");
+        let keys = &named.keys[id];
+        check_snapshot(&table.snapshot(), t, keys);
+        assert_eq!(table.len(), keys.len() as u64, "thread {t}, name {n}");
+    }
+}
+
 /// One thread's operations against a store of its own, which it reopens
 /// at each `Reopen`, dropping its transactions. Without automatic
 /// compaction, the log must be exactly as long as the writes that reached
@@ -834,8 +1535,12 @@ pub struct Model<F: Fs + Clone> {
     dir: std::path::PathBuf,
     options: Options,
     state: State,
+    named: Named,
     log_len: u64,
     snapshots: Vec<(Snapshot<F>, State)>,
+    /// Snapshots of the store open now, with the named tables as they
+    /// were, by id.
+    named_snapshots: Vec<(Snapshot<F>, BTreeMap<u32, State>)>,
 }
 
 impl<F: Fs + Clone> Model<F> {
@@ -847,30 +1552,36 @@ impl<F: Fs + Clone> Model<F> {
             dir: dir.to_path_buf(),
             options,
             state: State::new(),
+            named: Named::default(),
             log_len: 0,
             snapshots: Vec::new(),
+            named_snapshots: Vec::new(),
         };
         let mut rest = ops;
         loop {
             let store = model.open();
             store.set_history_cap(cap);
             let mut thread = Thread::new(&store, 0, cap);
+            thread.named = std::mem::take(&mut model.named);
             let reopen = rest.iter().position(|op| matches!(op, Op::Reopen));
             let (now, later) = rest.split_at(reopen.unwrap_or(rest.len()));
             for op in now {
                 model.step(&store, &mut thread, op);
             }
+            model.named = std::mem::take(&mut thread.named);
             drop(thread);
+            model.named_snapshots.clear();
             drop(store);
             if later.is_empty() {
                 break;
             }
             rest = &later[1..];
             let store = model.open();
-            model.check(&store);
+            model.check(&store, &model.named);
         }
         let store = model.open();
         check(&store, 0, &model.state);
+        check_named(&store, 0, &model.named);
         store.verify().unwrap();
     }
 
@@ -883,17 +1594,32 @@ impl<F: Fs + Clone> Model<F> {
     fn step(&mut self, store: &Store<F>, thread: &mut Thread<'_, F>, op: &Op) {
         if let Op::Snapshot = op {
             take(&mut self.snapshots, store, &self.state);
+            self.named_snapshots
+                .push((store.snapshot(), thread.named.keys.clone()));
+            if self.named_snapshots.len() > SNAPSHOTS {
+                self.named_snapshots.remove(0);
+            }
         } else {
             let wrote = thread.run(&mut self.state, op);
+            let compression = self.options.compression;
             self.log_len = match op {
-                Op::Compact => live_len(&self.state, self.options.compression),
+                Op::Compact => {
+                    live_len(&self.state, compression) + named_live_len(&thread.named, compression)
+                }
                 _ => self.log_len + wrote,
             };
         }
-        self.check(store);
+        self.check(store, &thread.named);
+        for (snapshot, tables) in &self.named_snapshots {
+            for (&id, state) in tables {
+                let view = snapshot.table(&store.table_with_id(id));
+                check_snapshot(&view, 0, state);
+                assert_eq!(view.len(), state.len() as u64, "a snapshot of table {id}");
+            }
+        }
     }
 
-    fn check(&self, store: &Store<F>) {
+    fn check(&self, store: &Store<F>, named: &Named) {
         let on_disk = self.on_disk();
         let live = live_len(&self.state, self.options.compression);
         if self.options.auto_compact.is_some() {
@@ -915,6 +1641,7 @@ impl<F: Fs + Clone> Model<F> {
         };
         let last = store.last().unwrap().map(|item| read(0, Ok(item)));
         assert_eq!(got(store.first(), last), ends(&self.state));
+        check_named(store, 0, named);
         for (snapshot, state) in &self.snapshots {
             check_snapshot(snapshot, 0, state);
             assert_eq!(snapshot.len(), state.len() as u64);
@@ -985,6 +1712,7 @@ mod tests {
         let range = (0..KEY_SPACE, 0..KEY_SPACE);
         prop_oneof![
             3 => slot.clone().prop_map(Op::Begin),
+            1 => (slot.clone(), 0..TABLES).prop_map(|(s, n)| Op::TxUse(s, n)),
             3 => (slot.clone(), key.clone()).prop_map(|(s, k)| Op::TxGet(s, k)),
             2 => (slot.clone(), range.clone(), any::<bool>(), 0..4u8)
                 .prop_map(|(s, (lo, hi), back, take)| Op::TxRange(s, lo, hi, back, take)),
@@ -1001,6 +1729,7 @@ mod tests {
                 prop_oneof![
                     changes(value).prop_map(Joined::Changes),
                     slot.prop_map(Joined::Commit),
+                    joined_table(),
                 ],
                 1..4,
             )
@@ -1020,6 +1749,7 @@ mod tests {
                     changes(value).prop_map(Joined::Changes),
                     slot.prop_map(Joined::Commit),
                     any::<bool>().prop_map(Joined::Pop),
+                    joined_table(),
                 ],
                 1..4,
             )
@@ -1035,9 +1765,33 @@ mod tests {
         ]
     }
 
+    /// A thread's operations on its named tables.
+    fn table_op(value: fn() -> BoxedStrategy<Vec<u8>>) -> impl Strategy<Value = Op> {
+        let table = 0..TABLES;
+        let change = (0..KEY_SPACE / 2, prop::option::of(value()));
+        prop_oneof![
+            3 => table.clone().prop_map(Op::Use),
+            1 => table.clone().prop_map(Op::CreateTable),
+            1 => table.clone().prop_map(Op::DropTable),
+            1 => (table.clone(), table.clone()).prop_map(|(n, m)| Op::RenameTable(n, m)),
+            1 => prop::collection::vec((table, change), 0..6).prop_map(Op::TableBatch),
+        ]
+    }
+
+    /// Catalog changes in a group.
+    fn joined_table() -> impl Strategy<Value = Joined> {
+        let table = 0..TABLES;
+        prop_oneof![
+            table.clone().prop_map(Joined::Create),
+            table.clone().prop_map(Joined::Drop),
+            (table.clone(), table).prop_map(|(n, m)| Joined::Rename(n, m)),
+        ]
+    }
+
     fn plain_op(value: fn() -> BoxedStrategy<Vec<u8>>) -> impl Strategy<Value = Op> {
         let key = 0..KEY_SPACE / 2;
         prop_oneof![
+            2 => table_op(value),
             4 => (key.clone(), value()).prop_map(|(k, v)| Op::Set(k, v)),
             3 => key.clone().prop_map(Op::Get),
             2 => key.prop_map(Op::Delete),
@@ -1089,13 +1843,48 @@ mod tests {
         }
     }
 
+    /// A group's drop before a commit to the table it drops, and a drop
+    /// after a transaction read the table, which random cases rarely reach.
+    #[test]
+    fn the_model_predicts_drops_in_a_group_and_in_the_history() {
+        let cases = [
+            vec![
+                Op::Use(1),
+                Op::Set(0, vec![7; 3]),
+                Op::Begin(0),
+                Op::TxUse(0, 1),
+                Op::TxSet(0, 1, vec![7; 4]),
+                Op::Mixed(vec![Joined::Drop(1), Joined::Commit(0)]),
+            ],
+            vec![
+                Op::Use(1),
+                Op::Set(0, vec![7; 3]),
+                Op::Begin(0),
+                Op::TxUse(0, 1),
+                Op::TxGet(0, 0),
+                Op::TxUse(0, 0),
+                Op::TxSet(0, 0, vec![7; 4]),
+                Op::DropTable(1),
+                Op::Commit(0),
+            ],
+        ];
+        for ops in cases {
+            let fs = crate::mem_fs::MemFs::new();
+            Model::run(fs, Path::new("/db"), options(false), CAP, &ops);
+        }
+    }
+
+    /// What a thread ends with: table 0's keys, its snapshots, and its
+    /// tables.
+    type Ended = (State, Vec<(Snapshot, State)>, Named);
+
     /// Each thread has keys and a map of its own. A reopen in a thread
     /// becomes a compaction, since the threads share the store, and
     /// automatic compaction runs on the store's thread.
     fn threads_match(options: Options, ops: &[Vec<Op>]) {
         let tmp = tempfile::tempdir().unwrap();
         let store = Store::open_in_background(OsFs, tmp.path(), options).unwrap();
-        let ended: Vec<(State, Vec<(Snapshot, State)>)> = thread::scope(|scope| {
+        let ended: Vec<Ended> = thread::scope(|scope| {
             let threads: Vec<_> = ops
                 .iter()
                 .enumerate()
@@ -1120,15 +1909,16 @@ mod tests {
                                 check_snapshot(snapshot, t, state);
                             }
                         }
-                        (state, snapshots)
+                        check_named(store, t, &thread.named);
+                        (state, snapshots, thread.named)
                     })
                 })
                 .collect();
             threads.into_iter().map(|t| t.join().unwrap()).collect()
         });
-        let states: Vec<&State> = ended.iter().map(|(state, _)| state).collect();
+        let states: Vec<&State> = ended.iter().map(|(state, ..)| state).collect();
         let snapshots = || {
-            ended.iter().enumerate().flat_map(|(t, (_, snapshots))| {
+            ended.iter().enumerate().flat_map(|(t, (_, snapshots, _))| {
                 snapshots
                     .iter()
                     .map(move |(snapshot, state)| (t as u8, snapshot, state))
@@ -1142,8 +1932,9 @@ mod tests {
         store.verify().unwrap();
         drop(store);
         let store = Store::open_in_background(OsFs, tmp.path(), options).unwrap();
-        for (t, state) in states.iter().enumerate() {
+        for (t, (state, _, named)) in ended.iter().enumerate() {
             check(&store, t as u8, state);
+            check_named(&store, t as u8, named);
         }
         assert_eq!(store.len(), live);
         store.verify().unwrap();

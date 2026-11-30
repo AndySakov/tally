@@ -75,7 +75,7 @@ fn each_record<L: LogFile, E: From<Error>>(
         start,
         segment.end(),
         COMPACT_BUFFER,
-        &mut |_, _| {},
+        &mut |_, _, _| {},
         &mut each,
     )
 }
@@ -368,8 +368,8 @@ impl<F: Fs> Inner<F> {
         let mut left_behind = 0usize;
         // The index as published: a snapshot taken from now on reads the
         // list without them.
-        let tree = self.tree().clone();
-        tree.for_each(|_, entry| {
+        let tables = self.tables().clone();
+        tables.for_each(|_, _, entry| {
             if chosen.contains(&segments[segment_of(&segments, entry.offset)].base) {
                 left_behind += 1;
             }
@@ -422,9 +422,10 @@ impl<F: Fs> Inner<F> {
             if let Err(err) = removed {
                 // Still there, so listed again, for a later compaction.
                 let writing = self.writer();
+                let recount = self.recount(&writing);
                 let mut next = self.segments().to_vec();
                 for segment in segments.iter().filter(|s| chosen[i..].contains(&s.base)) {
-                    segment.set_dead(segment.len());
+                    segment.set_dead(segment.len(), recount);
                     next.push(Arc::clone(segment));
                 }
                 next.sort_by_key(|s| s.base);
@@ -475,9 +476,9 @@ impl<F: Fs> Inner<F> {
         // Where the index points into the chosen segments, in order: while
         // it is unchanged, a record is live if it is here, which spares a
         // lookup in a tree too big for the cache per record.
-        let walked = self.tree().clone();
+        let walked = self.tables().clone();
         let mut pointed = Vec::new();
-        walked.for_each(|_, entry| {
+        walked.for_each(|_, _, entry| {
             if chosen.contains(&segments[segment_of(segments, entry.offset)].base) {
                 pointed.push(entry.offset);
             }
@@ -491,15 +492,15 @@ impl<F: Fs> Inner<F> {
                 if self.stopping() {
                     return Err(Stop::Closing);
                 }
-                match read.op {
-                    IndexOp::Set { key } => {
+                match *read.op {
+                    IndexOp::Set { table, key } => {
                         while pointed.get(next).is_some_and(|&at| at < read.offset) {
                             next += 1;
                         }
-                        let live = if self.tree().same(&walked) {
+                        let live = if self.tables().same(&walked) {
                             pointed.get(next) == Some(&read.offset)
                         } else {
-                            self.entry(key)
+                            self.entry(table, key)
                                 .is_some_and(|entry| entry.offset == read.offset)
                         };
                         if live {
@@ -508,7 +509,7 @@ impl<F: Fs> Inner<F> {
                                 place: Place::Top,
                                 ..read.header.fields()
                             };
-                            hint.push(fields, key)?;
+                            hint.push(fields, read.stored_key())?;
                             move_header(read.header_bytes, base + written + buffer.len() as u64);
                             buffer.extend_from_slice(read.header_bytes);
                             buffer.extend_from_slice(read.payload);
@@ -519,11 +520,18 @@ impl<F: Fs> Inner<F> {
                             }
                         }
                     }
-                    IndexOp::Delete { key } => {
-                        if self.entry(key).is_none() {
-                            match self.kept_set_of(segments, chosen, input.base, key)? {
+                    IndexOp::Delete { table, key } => {
+                        // A dropped table's Sets are dead wherever they are:
+                        // its Deletes have nothing to hide.
+                        let (exists, live) = {
+                            let tables = self.tables();
+                            (tables.has(table), tables.entry(table, key).is_some())
+                        };
+                        if exists && !live {
+                            let stored = read.stored_key();
+                            match self.kept_set_of(segments, chosen, input.base, stored)? {
                                 Some(against) => {
-                                    carry.insert(Key::try_from(*key).expect("a key"));
+                                    carry.insert((table, Key::try_from(key).expect("a key")));
                                     carried_against.insert(against);
                                 }
                                 None => dropped_delete = true,
@@ -541,9 +549,9 @@ impl<F: Fs> Inner<F> {
             }
         }
         let mut carried = 0;
-        for key in carry {
-            let op = Op::Delete { key };
-            hint.push(op.fields(), op.key().as_bytes())?;
+        for (table, key) in carry {
+            let op = Op::Delete { table, key };
+            hint.push(op.fields(), &op.stored_key())?;
             let at = buffer.len();
             let offset = base + written + at as u64;
             encode_op(&op, Place::Top, offset, &mut buffer);
@@ -624,8 +632,8 @@ impl<F: Fs> Inner<F> {
             }
         }
         each_record::<_, Error>(segment, from, |read| {
-            if let IndexOp::Set { key } = read.op {
-                keys.add(key);
+            if let IndexOp::Set { .. } = read.op {
+                keys.add(read.stored_key());
             }
             Ok(())
         })?;
@@ -641,21 +649,36 @@ impl<F: Fs> Inner<F> {
     /// is the bytes of them all.
     fn repoint(&self, output: &Segment<F::File>, moved: &[(u64, u64)], copied: u64) {
         let mut pointed = 0;
-        let mut after: Option<Box<[u8]>> = None;
-        while !moved.is_empty() {
-            #[cfg(test)]
-            self.between(Phase::Repointing);
-            let mut tree = hold(&self.indexing);
-            let lower = after.as_deref().map_or(Bound::Unbounded, Bound::Excluded);
-            let (next, bytes) = tree.repoint(lower, REPOINT_LEAVES, moved);
-            if bytes > 0 {
-                self.publish(&tree);
+        let ids: Vec<u32> = hold(&self.indexing).trees().map(|(id, _)| id).collect();
+        for id in ids {
+            if hold(&self.indexing)
+                .tree(id)
+                .is_none_or(|tree| tree.len() == 0)
+            {
+                continue;
             }
-            drop(tree);
-            pointed += bytes;
-            match next {
-                Some(key) => after = Some(key),
-                None => break,
+            let mut after: Option<Box<[u8]>> = None;
+            while !moved.is_empty() {
+                #[cfg(test)]
+                self.between(Phase::Repointing);
+                let mut tables = hold(&self.indexing);
+                // A table dropped since has nothing to point at the copies.
+                let Some(tree) = tables.tree(id) else {
+                    break;
+                };
+                let mut tree = tree.clone();
+                let lower = after.as_deref().map_or(Bound::Unbounded, Bound::Excluded);
+                let (next, bytes) = tree.repoint(lower, REPOINT_LEAVES, moved);
+                if bytes > 0 {
+                    *tables.tree_mut(id).expect("held since") = tree;
+                    self.publish(&tables);
+                }
+                drop(tables);
+                pointed += bytes;
+                match next {
+                    Some(key) => after = Some(key),
+                    None => break,
+                }
             }
         }
         output.add_dead(copied - pointed);

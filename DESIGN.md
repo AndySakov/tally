@@ -38,7 +38,7 @@ The log is a sequence of append-only segment files (see Segments). Each starts w
 | Bits | Mask   | Meaning |
 | ---- | ------ | ------- |
 | 0, 1 | `0x03` | kind: `1` Set, `2` Delete, `3` Batch; `0` is invalid |
-| 2    | `0x04` | reserved for tables, not built yet |
+| 2    | `0x04` | table: on Set and Delete records of a named table, whose key starts with the table's id (see Tables) |
 | 3    | `0x08` | synced: on a record written on its own, the segment was durable up to where it starts before it could be read in the log (see Sync modes) |
 | 4, 5 | `0x30` | reserved, zero |
 | 6    | `0x40` | inside a batch: on Set and Delete records in a Batch's body |
@@ -48,7 +48,7 @@ A Set is `0x01`, a Delete `0x02`, a Batch `0x03`, and a Set or Delete inside a b
 
 - Any reserved bit is `Unsupported` (`UnknownType`): a newer tally wrote it, so it is never truncated or moved aside. Reserved bits are checked before kind, so a later format can give kind `0` a meaning under a reserved bit.
 - Kind `0` is `ZeroType` corruption. A zero-filled region still reads as this, since `0x00` has no reserved bit set.
-- A flag on a kind that can't have it, compressed on a Delete or a Batch, inside a batch on a Batch, or synced inside a batch, is `BadFlags` corruption: the checksum passed, so these are the bytes written, and no tally writes them.
+- A flag on a kind that can't have it, compressed on a Delete or a Batch, table or inside a batch on a Batch, or synced inside a batch, is `BadFlags` corruption: the checksum passed, so these are the bytes written, and no tally writes them.
 
 Version 3 of the format put `3` in the high nibble of every type byte. Those bits are reserved now, so a record of version 3 reads as `Unsupported`, never as a record of this version, though its segment's header refuses it first.
 
@@ -496,6 +496,35 @@ Measured on the M1 Pro at a load average of 4.7 to 7.5, with 16-byte keys and ab
 
 `Store::retain` and `retain_in` are not atomic. They walk the range in key order in batches of 1,024 keys. Each batch takes a snapshot, registered as a transaction's is, calls `keep` once for each key, and commits its deletes as one write. The leader deletes each key unless a write since that snapshot, or earlier in the group, changed it: a key written after its batch's snapshot is left as that write left it, so every key deleted held the value `keep` judged. A reader sees a batch's deletes all or none. Keys added behind the walk are not judged. It never returns `Conflict`; a batch whose start expired is judged again from a new snapshot at the same key, so `keep` can be called more than once for a key and must tolerate repeats if it has side effects. Under writes that keep the history at its cap, that retry has no bound. It stops at the first error, and the batches before it stay deleted. For all or nothing, use `Transaction::retain_in`.
 
+## Tables
+
+`Store::table(name)` opens the named table `name`, creating it if the store has none of that name, and returns a `Table`: the store and the table's id, `Copy`, with the store's reads and writes. Each table is a key space of its own. Table 0, which the store's own methods read and write, has no name. A name is a key: 1 to 1,024 bytes. `drop_table` removes a table and every key of it, `rename_table` gives one another name, and `table_names` lists them in byte order.
+
+**On disk.** A Set or Delete of a named table has `TABLE` in its type, and its key starts with the table's id in LEB128, the shortest encoding, before the user key; `key_len` counts both. Ids 3 to 127 take a byte, up to 16,383 two, and so on to five. A record of table 0 is as it was. A `key_len` of 0 is `EmptyKey`, as on any Set or Delete. `TABLE` on a Batch, an id of 0, one encoded longer than it needs, more than 5 bytes of id or an id over `u32::MAX`, or no user key after the id, is `BadFlags` corruption; a user key over 1,024 bytes is `OverLimit`. A hint entry is a record's, so it carries the same key.
+
+**The catalog** is two tables of its own:
+
+| Table | Key | Value |
+| --- | --- | --- |
+| 1 | the name | the table's id, u32 LE |
+| 2 | `next_id` | the next id to hand out, u32 LE |
+
+- A create is one append of a Batch of the name's Set and `next_id`'s; a rename a Batch of the old name's Delete and the new name's Set, with the same id; a drop the name's Delete. A crash keeps each whole or not at all. A create of a 1-byte name takes 83 bytes, a rename 73, a drop 21.
+- Ids start at 3 and are never handed out twice, even once a compaction removes the name that held one: `next_id` is always live. A store with no `next_id` hands out 3 first. When the next would be `u32::MAX`, a create fails with `TablesExhausted`, so ids 3 to `u32::MAX - 1` exist, 2^32 - 4 of them.
+- The leader resolves catalog writes in queue order with the group's earlier ones in view: a create of a name the catalog or the group has returns its id and writes nothing, so two creates of one name make one table; a write to a table dropped earlier, in the group or before, fails with `NoSuchTable`, and none of its ops are kept. Opening a name that exists takes the catalog's read lock and no file-system call, and on a poisoned store still works; a create on one fails `Poisoned`.
+
+**Recovery** reads the catalog once the whole log is applied, not as it goes: a partial compaction copies a name's Set to the log's end, past records of its table in a kept segment. `open` builds a tree for every id it meets, reads each catalog value from the log, and drops every tree whose id the catalog does not name, so a dropped table's records count as dead. A catalog value that is not 4 bytes, an id below 3 or at or above `next_id`, or two names with one id, is `Catalog` corruption at its record. A store written before tables has no record with `TABLE`, since every earlier build refused the bit: it reads as table 0's, with no tables.
+
+**Index.** One tree per table: table 0's as before, and the others in a map by id behind an `Arc`, with the catalog, decoded. A snapshot, a transaction and an iterator take all three at once, so a batch across tables is seen whole or not at all. A group that writes only table 0 never touches the map.
+
+**Drop.** The name's Delete removes the table's tree when its group publishes. No Delete is written for its keys. The caller then walks the dropped tree, holding only its `Arc`, and sums every record it pointed at by segment, so a drop of a large table makes no write wait. It adds the sums under the writer lock, to each segment no recount has set the dead bytes of since the group published: a recount from the index, at `open` or after a failed hint, or a segment listed again whole after a failed remove, has already counted the table's records there. A snapshot taken before keeps reading the table. A handle to it reads it empty and fails every write with `NoSuchTable`, even one that would write nothing, and never reaches a table created later under the name.
+
+**Compaction** copies the live records of every table and repoints each tree. A dropped table's Sets have no tree pointing at them, so they are not copied, and its Deletes are not carried: a Set they hide is of a table the catalog no longer names, which a rebuild drops. A catalog Delete is carried as any Delete is. A drop, rename or create while a compaction has copied but not repointed lands after the copies in the log, so a rebuild sees it last; the copies of a table dropped in between are never repointed, and count as dead.
+
+**Transactions.** `Transaction::table` gives a view of a table in the transaction's snapshot, where a table created since reads empty. The history keeps each table's last drop, at 96 bytes. A transaction that read anything of a table dropped since it began fails with `Conflict`, even a range that held nothing; one that writes a table no longer in the catalog fails with `NoSuchTable`, checked first.
+
+**`len`.** `Table::len` is its tree's count, exact as of now. `Store::len` and `is_empty` count table 0 only.
+
 ## Errors
 
 One error enum, marked `#[non_exhaustive]` so variants can be added without breaking callers. Grouped by what the caller can do:
@@ -508,7 +537,8 @@ One error enum, marked `#[non_exhaustive]` so variants can be added without brea
 | Invalid input | empty key, over the limit                          | fix the input                             |
 | Locked        | store already open in another `Store` or process   | close the other one, or wait              |
 | Poisoned      | an earlier fsync, directory fsync or truncate failed | reopen the store                       |
-| Conflict      | a transaction read a key a later commit wrote, or began so long ago that the record of what was written since was dropped | run the transaction again from its start |
+| Conflict      | a transaction read a key a later commit wrote, or of a table a later commit dropped, or began so long ago that the record of what was written since was dropped | run the transaction again from its start |
+| Tables        | `NoSuchTable`: a write to a dropped table, or a rename of a missing name; `TableExists`: a rename to a taken name; `TablesExhausted`: every id handed out | open the table again by name, or pick another name |
 
 Bugs (broken internal invariants) panic. Errors are for failures that can happen when the code is correct. A failed `fsync`, directory fsync or truncate after a failed write returns its error and also poisons the store (see Durability contract). A thread that panics while holding the writer lock, a leader or a compaction, poisons the store too, since it may have left the log half changed. A panic on the compaction thread ends the thread and wakes any write stalled on it, which then fails with `Poisoned`; reads go on. A leader that panics before its group's results go out fails every write in the group with `Poisoned`, so no thread waits forever.
 

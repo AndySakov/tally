@@ -79,6 +79,7 @@ fn record(op: Inner, state: &mut State) -> Option<Record> {
             let v = Value::try_from(&value[..]).ok()?;
             state.insert(k, value);
             Some(Record::Set {
+                table: 0,
                 key: key(k),
                 value: v,
                 compressed: false,
@@ -86,7 +87,10 @@ fn record(op: Inner, state: &mut State) -> Option<Record> {
         }
         Inner::Delete { key: k } => {
             state.remove(&k);
-            Some(Record::Delete { key: key(k) })
+            Some(Record::Delete {
+                table: 0,
+                key: key(k),
+            })
         }
     }
 }

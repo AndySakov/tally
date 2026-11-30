@@ -5,7 +5,8 @@ use std::ops::{Bound, RangeBounds};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use super::{Inner, Segment, Segments, holding, read_set};
+use super::tables::Tables;
+use super::{Inner, Segment, Segments, Table, holding, read_set};
 use crate::fs::{Fs, OsFs};
 use crate::index::{Entry, Tree};
 use crate::{Error, Key, Value};
@@ -22,20 +23,31 @@ use crate::{Error, Key, Value};
 /// snapshot, and every clone of it, is dropped. It holds no lock: writes,
 /// compaction and other snapshots go on.
 ///
+/// It holds every table as it was, and reads one: table 0, from
+/// [`Store::snapshot`](crate::Store::snapshot), or the one
+/// [`table`](Self::table) views.
+///
 /// On the real file system it is `Send` and `Sync`, and cloning it is
 /// O(1).
 pub struct Snapshot<F: Fs = OsFs> {
+    tables: Tables,
+    /// The table it reads, and its tree: empty if it had none.
+    table: u32,
     pub(super) tree: Tree,
     segments: Segments<F::File>,
     poisoned: Arc<AtomicBool>,
+    store: u64,
 }
 
 impl<F: Fs> Clone for Snapshot<F> {
     fn clone(&self) -> Self {
         Snapshot {
+            tables: self.tables.clone(),
+            table: self.table,
             tree: self.tree.clone(),
             segments: Arc::clone(&self.segments),
             poisoned: Arc::clone(&self.poisoned),
+            store: self.store,
         }
     }
 }
@@ -68,11 +80,19 @@ impl<F: Fs> Snapshot<F> {
     /// as [`Store::get`](crate::Store::get) reads one. `Poisoned` for a
     /// write a failed sync has since cut from the log.
     pub fn get(&self, key: &Key) -> Result<Option<Value>, Error> {
-        let Some(entry) = self.tree.get(key.as_bytes()) else {
-            return Ok(None);
-        };
-        self.read(&entry, key.as_bytes())
-            .map(|(_, value)| Some(value))
+        self.get_in(self.table, key)
+    }
+
+    /// The same moment, read in `table`: empty if it had not been created
+    /// then, or had been dropped. O(1). Panics if `table` is another
+    /// store's.
+    pub fn table(&self, table: &Table<'_, F>) -> Snapshot<F> {
+        assert_eq!(table.store.id, self.store, "a table of another store");
+        Snapshot {
+            table: table.id,
+            tree: self.tree_of(table.id).cloned().unwrap_or_default(),
+            ..self.clone()
+        }
     }
 
     /// The live keys within `range` and their values, in byte order of
@@ -98,9 +118,26 @@ impl<F: Fs> Snapshot<F> {
     }
 
     /// How many keys were live.
-    #[expect(clippy::len_without_is_empty)]
     pub fn len(&self) -> u64 {
         self.tree.len()
+    }
+
+    /// Whether no key was live.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The tree of `table`, if it had one.
+    pub(super) fn tree_of(&self, table: u32) -> Option<&Tree> {
+        self.tables.tree(table)
+    }
+
+    pub(super) fn get_in(&self, table: u32, key: &Key) -> Result<Option<Value>, Error> {
+        let Some(entry) = self.tables.entry(table, key.as_bytes()) else {
+            return Ok(None);
+        };
+        self.read_in(table, &entry, key.as_bytes())
+            .map(|(_, value)| Some(value))
     }
 
     fn iter_from(&self, lower: Bound<Box<[u8]>>, upper: Bound<Box<[u8]>>) -> Iter<F> {
@@ -118,13 +155,24 @@ impl<F: Fs> Snapshot<F> {
     /// lies past where a failed sync cut its segment back, as does one
     /// whose read fails because the cut landed while it read.
     pub(super) fn read(&self, entry: &Entry, key: &[u8]) -> Result<(Key, Value), Error> {
+        self.read_in(self.table, entry, key)
+    }
+
+    /// `read`, for a key of `table`.
+    pub(super) fn read_in(
+        &self,
+        table: u32,
+        entry: &Entry,
+        key: &[u8],
+    ) -> Result<(Key, Value), Error> {
         let Some(segment) = holding(&self.segments, entry.offset) else {
             if self.poisoned.load(Ordering::Acquire) {
                 return Err(Error::Poisoned);
             }
             panic!("a snapshot's entry points outside its segments");
         };
-        read_set(&**segment, entry, key).map_err(|err| cut(segment, entry, &self.poisoned, err))
+        read_set(&**segment, entry, table, key)
+            .map_err(|err| cut(segment, entry, &self.poisoned, err))
     }
 }
 
@@ -213,11 +261,14 @@ impl<F: Fs> Inner<F> {
 
     /// `snapshot`, and the end of the last group of writes it holds.
     pub(crate) fn snapshot_at(&self) -> (Snapshot<F>, u64) {
-        let tree = self.tree();
+        let tables = self.tables();
         let snapshot = Snapshot {
-            tree: tree.clone(),
+            tree: tables.tree(0).expect("table 0").clone(),
+            tables: tables.clone(),
+            table: 0,
             segments: self.segments(),
             poisoned: Arc::clone(&self.poisoned),
+            store: self.id,
         };
         (snapshot, self.published_end.load(Ordering::Relaxed))
     }

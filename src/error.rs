@@ -70,7 +70,15 @@ pub enum CorruptionReason {
     /// A record's type byte has a flag its kind cannot have, such as
     /// compressed on a Delete or inside a batch on a Batch, or a compressed
     /// value too short for its codec byte and length, or of length zero.
+    /// Or a named table's key whose table id is 0, takes more bytes than
+    /// it needs, does not fit a u32, or has no key after it.
     BadFlags,
+    /// The records of the table catalog pass their checksums but say what
+    /// no tally writes: an id that is not 4 bytes, below 3 or not below
+    /// the next id to hand out, two names of one id, or a next id below 3.
+    /// Reported at the record. The records are intact, so there is nothing
+    /// for `repair` to cut: restore the store from a copy.
+    Catalog,
 }
 
 impl Display for CorruptionReason {
@@ -99,6 +107,7 @@ impl Display for CorruptionReason {
             CorruptionReason::Parity => write!(f, "a sealed segment's parity is damaged"),
             CorruptionReason::Decompress => write!(f, "compressed value does not decompress"),
             CorruptionReason::BadFlags => write!(f, "record flags do not fit its type"),
+            CorruptionReason::Catalog => write!(f, "the table catalog is inconsistent"),
         }
     }
 }
@@ -175,8 +184,16 @@ pub enum Error {
     /// A transaction's commit wrote nothing: a write committed after it
     /// began set or deleted a key it read, or one inside a range it read,
     /// or it began so long ago that the record of what was written since
-    /// was dropped. Run it again from the start.
+    /// was dropped, or a table it read was dropped since. Run it again
+    /// from the start.
     Conflict,
+    /// A write to a table that has been dropped, or a rename of a name no
+    /// table has. Nothing was written.
+    NoSuchTable,
+    /// A rename to a name a table already has. Nothing was written.
+    TableExists,
+    /// Every table id has been handed out: ids are never reused.
+    TablesExhausted,
 }
 
 impl Display for Error {
@@ -204,6 +221,9 @@ impl Display for Error {
                 f,
                 "a key this transaction read was written after it began; run it again"
             ),
+            Error::NoSuchTable => write!(f, "no such table: it was dropped, or never created"),
+            Error::TableExists => write!(f, "a table already has that name"),
+            Error::TablesExhausted => write!(f, "every table id has been handed out"),
             Error::SideFileExists(path) => write!(
                 f,
                 "{} already holds bytes from an earlier repair; move it aside and rerun repair",

@@ -211,6 +211,31 @@ fn get(c: &mut Criterion) {
         group.bench_with_input(BenchmarkId::new("miss", n), &n, |b, _| {
             b.iter(|| black_box(store.get(&missing).unwrap()))
         });
+
+        if n == 1_000_000 {
+            let table = store.table("t").unwrap();
+            for chunk in keys.chunks(10_000) {
+                let mut batch = Batch::new();
+                for k in chunk {
+                    batch.set_in(
+                        &table,
+                        Key::try_from(k.as_bytes()).unwrap(),
+                        value(value_len),
+                    );
+                }
+                store.write(batch).unwrap();
+            }
+            let hit = format!("hit in a named table, {value_len}B value, warm cache");
+            group.bench_with_input(BenchmarkId::new(hit, n), &n, |b, _| {
+                b.iter(|| {
+                    i = (i + 7919) % keys.len();
+                    black_box(table.get(&keys[i]).unwrap())
+                })
+            });
+            group.bench_with_input(BenchmarkId::new("miss in a named table", n), &n, |b, _| {
+                b.iter(|| black_box(table.get(&missing).unwrap()))
+            });
+        }
     }
     group.finish();
 }

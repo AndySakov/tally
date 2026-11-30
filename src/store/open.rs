@@ -5,6 +5,7 @@ use std::io::{self, ErrorKind, Read};
 use std::mem;
 use std::path::{Path, PathBuf};
 
+use super::tables::Indexes;
 use super::{
     LOG_FILE_NAME, hint_not_written, push_entry, remove_if_present,
     repair::copy_to_end,
@@ -12,9 +13,9 @@ use super::{
 };
 use crate::fs::{Fs, LogFile};
 use crate::hint;
-use crate::index::{Entry, Index};
+use crate::index::Entry;
 use crate::manifest::{self, NEW_MANIFEST_NAME};
-use crate::record::Kind;
+use crate::record::{Kind, split_key};
 use crate::segment::{
     FILE_HEADER_LEN, FileHeader, Segment, active_hint_name, check_file_header, hint_name, log_name,
     parse_active_hint_name, parse_compact_name, parse_hint_name, parse_log_name, parse_parity_name,
@@ -154,7 +155,7 @@ pub(super) fn load<F: Fs>(
     dir: &Path,
     segments: &mut [Segment<F::File>],
     spill_at: usize,
-) -> Result<(Index, ActiveHint<F::File>), Error> {
+) -> Result<(Indexes, ActiveHint<F::File>), Error> {
     loop {
         match try_load(fs, dir, segments, spill_at)? {
             Loaded::Index(index, active) => return Ok((index, active.map(|hint| *hint))),
@@ -173,7 +174,7 @@ type ActiveHint<L> = Option<hint::Writer<L>>;
 
 enum Loaded<L: LogFile> {
     /// With the newest segment's hint, if it is streamed.
-    Index(Index, Option<Box<hint::Writer<L>>>),
+    Index(Indexes, Option<Box<hint::Writer<L>>>),
     /// The hint of the segment at this base can't be used.
     BadHint(u64, hint::Invalid),
 }
@@ -196,7 +197,7 @@ fn try_load<F: Fs>(
         };
         hints.push(hint);
     }
-    let mut index = Index::new();
+    let mut index = Indexes::new();
     let newest = segments.len() - 1;
     let mut active = None;
     for (i, (segment, hint)) in segments.iter_mut().zip(hints).enumerate() {
@@ -257,7 +258,7 @@ fn try_load<F: Fs>(
                         segment.base,
                         hint,
                         read.header.fields(),
-                        read.op.key(),
+                        read.stored_key(),
                     )
                 {
                     hint_not_written(segment.base, &err);
@@ -321,7 +322,7 @@ pub(super) fn read_hint<L: LogFile>(
     file: &impl LogFile,
     trailer: hint::Trailer,
     segment: &Segment<L>,
-    index: &mut Index,
+    index: &mut Indexes,
     window: usize,
     threads: usize,
 ) -> Result<(u64, hint::Tail), hint::Invalid> {
@@ -334,7 +335,8 @@ pub(super) fn read_hint<L: LogFile>(
                 Kind::Delete => None,
                 Kind::Batch => return,
             };
-            changes.push(key, entry);
+            let (table, key) = split_key(fields.in_table, key).expect("read_entries checked it");
+            changes.push(table, key, entry);
             if changes.len() == window {
                 sent(mem::take(&mut changes));
             }

@@ -21,7 +21,7 @@ pub(crate) const FILE_HEADER_LEN: u64 = 17;
 const MAGIC: &[u8; 4] = b"TLYS";
 const VERSION: u8 = 4;
 
-fn file_header(base: u64) -> [u8; FILE_HEADER_LEN as usize] {
+pub(crate) fn file_header(base: u64) -> [u8; FILE_HEADER_LEN as usize] {
     let mut header = [0u8; FILE_HEADER_LEN as usize];
     header[..4].copy_from_slice(MAGIC);
     header[4] = VERSION;
@@ -171,6 +171,8 @@ pub(crate) struct Segment<L> {
     synced: AtomicU64,
     /// Bytes in the file no live key points at.
     dead: AtomicU64,
+    /// The store's recount that last set `dead`, 0 before any.
+    recounted: AtomicU64,
     /// Of those, the Delete records a compaction copied here because an
     /// older segment may hold a Set they hide: cleaning this segment again
     /// would copy them again, until one of those segments is cleaned.
@@ -188,6 +190,7 @@ impl<L> Segment<L> {
             len: AtomicU64::new(len),
             synced: AtomicU64::new(len),
             dead: AtomicU64::new(0),
+            recounted: AtomicU64::new(0),
             carried: Mutex::default(),
             sets: OnceLock::new(),
         }
@@ -235,11 +238,23 @@ impl<L> Segment<L> {
     }
 
     pub fn add_dead(&self, bytes: u64) {
-        self.dead.fetch_add(bytes, Ordering::Relaxed);
+        let dead = self.dead.fetch_add(bytes, Ordering::Relaxed) + bytes;
+        debug_assert!(
+            dead <= self.len(),
+            "segment {}: {dead} dead of {}",
+            self.base,
+            self.len()
+        );
     }
 
-    pub fn set_dead(&self, bytes: u64) {
+    /// Sets the dead bytes, as recount `recount` found them.
+    pub fn set_dead(&self, bytes: u64, recount: u64) {
         self.dead.store(bytes, Ordering::Relaxed);
+        self.recounted.store(recount, Ordering::Relaxed);
+    }
+
+    pub fn recounted(&self) -> u64 {
+        self.recounted.load(Ordering::Relaxed)
     }
 
     /// The dead bytes cleaning it would give back.

@@ -8,8 +8,9 @@ use std::{mem, thread};
 
 use crc_fast::{CrcAlgorithm, Digest};
 
+use super::tables::Indexes;
 use crate::fs::{LogFile, buffer_for};
-use crate::index::{Entry, Index};
+use crate::index::Entry;
 use crate::record::{
     HEADER_LEN, Header, IndexOp, Place, check_payload, decode_header, index_op, record_len,
     starts_a_record, starts_a_synced_record,
@@ -69,7 +70,7 @@ pub(super) struct Scan {
 /// it stops the scan.
 pub(super) fn scan(
     file: &impl LogFile,
-    index: &mut Index,
+    index: &mut Indexes,
     start: u64,
     len: u64,
     newest: bool,
@@ -177,7 +178,7 @@ fn is_valid(
 /// read, a window at a time, on `threads` more.
 pub(super) fn scan_on(
     file: &impl LogFile,
-    index: &mut Index,
+    index: &mut Indexes,
     start: u64,
     len: u64,
     threads: usize,
@@ -189,7 +190,7 @@ pub(super) fn scan_on(
             start,
             len,
             SCAN_BUFFER,
-            &mut |key, entry| apply(index, key, entry),
+            &mut |table, key, entry| index.apply(table, key, entry),
             record,
         );
     }
@@ -200,8 +201,8 @@ pub(super) fn scan_on(
             start,
             len,
             SCAN_BUFFER,
-            &mut |key, entry| {
-                window.push(key, entry);
+            &mut |table, key, entry| {
+                window.push(table, key, entry);
                 if window.len() == WINDOW {
                     sent(mem::take(&mut window));
                 }
@@ -219,7 +220,7 @@ pub(super) fn scan_on(
 /// once on one thread, else applied by `threads` threads while `read`
 /// reads on, one window behind.
 pub(super) fn applying<T>(
-    index: &mut Index,
+    index: &mut Indexes,
     threads: usize,
     read: impl FnOnce(&mut dyn FnMut(Window)) -> T,
 ) -> T {
@@ -254,6 +255,14 @@ pub(super) struct Scanned<'r> {
     pub payload: &'r [u8],
 }
 
+impl Scanned<'_> {
+    /// The key as stored, after the table's id if it has one. None for a
+    /// Batch.
+    pub fn stored_key(&self) -> &[u8] {
+        &self.payload[..usize::from(self.header.fields().key_len)]
+    }
+}
+
 /// Reads the records from `start` to `len` through a buffer of up to
 /// `buffer` bytes. Calls `record` with every record read, and `sink` with
 /// the key and new index entry, `None` for a Delete, of each Set and Delete
@@ -263,7 +272,7 @@ pub(super) fn scan_into<E: From<Error>>(
     start: u64,
     len: u64,
     buffer: usize,
-    sink: &mut impl FnMut(&[u8], Option<Entry>),
+    sink: &mut impl FnMut(u32, &[u8], Option<Entry>),
     record: &mut impl FnMut(Scanned) -> Result<(), E>,
 ) -> Result<(), E> {
     let mut reader = Reader {
@@ -278,8 +287,8 @@ pub(super) fn scan_into<E: From<Error>>(
         let op = reader.show(offset, header, record)?;
         let record_len = header.record_len();
         let IndexOp::Batch { body_len } = op else {
-            let (key, entry) = change(offset, header, op);
-            sink(key, entry);
+            let (table, key, entry) = change(offset, header, op);
+            sink(table, key, entry);
             offset += record_len;
             continue;
         };
@@ -298,12 +307,12 @@ pub(super) fn scan_into<E: From<Error>>(
                 .next(at, body_end, Place::Inner)
                 .map_err(|err| err.moved_to(offset))?;
             let op = reader.show(at, header, record)?;
-            let (key, entry) = change(at, header, op);
-            batch.push(key, entry);
+            let (table, key, entry) = change(at, header, op);
+            batch.push(table, key, entry);
             at += header.record_len();
         }
-        for (key, entry) in batch.changes() {
-            sink(key, entry);
+        for (table, key, entry) in batch.changes() {
+            sink(table, key, entry);
         }
         batch.clear();
         offset = body_end;
@@ -311,12 +320,12 @@ pub(super) fn scan_into<E: From<Error>>(
     Ok(())
 }
 
-/// The key of the Set or Delete record at `offset`, and its index entry,
-/// `None` for a Delete.
-fn change(offset: u64, header: Header, op: IndexOp<'_>) -> (&[u8], Option<Entry>) {
+/// The table and key of the Set or Delete record at `offset`, and its
+/// index entry, `None` for a Delete.
+fn change(offset: u64, header: Header, op: IndexOp<'_>) -> (u32, &[u8], Option<Entry>) {
     match op {
-        IndexOp::Set { key } => (key, Some(Entry::new(offset, header.fields()))),
-        IndexOp::Delete { key } => (key, None),
+        IndexOp::Set { table, key } => (table, key, Some(Entry::new(offset, header.fields()))),
+        IndexOp::Delete { table, key } => (table, key, None),
         IndexOp::Batch { .. } => unreachable!("scan_into reads a batch's records itself"),
     }
 }
@@ -333,7 +342,9 @@ fn bad_batch_at(offset: u64) -> Error {
 #[derive(Default)]
 pub(super) struct Window {
     keys: Vec<u8>,
-    changes: Vec<(usize, Option<Entry>)>,
+    changes: Vec<(u32, usize, Option<Entry>)>,
+    /// Whether a change is to a table other than table 0.
+    named: bool,
 }
 
 impl Window {
@@ -341,38 +352,35 @@ impl Window {
         self.changes.len()
     }
 
-    pub(super) fn push(&mut self, key: &[u8], entry: Option<Entry>) {
+    pub(super) fn push(&mut self, table: u32, key: &[u8], entry: Option<Entry>) {
         self.keys.extend_from_slice(key);
-        self.changes.push((self.keys.len(), entry));
+        self.changes.push((table, self.keys.len(), entry));
+        self.named |= table != 0;
     }
 
-    fn changes(&self) -> impl Iterator<Item = (&[u8], Option<Entry>)> {
+    fn changes(&self) -> impl Iterator<Item = (u32, &[u8], Option<Entry>)> {
         let mut start = 0;
-        self.changes.iter().map(move |&(end, entry)| {
+        self.changes.iter().map(move |&(table, end, entry)| {
             let key = &self.keys[start..end];
             start = end;
-            (key, entry)
+            (table, key, entry)
         })
     }
 
     fn clear(&mut self) {
         self.keys.clear();
         self.changes.clear();
+        self.named = false;
     }
 
-    pub(super) fn apply_to(self, index: &mut Index, threads: usize) {
-        let changes: Vec<_> = self.changes().collect();
-        index.apply_in_order(threads, &changes);
-    }
-}
-
-fn apply(index: &mut Index, key: &[u8], entry: Option<Entry>) {
-    match entry {
-        Some(entry) => {
-            index.insert(key, entry);
-        }
-        None => {
-            index.remove(key);
+    /// A window of table 0's changes alone goes to its index as it is.
+    pub(super) fn apply_to(self, index: &mut Indexes, threads: usize) {
+        if self.named {
+            let changes: Vec<_> = self.changes().collect();
+            index.apply_tables(threads, &changes);
+        } else {
+            let changes: Vec<_> = self.changes().map(|(_, key, entry)| (key, entry)).collect();
+            index.apply_default(threads, &changes);
         }
     }
 }

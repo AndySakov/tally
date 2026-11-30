@@ -6,7 +6,7 @@
 //! Unlike the kill test this sees fsync: a write that was never synced is
 //! gone after the cut, so a missing `sync` fails here.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZero;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
@@ -24,7 +24,9 @@ use crate::segment::{
     FILE_HEADER_LEN, hint_name, log_name, parity_name, parse_parity_name, segment_file,
 };
 use crate::store::{LOG_FILE_NAME, Phase};
-use crate::{AutoCompact, Compression, Error, Key, Options, Repaired, SideFile, Store, Value};
+use crate::{
+    AutoCompact, Batch, Compression, Error, Key, Options, Repaired, SideFile, Store, Value,
+};
 
 const DIR: &str = "/db";
 
@@ -475,6 +477,29 @@ fn check_recovery(
     depth: u32,
     context: &str,
 ) -> usize {
+    check_recovery_by(
+        snapshot,
+        cut,
+        options,
+        depth,
+        context,
+        &|disk, cut, context| {
+            recover(disk, cut, candidates, options, context);
+        },
+    )
+}
+
+/// Runs `check` on the disk `cut` leaves of `snapshot`, and with
+/// `depth > 0`, first on every disk a cut at a step of that recovery
+/// leaves, to that depth. Returns how many disks it checked.
+fn check_recovery_by(
+    snapshot: &Disk,
+    cut: Cut,
+    options: Options,
+    depth: u32,
+    context: &str,
+    check: &dyn Fn(&Disk, Cut, &str),
+) -> usize {
     let dir = Path::new(DIR);
     let mut checked = 1;
     if depth > 0 {
@@ -488,12 +513,11 @@ fn check_recovery(
             for inner_cut in inner.cuts() {
                 let context = format!("{context}, recovery cut before step {step} {inner_cut:?}");
                 checked +=
-                    check_recovery(&inner, inner_cut, candidates, options, depth - 1, &context);
+                    check_recovery_by(&inner, inner_cut, options, depth - 1, &context, check);
             }
         }
     }
-
-    recover(snapshot, cut, candidates, options, context);
+    check(snapshot, cut, context);
     checked
 }
 
@@ -932,14 +956,17 @@ fn random_workloads_lose_no_acknowledged_write_to_a_power_cut() {
 fn log_with_a_corrupt_middle() -> Vec<u8> {
     let records = [
         Record::Set {
+            table: 0,
             key: Key::try_from(&b"a"[..]).unwrap(),
             value: Value::try_from(&b"hi"[..]).unwrap(),
             compressed: false,
         },
         Record::Delete {
+            table: 0,
             key: Key::try_from(&b"a"[..]).unwrap(),
         },
         Record::Set {
+            table: 0,
             key: Key::try_from(&b"b"[..]).unwrap(),
             value: Value::try_from(&b"2"[..]).unwrap(),
             compressed: false,
@@ -1032,6 +1059,7 @@ fn a_power_cut_while_repairing_a_segment_header_never_loses_a_byte() {
     let set = |k: &[u8], v: &[u8], at: u64| {
         let mut bytes = Vec::new();
         let record = Record::Set {
+            table: 0,
             key: Key::try_from(k).unwrap(),
             value: Value::try_from(v).unwrap(),
             compressed: false,
@@ -1109,6 +1137,7 @@ fn what_open_reads_survives_a_power_cut() {
     let mut unsynced = Vec::new();
     encode(
         &Record::Set {
+            table: 0,
             key: key(2),
             value: Value::try_from(&b"unsynced"[..]).unwrap(),
             compressed: false,
@@ -1293,4 +1322,284 @@ fn a_power_cut_while_repair_restores_from_parity_never_loses_a_byte() {
             check_parity(&fs, &context);
         }
     }
+}
+
+/// Every table of a store as the catalog workload reads it: table 0's
+/// keys, each name's id and keys, and the id the next create gets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Tables {
+    table0: State,
+    named: BTreeMap<Vec<u8>, (u32, State)>,
+    next: u32,
+}
+
+/// An operation of the catalog workload, naming a table by its name, or
+/// `""` for table 0.
+#[derive(Debug, Clone)]
+enum TableOp {
+    Create(&'static str),
+    Set(&'static str, u8, &'static str),
+    Across(Vec<(&'static str, u8, &'static str)>),
+    Rename(&'static str, &'static str),
+    Drop(&'static str),
+    Reopen,
+    Compact,
+}
+
+/// Each shape a catalog change takes in the log, a batch across tables,
+/// and a compaction that drops a dropped table's records and its name's
+/// Delete, then a create after it, which takes the next id, not the
+/// dropped one's.
+fn catalog_workload() -> Vec<TableOp> {
+    use TableOp::*;
+    vec![
+        Create("a"),
+        Set("a", 2, "two"),
+        Across(vec![("", 0, "zero"), ("a", 2, "deux")]),
+        Rename("a", "c"),
+        Reopen,
+        Drop("c"),
+        Compact,
+        Create("a"),
+        Set("a", 4, "four"),
+    ]
+}
+
+impl Tables {
+    fn new() -> Tables {
+        Tables {
+            table0: State::new(),
+            named: BTreeMap::new(),
+            next: 3,
+        }
+    }
+
+    fn keys(&mut self, name: &str) -> &mut State {
+        match name {
+            "" => &mut self.table0,
+            name => &mut self.named.get_mut(name.as_bytes()).expect("a table").1,
+        }
+    }
+
+    /// These tables once `op` is applied.
+    fn after(&self, op: &TableOp) -> Tables {
+        let mut after = self.clone();
+        match op {
+            TableOp::Create(name) => {
+                if !after.named.contains_key(name.as_bytes()) {
+                    after
+                        .named
+                        .insert(name.as_bytes().to_vec(), (after.next, State::new()));
+                    after.next += 1;
+                }
+            }
+            TableOp::Set(name, k, v) => {
+                after.keys(name).insert(*k, v.as_bytes().to_vec());
+            }
+            TableOp::Across(sets) => {
+                for (name, k, v) in sets {
+                    after.keys(name).insert(*k, v.as_bytes().to_vec());
+                }
+            }
+            TableOp::Rename(from, to) => {
+                let table = after.named.remove(from.as_bytes()).expect("a table");
+                after.named.insert(to.as_bytes().to_vec(), table);
+            }
+            TableOp::Drop(name) => {
+                after.named.remove(name.as_bytes());
+            }
+            TableOp::Reopen | TableOp::Compact => {}
+        }
+        after
+    }
+}
+
+fn table_value(v: &str) -> Value {
+    Value::try_from(v.as_bytes()).unwrap()
+}
+
+fn run_table_op(store: &Store<MemFs>, op: &TableOp) {
+    match op {
+        TableOp::Create(name) => drop(store.table(name).unwrap()),
+        TableOp::Set("", k, v) => store.set(key(*k), table_value(v)).unwrap(),
+        TableOp::Set(name, k, v) => store
+            .table(name)
+            .unwrap()
+            .set(key(*k), table_value(v))
+            .unwrap(),
+        TableOp::Across(sets) => {
+            let mut batch = Batch::new();
+            for (name, k, v) in sets {
+                match *name {
+                    "" => batch.set(key(*k), table_value(v)),
+                    name => batch.set_in(&store.table(name).unwrap(), key(*k), table_value(v)),
+                };
+            }
+            store.write(batch).unwrap();
+        }
+        TableOp::Rename(from, to) => store.rename_table(from, to).unwrap(),
+        TableOp::Drop(name) => store.drop_table(name).unwrap(),
+        TableOp::Compact => store.compact().unwrap(),
+        TableOp::Reopen => unreachable!("the caller reopens"),
+    }
+}
+
+/// Every table `store` holds, checking each one's `len`, and the id a
+/// create of `probe`, a name it does not hold, gets.
+fn read_tables(store: &Store<MemFs>, probe: &str) -> Tables {
+    let read = |table: &crate::Table<'_, MemFs>| -> State {
+        let state: State = (0..8)
+            .filter_map(|k| {
+                let value = table
+                    .get(&key(k))
+                    .expect("a recovered table must read back");
+                value.map(|v| (k, v.as_bytes().to_vec()))
+            })
+            .collect();
+        assert_eq!(table.len(), state.len() as u64, "live keys of a table");
+        state
+    };
+    let named = store
+        .table_names()
+        .into_iter()
+        .map(|name| {
+            let table = store.table(name.as_bytes()).unwrap();
+            (name.as_bytes().to_vec(), (table.id(), read(&table)))
+        })
+        .collect();
+    assert!(
+        store
+            .table_names()
+            .iter()
+            .all(|name| name.as_bytes() != probe.as_bytes())
+    );
+    Tables {
+        table0: read_state(store),
+        named,
+        next: store.table(probe).unwrap().id(),
+    }
+}
+
+/// Runs the catalog workload with power cut before `step`. Returns the
+/// disk at the cut and the tables it may hold, or `None` for a cut past
+/// the end.
+fn cut_catalog_workload(
+    ops: &[TableOp],
+    options: Options,
+    step: u64,
+) -> Option<(Disk, Vec<Tables>)> {
+    let fs = MemFs::new();
+    fs.cut_before(step);
+    let mut done = vec![(Tables::new(), 0)];
+    let mut store = Store::open_in(fs.clone(), Path::new(DIR), options).unwrap();
+    let mut tables = Tables::new();
+    done.push((tables.clone(), fs.steps()));
+    for op in ops {
+        if let TableOp::Reopen = op {
+            drop(store);
+            store = Store::open_in(fs.clone(), Path::new(DIR), options).unwrap();
+        } else {
+            run_table_op(&store, op);
+            tables = tables.after(op);
+        }
+        done.push((tables.clone(), fs.steps()));
+    }
+    if step == fs.steps() + 1 {
+        return Some((fs.disk(), vec![tables]));
+    }
+    let snapshot = fs.snapshot()?;
+    let in_flight = done.iter().position(|(_, end)| *end >= step).unwrap();
+    let mut candidates = vec![done[in_flight - 1].0.clone()];
+    if done[in_flight].0 != candidates[0] {
+        candidates.push(done[in_flight].0.clone());
+    }
+    Some((snapshot, candidates))
+}
+
+/// Opens the store on the disk `cut` leaves of `snapshot`, checks it holds
+/// one of `candidates`, its next id among them, then that a table created
+/// after takes a write a reopen keeps.
+fn recover_tables(
+    snapshot: &Disk,
+    cut: Cut,
+    candidates: &[Tables],
+    options: Options,
+    context: &str,
+) {
+    let dir = Path::new(DIR);
+    let fs = MemFs::after(snapshot, cut);
+    let store = Store::open_in(fs.clone(), dir, options)
+        .unwrap_or_else(|err| panic!("{context}: open after the cut failed: {err}"));
+    let observed = read_tables(&store, "z");
+    assert!(
+        candidates.contains(&observed),
+        "{context}: lost an acknowledged write\nobserved: {observed:?}\nallowed: {candidates:?}"
+    );
+    store
+        .table("z")
+        .unwrap()
+        .set(key(7), table_value("after"))
+        .unwrap();
+    store
+        .verify()
+        .unwrap_or_else(|err| panic!("{context}: verify: {err}"));
+    drop(store);
+    let mut expected = observed;
+    let z = expected.next;
+    expected
+        .named
+        .insert(b"z".to_vec(), (z, State::from([(7, b"after".to_vec())])));
+    expected.next = z + 1;
+    let reopened = Store::open_in(fs, dir, options).unwrap();
+    assert_eq!(
+        read_tables(&reopened, "y"),
+        expected,
+        "{context}: write after recovery"
+    );
+}
+
+/// Every catalog change is one append: a cut keeps it whole or not at all,
+/// and `open`, which reads the catalog once the whole log is applied and
+/// drops every table it does not name, never fails, never brings back a
+/// dropped table's keys, and never hands out an id twice.
+#[test]
+fn no_catalog_change_is_lost_or_torn_by_a_power_cut_at_any_step() {
+    let options = Options {
+        auto_compact: None,
+        ..options()
+    };
+    let ops = catalog_workload();
+    let next = AtomicU64::new(1);
+    let checked = AtomicUsize::new(0);
+    let threads = thread::available_parallelism().map_or(1, NonZero::get);
+    thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| {
+                loop {
+                    let step = next.fetch_add(1, Ordering::Relaxed);
+                    let Some((snapshot, candidates)) = cut_catalog_workload(&ops, options, step)
+                    else {
+                        break;
+                    };
+                    for cut in snapshot.cuts() {
+                        let context = format!("cut before step {step} {cut:?}");
+                        let disks = check_recovery_by(
+                            &snapshot,
+                            cut,
+                            options,
+                            1,
+                            &context,
+                            &|disk, cut, context| {
+                                recover_tables(disk, cut, &candidates, options, context);
+                            },
+                        );
+                        checked.fetch_add(disks, Ordering::Relaxed);
+                    }
+                }
+            });
+        }
+    });
+    let checked = checked.into_inner();
+    println!("power cut, catalog: {checked} disks checked");
+    assert_eq!(checked, 1_645_016);
 }

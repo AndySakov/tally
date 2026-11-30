@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use crate::fs::{Fs, LogFile, OsFs};
 use crate::hint;
-use crate::index::{Entry, Index, Tree};
+use crate::index::Entry;
 use crate::manifest;
 use crate::options::{AutoCompact, Compression, Options, SyncMode};
 use crate::record::{Fields, HEADER_LEN, Record, decode_header, decode_payload, decompress};
@@ -30,6 +30,8 @@ mod protect;
 mod repair;
 mod scan;
 mod snapshot;
+mod table;
+mod tables;
 mod timer;
 mod transaction;
 
@@ -42,6 +44,8 @@ pub(crate) use commit::{Did, Write};
 use open::{Opened, load, open_segments};
 use scan::scan;
 pub use snapshot::{Iter, Snapshot};
+pub use table::{Table, TxTable};
+use tables::{Indexes, Tables};
 use timer::Timer;
 use transaction::History;
 pub use transaction::{ExtractIf, Transaction, TxIter};
@@ -150,10 +154,12 @@ pub struct Inner<F: Fs> {
     auto_compact: Option<AutoCompact>,
     /// Set once an automatic compaction has failed, until the next open.
     auto_failed: AtomicBool,
+    /// Tells this store from every other in the process, for a batch.
+    id: u64,
     /// The index as of the last group of writes or run of a compaction's
-    /// repoint, which reads and snapshots take. Its write lock is held
-    /// only to replace it.
-    index: RwLock<Tree>,
+    /// repoint, which reads and snapshots take: a tree per table, and the
+    /// catalog. Its write lock is held only to replace it.
+    index: RwLock<Tables>,
     /// The end of the last group of writes published to `index`, set
     /// under its write lock: where a snapshot of it stands in the log.
     published_end: AtomicU64,
@@ -165,10 +171,13 @@ pub struct Inner<F: Fs> {
     /// The index those change, which they publish to `index` once they
     /// have: a group of writes all at once, and a repoint a run of leaves
     /// at a time.
-    indexing: Mutex<Tree>,
-    /// How many keys `index` holds, set by the holder of `writing` once a
+    indexing: Mutex<Tables>,
+    /// How many keys table 0 holds, set by the holder of `writing` once a
     /// group's changes are all in it.
     live: AtomicU64,
+    /// How many times the holder of `writing` has set segments' dead bytes
+    /// outright rather than added to them.
+    recounts: AtomicU64,
     /// Held by whoever appends to the log or changes its segments: the
     /// leader of a group of writes, a compaction for each change it makes
     /// to the list, or `verify`. Holds the offsets a running compaction has
@@ -364,6 +373,9 @@ impl Store {
     }
 }
 
+/// The source of every store's `id`.
+static STORES: AtomicU64 = AtomicU64::new(0);
+
 /// The index in `segments` of the segment starting at or before `offset`.
 fn segment_of<L>(segments: &[Arc<Segment<L>>], offset: u64) -> usize {
     segments.partition_point(|s| s.base <= offset) - 1
@@ -405,14 +417,20 @@ fn load_indexed(file: &impl LogFile, entry: &Entry) -> Result<Record, Error> {
 }
 
 /// The key and value of the Set record `entry` points at, which must be
-/// one of `key`, decompressed if it was stored compressed.
-fn read_set(file: &impl LogFile, entry: &Entry, key: &[u8]) -> Result<(Key, Value), Error> {
+/// one of `key` in `table`, decompressed if it was stored compressed.
+fn read_set(
+    file: &impl LogFile,
+    entry: &Entry,
+    table: u32,
+    key: &[u8],
+) -> Result<(Key, Value), Error> {
     match load_indexed(file, entry)? {
         Record::Set {
+            table: stored_table,
             key: stored_key,
             value,
             compressed,
-        } if stored_key.as_bytes() == key => {
+        } if stored_table == table && stored_key.as_bytes() == key => {
             if !compressed {
                 return Ok((stored_key, value));
             }
@@ -585,20 +603,20 @@ impl<F: Fs> Store<F> {
     /// never conflicts: two pops never take the same key, and it is
     /// linearizable at its group. Durable, and failing, as `delete` is.
     pub fn pop_first(&self) -> Result<Option<(Key, Value)>, Error> {
-        self.inner.pop(true)
+        self.inner.pop(0, true)
     }
 
     /// Removes the greatest live key and returns it with its value, as
     /// [`pop_first`](Self::pop_first) does the least. It never conflicts,
     /// and is linearizable at its group.
     pub fn pop_last(&self) -> Result<Option<(Key, Value)>, Error> {
-        self.inner.pop(false)
+        self.inner.pop(0, false)
     }
 
     /// Deletes every live key for which `keep` is false, as
     /// [`retain_in`](Self::retain_in) does over the whole store.
     pub fn retain(&self, keep: impl FnMut(&Key, &Value) -> bool) -> Result<(), Error> {
-        self.inner.retain_in::<&[u8], _>(.., keep)
+        self.inner.retain_in::<&[u8], _>(0, .., keep)
     }
 
     /// Deletes each live key within `range` for which `keep` is false.
@@ -621,7 +639,7 @@ impl<F: Fs> Store<F> {
         range: R,
         keep: impl FnMut(&Key, &Value) -> bool,
     ) -> Result<(), Error> {
-        self.inner.retain_in(range, keep)
+        self.inner.retain_in(0, range, keep)
     }
 
     /// Appends a Set record, fsyncs, then points the index at it.
@@ -695,11 +713,52 @@ impl<F: Fs> Store<F> {
         self.inner.verify()
     }
 
-    /// How many keys are live. Takes no lock, and counts a group of writes
-    /// once all of it is in the index.
-    #[expect(clippy::len_without_is_empty)]
+    /// How many keys of table 0 are live: no named table's count. Takes
+    /// no lock, and counts a group of writes once all of it is in the
+    /// index.
     pub fn len(&self) -> u64 {
         self.inner.live.load(Ordering::Relaxed)
+    }
+
+    /// Whether no key of table 0 is live, as `len` counts.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The table named `name`, created empty if there is none: see
+    /// [`Table`]. Any 1 to `MAX_KEY_LEN` bytes name a table, else
+    /// `EmptyKey` or `TooLarge`. Opening a table that exists reads only
+    /// memory. Creating one is a write, durable as any is in the store's
+    /// sync mode, and fails as [`set`](Self::set) does; the leader of the
+    /// group it joins makes it, so threads that create one name at once
+    /// get one table. Ids are never reused: `TablesExhausted` once
+    /// 4,294,967,292 tables have been created.
+    pub fn table(&self, name: impl AsRef<[u8]>) -> Result<Table<'_, F>, Error> {
+        self.inner.table(name.as_ref())
+    }
+
+    /// Drops the table named `name`: every key of it, at once, in one
+    /// record. Reads through a [`Table`] of it then see it empty, and
+    /// writes through one fail with `NoSuchTable`; a table later created
+    /// with the name is a new, empty one. A name with no table writes
+    /// nothing and returns `Ok`. Durable, and failing, as
+    /// [`delete`](Self::delete) is. The records of its keys count as dead
+    /// for compaction once it returns.
+    pub fn drop_table(&self, name: impl AsRef<[u8]>) -> Result<(), Error> {
+        self.inner.drop_table(name.as_ref())
+    }
+
+    /// Renames the table named `from` to `to`, in one record: its keys and
+    /// every [`Table`] of it stay as they are. `NoSuchTable` if no table is
+    /// named `from`, `TableExists` if one is named `to`, and then nothing
+    /// is written; renaming a table to its own name writes nothing.
+    pub fn rename_table(&self, from: impl AsRef<[u8]>, to: impl AsRef<[u8]>) -> Result<(), Error> {
+        self.inner.rename_table(from.as_ref(), to.as_ref())
+    }
+
+    /// The names of the tables, in byte order.
+    pub fn table_names(&self) -> Vec<Key> {
+        self.inner.table_names()
     }
 
     /// How often writes have slowed down or waited for automatic compaction
@@ -780,8 +839,11 @@ impl<F: Fs> Inner<F> {
         let unprotected = protect::check_parities(&fs, dir, &segments)?;
         let spill_at = hint::spill_at();
         let (index, active_hint) = load(&fs, dir, &mut segments, spill_at)?;
-        let index = index.finish();
-        let live = AtomicU64::new(index.len());
+        let index = index.finish(|table, key, entry| {
+            let at = segments.partition_point(|s| s.base <= entry.offset) - 1;
+            read_set(&segments[at], entry, table, key).map(|(_, value)| value)
+        })?;
+        let live = AtomicU64::new(index.tree(0).expect("table 0").len());
         let end = segments.last().expect("there is always a segment").end();
         if !listed {
             let bases: Vec<u64> = segments.iter().map(|s| s.base).collect();
@@ -795,6 +857,7 @@ impl<F: Fs> Inner<F> {
             segment_bytes: options.segment_bytes,
             auto_compact: options.auto_compact,
             auto_failed: AtomicBool::new(false),
+            id: STORES.fetch_add(1, Ordering::Relaxed),
             index: RwLock::new(index.clone()),
             published_end: AtomicU64::new(end),
             history: Mutex::new(History::new()),
@@ -818,6 +881,7 @@ impl<F: Fs> Inner<F> {
             committed: Condvar::new(),
             arrived: Condvar::new(),
             last_sync_nanos: AtomicU64::new(0),
+            recounts: AtomicU64::new(0),
             poisoned: Arc::new(AtomicBool::new(false)),
             #[cfg(test)]
             commits: AtomicU64::new(0),
@@ -877,16 +941,22 @@ impl<F: Fs> Inner<F> {
     }
 
     /// Sets each segment's dead bytes from the index: what no entry covers.
-    fn count_dead(&self, _: &Writing) {
+    fn count_dead(&self, writing: &Writing) {
+        let recount = self.recount(writing);
         let segments = self.segments();
         let mut live = vec![0u64; segments.len()];
-        let tree = self.tree().clone();
-        tree.for_each(|_, entry| {
+        let tables = self.tables().clone();
+        tables.for_each(|_, _, entry| {
             live[segment_of(&segments, entry.offset)] += entry.record_len();
         });
         for (segment, live) in segments.iter().zip(live) {
-            segment.set_dead(segment.len() - live);
+            segment.set_dead(segment.len() - live, recount);
         }
+    }
+
+    /// The number of a new recount of dead bytes.
+    fn recount(&self, _: &Writing) -> u64 {
+        self.recounts.fetch_add(1, Ordering::Relaxed) + 1
     }
 
     fn writer(&self) -> Writing<'_> {
@@ -935,24 +1005,24 @@ impl<F: Fs> Inner<F> {
     }
 
     /// The index as last published.
-    fn tree(&self) -> RwLockReadGuard<'_, Tree> {
+    fn tables(&self) -> RwLockReadGuard<'_, Tables> {
         self.index.read().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Where `key`'s latest Set record is, if it is live.
-    pub(crate) fn entry(&self, key: &[u8]) -> Option<Entry> {
-        self.tree().get(key)
+    /// Where `key`'s latest Set record in `table` is, if it is live.
+    pub(crate) fn entry(&self, table: u32, key: &[u8]) -> Option<Entry> {
+        self.tables().entry(table, key)
     }
 
-    /// Makes `tree` the index reads and snapshots take.
-    fn publish(&self, tree: &Tree) {
-        *self.index.write().unwrap_or_else(PoisonError::into_inner) = tree.clone();
+    /// Makes `tables` the index reads and snapshots take.
+    fn publish(&self, tables: &Tables) {
+        *self.index.write().unwrap_or_else(PoisonError::into_inner) = tables.clone();
     }
 
     /// `publish`, for a group of writes that ends at `end`.
-    fn publish_group(&self, tree: &Tree, end: u64) {
+    fn publish_group(&self, tables: &Tables, end: u64) {
         let mut index = self.index.write().unwrap_or_else(PoisonError::into_inner);
-        *index = tree.clone();
+        *index = tables.clone();
         self.published_end.store(end, Ordering::Relaxed);
     }
 
@@ -974,13 +1044,17 @@ impl<F: Fs> Inner<F> {
     }
 
     pub(crate) fn get(&self, key: &Key) -> Result<Option<Value>, Error> {
-        let Some(entry) = self.entry(key.as_bytes()) else {
+        self.get_in(0, key)
+    }
+
+    pub(crate) fn get_in(&self, table: u32, key: &Key) -> Result<Option<Value>, Error> {
+        let Some(entry) = self.entry(table, key.as_bytes()) else {
             return Ok(None);
         };
-        let Some((entry, segment)) = self.locate(key.as_bytes(), entry)? else {
+        let Some((entry, segment)) = self.locate(table, key.as_bytes(), entry)? else {
             return Ok(None);
         };
-        read_set(&*segment, &entry, key.as_bytes())
+        read_set(&*segment, &entry, table, key.as_bytes())
             .map(|(_, value)| Some(value))
             .map_err(|err| snapshot::cut(&segment, &entry, &self.poisoned, err))
     }
@@ -998,12 +1072,17 @@ impl<F: Fs> Inner<F> {
     /// `None` if the key is no longer live. `Poisoned` for an entry past
     /// the end of the log, which a failed fsync cut back to what was
     /// synced.
-    fn locate(&self, key: &[u8], mut entry: Entry) -> Result<Option<Located<F::File>>, Error> {
+    fn locate(
+        &self,
+        table: u32,
+        key: &[u8],
+        mut entry: Entry,
+    ) -> Result<Option<Located<F::File>>, Error> {
         loop {
             if let Some(segment) = self.holder(entry.offset) {
                 return Ok(Some((entry, segment)));
             }
-            let Some(moved) = self.entry(key) else {
+            let Some(moved) = self.entry(table, key) else {
                 return Ok(None);
             };
             if moved == entry {
@@ -1021,7 +1100,7 @@ impl<F: Fs> Inner<F> {
             offset,
             reason: CorruptionReason::IndexMismatch,
         };
-        let mut scanned = Index::new();
+        let mut scanned = Indexes::new();
         for segment in self.segments().iter() {
             let file_end = segment.size()?;
             if file_end != segment.end() {
@@ -1047,11 +1126,19 @@ impl<F: Fs> Inner<F> {
                 return Err(mismatch(end));
             }
         }
-        let tree = self.tree().clone();
-        let mut ours = Vec::with_capacity(tree.len() as usize);
-        tree.for_each(|_, entry| ours.push(*entry));
-        let mut theirs = Vec::with_capacity(scanned.len() as usize);
-        scanned.for_each(|_, entry| theirs.push(*entry));
+        let segments = self.segments();
+        let scanned = scanned.finish(|table, key, entry| {
+            let segment = &segments[segment_of(&segments, entry.offset)];
+            read_set(&**segment, entry, table, key).map(|(_, value)| value)
+        })?;
+        let tables = self.tables().clone();
+        if scanned.catalog() != tables.catalog() {
+            return Err(mismatch(segments.last().expect("a segment").end()));
+        }
+        let mut ours = Vec::new();
+        tables.for_each(|_, _, entry| ours.push(*entry));
+        let mut theirs = Vec::new();
+        scanned.for_each(|_, _, entry| theirs.push(*entry));
         drop(scanned);
         ours.sort_unstable_by_key(|e| e.offset);
         theirs.sort_unstable_by_key(|e| e.offset);
@@ -1079,6 +1166,8 @@ mod parity_tests;
 mod snapshot_tests;
 #[cfg(test)]
 mod sync_tests;
+#[cfg(test)]
+mod table_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
