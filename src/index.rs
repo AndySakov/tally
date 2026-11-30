@@ -17,6 +17,22 @@ use std::{mem, thread};
 
 use crate::record::{self, Fields};
 
+mod cache;
+mod free;
+mod meta;
+mod page;
+
+/// Decodes `bytes`, padded with zeros to `page_size`, as each kind of
+/// page of `tally.index`, and as they are as a state, and checks that what
+/// decodes encodes back to them, for the `page` fuzz target.
+#[cfg(fuzzing)]
+pub(crate) fn round_trip(page: u32, page_size: usize, bytes: &[u8], fix: bool) {
+    let mut padded = bytes.to_vec();
+    padded.resize(page_size, 0);
+    meta::round_trip(&padded, bytes, fix);
+    page::round_trip(page, padded, fix);
+}
+
 /// Where a live key's latest Set record sits in the log.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Entry {
@@ -60,7 +76,7 @@ const MIN: usize = MAX / 4;
 const _: () = assert!(MIN >= 2);
 
 /// The keys of one node, in order.
-#[derive(Clone, Default)]
+#[derive(Debug, Clone, Default)]
 struct Keys {
     heads: Vec<u64>,
     bytes: Vec<u8>,

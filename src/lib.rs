@@ -41,6 +41,16 @@ pub mod fuzz {
     };
     pub use crate::segment::segment_file;
 
+    /// Decodes `bytes`, padded with zeros to `page_size`, as page `page`
+    /// of `tally.index` every way it could be read and as a meta page, and
+    /// as they are as the state a meta page names, and checks that
+    /// whatever decodes encodes back to the same bytes. With `fix`, the
+    /// checksums are set first. `bytes` must be at most `page_size`, a
+    /// power of two from 128 to 65536.
+    pub fn index_page(page: u32, page_size: usize, bytes: &[u8], fix: bool) {
+        crate::index::round_trip(page, page_size, bytes, fix);
+    }
+
     /// `Store::open_with`, with compaction and parity run on the calling
     /// thread, so a store's parity is written before the call that sealed
     /// its segment returns.

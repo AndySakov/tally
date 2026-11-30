@@ -3,7 +3,7 @@
 //! whatever was not synced, which is why every operation whose durability
 //! matters goes through them.
 //!
-//! Both traits are sealed: they are public only because `Store`'s type
+//! The traits are sealed: they are public only because `Store`'s type
 //! parameter is, and cannot be implemented outside tally.
 
 use std::fs::{File, TryLockError};
@@ -18,6 +18,7 @@ pub(crate) mod sealed {
 /// Directories, and the files in them.
 pub trait Fs: sealed::Sealed {
     type File: LogFile;
+    type Pages: PageFile;
 
     /// Creates the directory `path`. Fails with `AlreadyExists` if it exists.
     /// The new name is durable only after `sync_dir` on the parent.
@@ -29,6 +30,14 @@ pub trait Fs: sealed::Sealed {
 
     /// Opens an existing `path` for reading and appending.
     fn open_existing(&self, path: &Path) -> io::Result<Self::File>;
+
+    /// Opens `path` for reading and writing anywhere, creating it if it
+    /// doesn't exist. A new name is durable only after `sync_dir` on its
+    /// directory.
+    fn open_or_create_pages(&self, path: &Path) -> io::Result<Self::Pages>;
+
+    /// Opens an existing `path` for reading and writing anywhere.
+    fn open_existing_pages(&self, path: &Path) -> io::Result<Self::Pages>;
 
     /// Atomically points the name `to` at the file `from` names, replacing
     /// whatever `to` named. Durable only after `sync_dir` on the directory.
@@ -69,6 +78,20 @@ pub trait LogFile: sealed::Sealed {
     fn try_lock(&self) -> Result<(), TryLockError>;
 }
 
+/// A file of pages, written in place.
+pub trait PageFile: sealed::Sealed {
+    fn size(&self) -> io::Result<u64>;
+
+    fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> io::Result<()>;
+
+    /// Writes all of `buf` at `offset`, anywhere in the file or past its
+    /// end, which then reads as zeros up to `offset`.
+    fn write_all_at(&self, buf: &[u8], offset: u64) -> io::Result<()>;
+
+    /// Makes the contents and length durable.
+    fn sync(&self) -> io::Result<()>;
+}
+
 /// A buffer for reading `len` bytes with `reader_at`: `most` bytes, or
 /// `len` if that is less, since a buffer is zeroed before its first read.
 pub(crate) fn buffer_for(len: u64, most: usize) -> usize {
@@ -83,6 +106,7 @@ impl sealed::Sealed for OsFs {}
 
 impl Fs for OsFs {
     type File = OsFile;
+    type Pages = OsPages;
 
     fn create_dir(&self, path: &Path) -> io::Result<()> {
         std::fs::create_dir(path)
@@ -103,6 +127,24 @@ impl Fs for OsFs {
             .append(true)
             .open(path)
             .map(OsFile)
+    }
+
+    fn open_or_create_pages(&self, path: &Path) -> io::Result<OsPages> {
+        File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)
+            .map(OsPages)
+    }
+
+    fn open_existing_pages(&self, path: &Path) -> io::Result<OsPages> {
+        File::options()
+            .read(true)
+            .write(true)
+            .open(path)
+            .map(OsPages)
     }
 
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
@@ -174,6 +216,33 @@ impl LogFile for OsFile {
     }
 }
 
+/// A file of pages opened by [`OsFs`]: not in append mode.
+#[derive(Debug)]
+pub struct OsPages(File);
+
+impl sealed::Sealed for OsPages {}
+
+impl PageFile for OsPages {
+    fn size(&self) -> io::Result<u64> {
+        Ok(self.0.metadata()?.len())
+    }
+
+    fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> io::Result<()> {
+        self.0.read_exact_at(buf, offset)
+    }
+
+    fn write_all_at(&self, buf: &[u8], offset: u64) -> io::Result<()> {
+        self.0.write_all_at(buf, offset)
+    }
+
+    fn sync(&self) -> io::Result<()> {
+        if cfg!(fuzzing) {
+            return Ok(());
+        }
+        self.0.sync_all()
+    }
+}
+
 /// Positioned reads with a cursor, so no seek moves the file's shared one.
 struct OsReader<'a> {
     file: &'a File,
@@ -196,5 +265,27 @@ mod tests {
     fn a_read_buffer_is_no_larger_than_what_it_reads() {
         assert_eq!(buffer_for(53, 1 << 20), 53);
         assert_eq!(buffer_for(5 << 20, 1 << 20), 1 << 20);
+    }
+
+    #[test]
+    fn a_page_file_is_written_in_place_and_past_its_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pages");
+        assert_eq!(
+            OsFs.open_existing_pages(&path).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        let pages = OsFs.open_or_create_pages(&path).unwrap();
+        pages.write_all_at(b"abcdef", 0).unwrap();
+        pages.write_all_at(b"XY", 2).unwrap();
+        pages.write_all_at(b"!", 8).unwrap();
+        pages.sync().unwrap();
+        drop(pages);
+        let pages = OsFs.open_or_create_pages(&path).unwrap();
+        assert_eq!(pages.size().unwrap(), 9);
+        let mut buf = [0; 9];
+        pages.read_exact_at(&mut buf, 0).unwrap();
+        assert_eq!(&buf, b"abXYef\0\0!");
+        assert_eq!(std::fs::read(&path).unwrap(), b"abXYef\0\0!");
     }
 }

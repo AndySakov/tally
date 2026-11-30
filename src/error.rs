@@ -79,6 +79,10 @@ pub enum CorruptionReason {
     /// Reported at the record. The records are intact, so there is nothing
     /// for `repair` to cut: restore the store from a copy.
     Catalog,
+    /// A page of `tally.index` fails its checksum or its checks, or is not
+    /// the page its parent names. Reported at the page's offset in
+    /// `tally.index`, not in the log, which is intact.
+    IndexPage,
 }
 
 impl Display for CorruptionReason {
@@ -108,6 +112,7 @@ impl Display for CorruptionReason {
             CorruptionReason::Decompress => write!(f, "compressed value does not decompress"),
             CorruptionReason::BadFlags => write!(f, "record flags do not fit its type"),
             CorruptionReason::Catalog => write!(f, "the table catalog is inconsistent"),
+            CorruptionReason::IndexPage => write!(f, "a page of tally.index is damaged"),
         }
     }
 }
