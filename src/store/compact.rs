@@ -2,7 +2,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
-#[cfg(test)]
 use std::ops::Bound;
 use std::path::Path;
 use std::sync::Arc;
@@ -447,9 +446,10 @@ impl<F: Fs> Inner<F> {
         let hint_file = match hinted {
             Ok(file) => file,
             Err(err) => {
-                // Nothing points at the copies, which the repoint reads
-                // the keys of from the hint.
-                output.add_dead(written - carried);
+                // Without the hint's keys, the copies are pointed at by a
+                // walk of the index, as `open` without the hint would read
+                // them: newer than what they copy.
+                self.repoint_by_walk(&output, &moved, written - carried)?;
                 {
                     // The cleaned segments stay in use, so they are listed
                     // again.
@@ -490,7 +490,10 @@ impl<F: Fs> Inner<F> {
         #[cfg(test)]
         {
             let reached = crate::index::LEAVES.with(std::cell::Cell::get);
+            // The list is taken after the index, so it holds every
+            // segment the index points into.
             let tables = self.tables().clone();
+            let segments = self.segments();
             tables.for_each(|_, _, entry| {
                 if chosen.contains(&segments[segment_of(&segments, entry)?].base) {
                     return Err(Error::Corruption {
@@ -509,8 +512,8 @@ impl<F: Fs> Inner<F> {
             self.writable()?;
             // Their records are all dead once every live one is copied and
             // repointed, unless a dropped table's are still being counted.
-            if self.dropping.load(Ordering::Relaxed) == 0 {
-                for segment in segments.iter().filter(|s| chosen.contains(&s.base)) {
+            if self.dropping.none() {
+                for segment in self.segments().iter().filter(|s| chosen.contains(&s.base)) {
                     if segment.dead() != segment.len() {
                         return Err(Error::Corruption {
                             offset: segment.base,
@@ -620,7 +623,9 @@ impl<F: Fs> Inner<F> {
         let version = self.tables().clone();
         #[cfg(test)]
         let pointed = if by_walk() {
-            live_by_walk(segments, chosen, &version)?
+            // The list is taken after the version, so it holds the
+            // segments writes started since the reservation too.
+            live_by_walk(&self.segments(), chosen, &version)?
         } else {
             self.live_by_key(segments, chosen, &version)?
         };
@@ -828,8 +833,9 @@ impl<F: Fs> Inner<F> {
         for segment in segments.iter().filter(|s| chosen.contains(&s.base)) {
             lookups.flush()?;
             let mark = lookups.live.len();
-            let hinted =
-                self.hinted_sets(segment, &mut |set| lookups.push(set.table, set.key, set.offset))?;
+            let hinted = self.hinted_sets(segment, &mut |set| {
+                lookups.push(set.table, set.key, set.offset)
+            })?;
             let from = match hinted {
                 Some(from) => from,
                 None => {
@@ -880,7 +886,10 @@ impl<F: Fs> Inner<F> {
             }
             let &(old, new) = copies.next().expect("check_hint counted them");
             let (table, key) = split_key(fields.in_table, stored).expect("read_entries checked it");
-            batch.entry(table).or_default().push((Box::from(key), old, new));
+            batch
+                .entry(table)
+                .or_default()
+                .push((Box::from(key), old, new));
             held += 1;
             if held == BY_KEY {
                 held = 0;
@@ -939,8 +948,8 @@ impl<F: Fs> Inner<F> {
     }
 
     /// `repoint`, walking the index in key order for entries at the old
-    /// offsets, as compactions did before they went by key.
-    #[cfg(test)]
+    /// offsets, for a copy whose hint failed, which `repoint` reads the
+    /// keys from.
     fn repoint_by_walk(
         &self,
         output: &Segment<F::File>,
@@ -959,6 +968,7 @@ impl<F: Fs> Inner<F> {
             }
             let mut after: Option<Box<[u8]>> = None;
             while !moved.is_empty() {
+                #[cfg(test)]
                 self.between(Phase::Repointing);
                 let mut tables = hold(&self.indexing);
                 let Some(tree) = tables.tree(id) else {

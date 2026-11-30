@@ -168,10 +168,11 @@ pub(super) fn decode(slot: u32, offset: u64, bytes: &[u8]) -> Result<Meta, Error
 
 /// The generation of the checkpoint after one of `generation`. Pages name
 /// theirs by its low 32 bits, and 0 there means no page, so a generation
-/// whose low 32 bits are 0 is skipped.
+/// whose low 32 bits are 0 is skipped, with the one after it, so that the
+/// slot still alternates and a checkpoint never overwrites the last meta.
 pub(super) fn after(generation: u64) -> u64 {
     let next = generation + 1;
-    if next as u32 == 0 { next + 1 } else { next }
+    if next as u32 == 0 { next + 2 } else { next }
 }
 
 /// The meta page a file's `open` uses: the valid one of the higher
@@ -578,8 +579,36 @@ mod tests {
         };
         assert_eq!(decode(1, 256, &next.encode()).unwrap(), next);
         assert_eq!(after(5), 6);
-        assert_eq!(after(u64::from(u32::MAX)), (1 << 32) + 1);
-        assert_eq!(after((1 << 32) + 1), (1 << 32) + 2);
+        assert_eq!(after(u64::from(u32::MAX)), (1 << 32) + 2);
+        assert_eq!(after((1 << 32) + 2), (1 << 32) + 3);
+    }
+
+    fn slot_of(generation: u64) -> u32 {
+        Meta {
+            generation,
+            ..meta(4)
+        }
+        .slot()
+    }
+
+    #[test]
+    fn the_checkpoint_after_the_wrap_takes_the_other_slot() {
+        let last = u64::from(u32::MAX);
+        assert_eq!((slot_of(last), slot_of(after(last))), (1, 0));
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn every_checkpoint_takes_the_other_slot_with_a_page_generation(
+            wraps in 0..u64::from(u32::MAX),
+            back in 1..9u64,
+        ) {
+            let generation = (wraps << 32) + (1 << 32) - back;
+            let next = after(generation);
+            proptest::prop_assert_ne!(slot_of(generation), slot_of(next));
+            proptest::prop_assert_ne!(next as u32, 0);
+            proptest::prop_assert!(next > generation);
+        }
     }
 
     #[test]

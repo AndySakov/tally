@@ -3477,6 +3477,38 @@ fn a_compaction_that_cannot_list_the_segments_it_keeps_poisons_the_store() {
     );
 }
 
+/// A compaction by key looks up only the keys of the segments it
+/// cleans, so it copies the others and fails on its hint, and the recount
+/// after the failure meets the entry and counts no bytes past the log as
+/// live in the last segment.
+#[test]
+fn a_compaction_that_meets_an_entry_past_the_log_fails_and_counts_no_bytes_past_it() {
+    let fs = MemFs::new();
+    let store = open_on(&fs, segmented(1));
+    for k in [b"a", b"b", b"c"] {
+        store.set(key(k), value(b"1")).unwrap();
+    }
+    change_index(&store, |tree| {
+        let mut entry = tree.get(b"a").unwrap().unwrap();
+        entry.offset = 1 << 40;
+        tree.insert(b"a", entry).unwrap();
+    });
+    fs.fail_one_sync_after(3);
+    let err = store.compact().unwrap_err();
+    fs.fail_syncs(false);
+    assert!(matches!(err, Error::Io(_)), "{err:?}");
+    let dead: Vec<(u64, u64)> = store
+        .segments()
+        .iter()
+        .map(|s| (s.len(), s.dead()))
+        .collect();
+    assert_eq!(dead, [(21, 0), (21, 21), (21, 21), (42, 0)]);
+    assert_eq!(
+        format!("{:?}", store.count_dead(&store.writer())),
+        mismatch_at(1 << 40)
+    );
+}
+
 #[test]
 fn a_compaction_whose_hint_fsync_fails_keeps_both_and_stays_writable() {
     let fs = MemFs::new();

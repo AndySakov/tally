@@ -306,6 +306,30 @@ fn dropped_across(fs: &MemFs, between: impl FnOnce(&Store<MemFs>)) -> (Store<Mem
     (store, dead)
 }
 
+/// `verify` while a drop's dead bytes are still being added waits for
+/// them, instead of finding every segment's dead bytes short.
+#[test]
+fn verify_during_a_drop_waits_for_its_dead_bytes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let a = store.table("a").unwrap();
+    for i in 0..10u8 {
+        a.set(key(&[b'k', b'0' + i]), value(b"v")).unwrap();
+    }
+    let Did::Dropped(Some(dropped)) = store.submit(Write::Drop { name: key(b"a") }).unwrap().did
+    else {
+        panic!("a drop drops");
+    };
+    std::thread::scope(|scope| {
+        let verified = scope.spawn(|| store.verify());
+        // Time for a verify that does not wait to finish first.
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        store.count_dropped(&dropped).unwrap();
+        drop(dropped);
+        assert_eq!(format!("{:?}", verified.join().unwrap()), "Ok(())");
+    });
+}
+
 #[test]
 fn a_recount_between_a_drop_and_its_walk_counts_the_tables_records_once() {
     let fs = MemFs::new();
