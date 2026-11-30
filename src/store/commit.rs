@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io;
 use std::ops::Bound;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use super::tables::{CATALOG, COUNTER, Catalog, NEXT_ID, Tables, tagged, tagged_range, untag};
@@ -25,6 +25,10 @@ use crate::record::{
 };
 use crate::segment::{Segment, active_hint_name, create, hint_name, log_name};
 use crate::{Batch, Compression, Error, Key, Value};
+
+/// Why the writer's reads and changes of its trees never fail: no
+/// page of `tally.index` is read into them.
+const IN_MEMORY: &str = "the writer's trees are in memory";
 
 /// A write a caller asked for: one operation, or a batch.
 pub(crate) enum Write {
@@ -80,6 +84,53 @@ pub(crate) struct Dropped {
     /// The recounts of dead bytes before the group published the drop.
     /// A segment recounted since counts the tree's records already.
     pub(crate) published: u64,
+    _counting: Counting,
+}
+
+/// How many dropped tables' dead bytes their callers have yet to add.
+#[derive(Debug, Default)]
+pub(crate) struct Dropping {
+    count: Mutex<usize>,
+    counted: Condvar,
+}
+
+impl Dropping {
+    /// Waits until no dropped table's dead bytes are left to add.
+    pub(super) fn wait(&self) {
+        let mut count = hold(&self.count);
+        while *count > 0 {
+            count = self
+                .counted
+                .wait(count)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    /// Whether every dropped table's dead bytes are added. Asked under the
+    /// writer lock, under which a drop is published, it stays so.
+    pub(super) fn none(&self) -> bool {
+        *hold(&self.count) == 0
+    }
+}
+
+/// A dropped table whose dead bytes its caller has yet to add: from the
+/// group that publishes the drop until its `Dropped` goes, after the
+/// caller adds them or fails to.
+#[derive(Debug)]
+struct Counting(Arc<Dropping>);
+
+impl Counting {
+    fn new(dropping: &Arc<Dropping>) -> Counting {
+        *hold(&dropping.count) += 1;
+        Counting(Arc::clone(dropping))
+    }
+}
+
+impl Drop for Counting {
+    fn drop(&mut self) {
+        *hold(&self.0.count) -= 1;
+        self.0.counted.notify_all();
+    }
 }
 
 /// What a write did, and where the leader put it among every write.
@@ -312,7 +363,7 @@ impl<'w> Group<'w> {
             .live
             .get(&tagged)
             .copied()
-            .unwrap_or_else(|| index.entry(op.table(), key).is_some());
+            .unwrap_or_else(|| index.entry(op.table(), key).expect(IN_MEMORY).is_some());
         if !is_set && !was_live {
             return;
         }
@@ -691,7 +742,7 @@ impl<F: Fs> Inner<F> {
             if !tables.has(table) {
                 return Err(Error::NoSuchTable);
             }
-            if tables.entry(table, key.as_bytes()).is_none() {
+            if tables.entry(table, key.as_bytes())?.is_none() {
                 return Ok(());
             }
         }
@@ -887,7 +938,11 @@ impl<F: Fs> Inner<F> {
         }
         for &(id, result) in &group.dropped {
             let published = self.recounts.load(Ordering::Relaxed);
-            let dropped = tables.remove(id).map(|tree| Dropped { tree, published });
+            let dropped = tables.remove(id).map(|tree| Dropped {
+                tree,
+                published,
+                _counting: Counting::new(&self.dropping),
+            });
             if let Ok(done) = &mut results[result] {
                 done.did = Did::Dropped(dropped);
             }
@@ -930,9 +985,9 @@ impl<F: Fs> Inner<F> {
         let cursor = cursors.entry(table).or_insert(Bound::Unbounded);
         let in_tree = loop {
             let found = if first {
-                tree.first_in(snapshot::as_ref(cursor), Bound::Unbounded)
+                tree.first_in(snapshot::as_ref(cursor), Bound::Unbounded)?
             } else {
-                tree.last_in(Bound::Unbounded, snapshot::as_ref(cursor))
+                tree.last_in(Bound::Unbounded, snapshot::as_ref(cursor))?
             };
             match found {
                 Some((key, _)) if group.live.get(&tagged(table, &key)) == Some(&false) => {
@@ -1034,12 +1089,18 @@ impl<F: Fs> Inner<F> {
             .tree_mut(table)
             .expect("the leader checked the table");
         match op {
-            Op::Set { .. } => match tree.insert(key, Entry::new(offset, op.fields())) {
+            Op::Set { .. } => match tree
+                .insert(key, Entry::new(offset, op.fields()))
+                .expect(IN_MEMORY)
+            {
                 Some(old) => died(old.offset, old.record_len()),
                 None => *live += counted,
             },
             Op::Delete { .. } => {
-                let old = tree.remove(key).expect("deleted keys are live");
+                let old = tree
+                    .remove(key)
+                    .expect(IN_MEMORY)
+                    .expect("deleted keys are live");
                 died(old.offset, old.record_len());
                 died(offset, op.fields().record_len());
                 *live -= counted;

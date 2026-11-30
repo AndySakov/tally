@@ -76,17 +76,13 @@ impl<T> Cache<T> {
         Some(slot.value.clone())
     }
 
-    /// Caches `value`, taking `bytes` of the budget, evicting until it
-    /// fits or nothing else is left.
+    /// Caches `value`, taking `bytes` of the budget, in place of what it
+    /// cached for `page`, evicting until it fits or nothing else is left.
     pub(super) fn insert(&self, page: PageRef, value: Arc<T>, bytes: usize) {
         let key = key(page);
         let mut shard = self.shard(key);
-        if let Some(&i) = shard.at.get(&key) {
-            let old = std::mem::replace(&mut shard.slots[i].bytes, bytes);
-            shard.slots[i].value = value;
-            shard.slots[i].read = true;
-            shard.bytes = shard.bytes - old + bytes;
-            return;
+        if let Some(i) = shard.at.remove(&key) {
+            shard.remove(i);
         }
         while shard.bytes + bytes > self.budget && !shard.slots.is_empty() {
             shard.evict_one();
@@ -112,6 +108,15 @@ impl<T> Cache<T> {
 }
 
 impl<T> Shard<T> {
+    /// Drops the entry in slot `i`, already gone from `at`.
+    fn remove(&mut self, i: usize) {
+        let gone = self.slots.swap_remove(i);
+        self.bytes -= gone.bytes;
+        if let Some(moved) = self.slots.get(i) {
+            self.at.insert(moved.key, i);
+        }
+    }
+
     fn evict_one(&mut self) {
         loop {
             if self.hand >= self.slots.len() {
@@ -123,12 +128,8 @@ impl<T> Shard<T> {
                 self.hand += 1;
                 continue;
             }
-            let gone = self.slots.swap_remove(self.hand);
-            self.at.remove(&gone.key);
-            self.bytes -= gone.bytes;
-            if let Some(moved) = self.slots.get(self.hand) {
-                self.at.insert(moved.key, self.hand);
-            }
+            self.at.remove(&slot.key);
+            self.remove(self.hand);
             return;
         }
     }
@@ -174,6 +175,20 @@ mod tests {
         cache.insert(at(8), Arc::new(8), 400);
         assert_eq!(cache.usage(), (400, 1));
         assert_eq!(cache.get(at(8)).as_deref(), Some(&8));
+    }
+
+    #[test]
+    fn an_entry_cached_again_larger_evicts_until_it_fits() {
+        let cache = Cache::new(300);
+        for p in 2..5 {
+            cache.insert(at(p), Arc::new(p), 100);
+        }
+        cache.insert(at(3), Arc::new(30), 150);
+        assert_eq!(cache.usage(), (250, 2));
+        assert_eq!(cache.get(at(3)).as_deref(), Some(&30));
+        cache.insert(at(3), Arc::new(31), 1000);
+        assert_eq!(cache.usage(), (1000, 1));
+        assert_eq!(cache.get(at(3)).as_deref(), Some(&31));
     }
 
     #[test]

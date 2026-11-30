@@ -1376,7 +1376,7 @@ impl<'s, F: Fs> Thread<'s, F> {
                         Did::Created(id) => Got::Created(id),
                         Did::Dropped(tree) => {
                             if let Some(tree) = tree {
-                                store.count_dropped(&tree);
+                                store.count_dropped(&tree).unwrap();
                             }
                             Got::Dropped
                         }
@@ -1602,6 +1602,9 @@ impl<F: Fs + Clone> Model<F> {
             model.named = std::mem::take(&mut thread.named);
             drop(thread);
             model.named_snapshots.clear();
+            // Before a reopen recounts the dead bytes, so the counts kept
+            // as the store ran are checked too.
+            store.verify().unwrap();
             drop(store);
             if later.is_empty() {
                 break;

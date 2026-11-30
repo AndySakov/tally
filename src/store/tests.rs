@@ -1101,9 +1101,9 @@ fn change_index<F: Fs>(store: &Inner<F>, change: impl FnOnce(&mut Tree)) {
 
 fn edit(store: &Store, key: &[u8], change: impl FnOnce(&mut Entry)) {
     change_index(store, |tree| {
-        let mut entry = tree.get(key).unwrap();
+        let mut entry = tree.get(key).unwrap().unwrap();
         change(&mut entry);
-        tree.insert(key, entry);
+        tree.insert(key, entry).unwrap();
     });
 }
 
@@ -1126,6 +1126,67 @@ fn get_reads_the_record_even_when_the_index_has_its_lengths_wrong() {
         Some(value(b"1")),
         "header disagrees"
     );
+}
+
+fn mismatch_at(offset: u64) -> String {
+    format!(
+        "{:?}",
+        Err::<(), _>(Error::Corruption {
+            offset,
+            reason: CorruptionReason::IndexMismatch,
+        })
+    )
+}
+
+#[test]
+fn a_key_whose_entry_points_past_the_log_is_corruption_and_the_rest_reads_on() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    put(&store, b"a", b"1");
+    put(&store, b"b", b"2");
+    edit(&store, b"a", |entry| entry.offset = 1 << 40);
+    let got = |result: Result<Option<Value>, Error>| format!("{:?}", result.map(|_| ()));
+    assert_eq!(got(store.get(&key(b"a"))), mismatch_at(1 << 40));
+    let snapshot = store.snapshot();
+    assert_eq!(got(snapshot.get(&key(b"a"))), mismatch_at(1 << 40));
+    let walked: Vec<String> = snapshot
+        .iter()
+        .map(|item| format!("{:?}", item.map(|(k, _)| k)))
+        .collect();
+    assert_eq!(walked.len(), 2);
+    assert_eq!(walked[0], mismatch_at(1 << 40));
+    assert_eq!(read(&store, b"b"), Some(b"2".to_vec()));
+    put(&store, b"c", b"3");
+    assert_eq!(read(&store, b"c"), Some(b"3".to_vec()));
+}
+
+#[test]
+fn a_compaction_that_meets_an_entry_below_the_log_fails_without_poisoning() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open_with(tmp.path(), segmented(1)).unwrap();
+    put(&store, b"a", b"1");
+    put(&store, b"b", b"2");
+    put(&store, b"b", b"3");
+    store.compact().unwrap();
+    assert!(segment_bases(tmp.path())[0] > 0);
+    edit(&store, b"a", |entry| entry.offset = 0);
+    assert_eq!(format!("{:?}", store.compact().map(|_| ())), mismatch_at(0));
+    assert_eq!(read(&store, b"b"), Some(b"3".to_vec()));
+    put(&store, b"c", b"4");
+    assert_eq!(read(&store, b"c"), Some(b"4".to_vec()));
+}
+
+#[test]
+fn a_compaction_that_leaves_an_entry_in_a_cleaned_segment_fails_and_keeps_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open_with(tmp.path(), segmented(1)).unwrap();
+    put(&store, b"a", b"1");
+    put(&store, b"b", b"2");
+    put(&store, b"b", b"3");
+    edit(&store, b"a", |entry| entry.offset = 1);
+    assert_eq!(format!("{:?}", store.compact().map(|_| ())), mismatch_at(1));
+    assert_eq!(segment_bases(tmp.path())[0], 0);
+    assert_eq!(read(&store, b"b"), Some(b"3".to_vec()));
 }
 
 #[test]
@@ -1165,7 +1226,7 @@ fn verify_finds_an_index_that_disagrees_with_the_log() {
     compacted_a_and_b(tmp.path());
     let store = Store::open(tmp.path()).unwrap();
     change_index(&store, |tree| {
-        tree.remove(b"b");
+        tree.remove(b"b").unwrap();
     });
     assert!(matches!(
         store.verify(),
@@ -1468,8 +1529,8 @@ fn cleaning_a_delete_with_every_older_segment_drops_it() {
 fn get_reads_each_key_from_its_own_segment() {
     let tmp = tempfile::tempdir().unwrap();
     let store = one_record_per_segment(tmp.path());
-    assert_eq!(store.entry(0, b"b").unwrap().offset, 21);
-    assert_eq!(store.entry(0, b"c").unwrap().offset, 62);
+    assert_eq!(store.entry(0, b"b").unwrap().unwrap().offset, 21);
+    assert_eq!(store.entry(0, b"c").unwrap().unwrap().offset, 62);
     write_log_at(tmp.path(), 19, b"X");
     assert!(matches!(
         store.get(&key(b"c")),
@@ -2917,7 +2978,7 @@ fn a_compaction_that_fails_after_writing_copies_leaves_no_trace() {
         log_bytes(tmp.path())[end as usize..],
         encoded_at(end, &[set_record(b"d", b"4")])
     );
-    assert_eq!(store.entry(0, b"d").unwrap().offset, end);
+    assert_eq!(store.entry(0, b"d").unwrap().unwrap().offset, end);
 }
 
 fn auto(dead_percent: u8, min_log_bytes: u64) -> Options {
@@ -3416,6 +3477,36 @@ fn a_compaction_that_cannot_list_the_segments_it_keeps_poisons_the_store() {
     );
 }
 
+/// The compaction meets the entry before any recount could count bytes
+/// past the log as live in its last segment.
+#[test]
+fn a_compaction_that_meets_an_entry_past_the_log_fails_and_counts_no_bytes_past_it() {
+    let fs = MemFs::new();
+    let store = open_on(&fs, segmented(1));
+    for k in [b"a", b"b", b"c"] {
+        store.set(key(k), value(b"1")).unwrap();
+    }
+    change_index(&store, |tree| {
+        let mut entry = tree.get(b"a").unwrap().unwrap();
+        entry.offset = 1 << 40;
+        tree.insert(b"a", entry).unwrap();
+    });
+    fs.fail_one_sync_after(3);
+    let err = store.compact().unwrap_err();
+    fs.fail_syncs(false);
+    assert_eq!(format!("{:?}", Err::<(), _>(err)), mismatch_at(1 << 40));
+    let dead: Vec<(u64, u64)> = store
+        .segments()
+        .iter()
+        .map(|s| (s.len(), s.dead()))
+        .collect();
+    assert_eq!(dead, [(21, 0), (21, 0), (21, 0)]);
+    assert_eq!(
+        format!("{:?}", store.count_dead(&store.writer())),
+        mismatch_at(1 << 40)
+    );
+}
+
 #[test]
 fn a_compaction_whose_hint_fsync_fails_keeps_both_and_stays_writable() {
     let fs = MemFs::new();
@@ -3843,7 +3934,7 @@ fn a_read_that_finds_its_segment_removed_follows_the_key_to_its_copy() {
     let store = Store::open_with(tmp.path(), segmented(1)).unwrap();
     put(&store, b"a", b"1");
     put(&store, b"b", b"2");
-    let before = store.entry(0, b"a").unwrap();
+    let before = store.entry(0, b"a").unwrap().unwrap();
     assert_eq!(before.offset, 0);
     store.compact().unwrap();
     assert_eq!(segment_bases(tmp.path()), [42]);

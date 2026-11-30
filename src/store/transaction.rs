@@ -560,6 +560,7 @@ impl<'s, F: Fs> Transaction<'s, F> {
             to,
             front: None,
             back: None,
+            failed: false,
             tx: self,
         }
     }
@@ -625,9 +626,9 @@ impl<'s, F: Fs> Transaction<'s, F> {
         let mut bound = self.cursor(table, first);
         loop {
             let found = if first {
-                self.find_first(table, as_ref(&bound), Bound::Unbounded)
+                self.find_first(table, as_ref(&bound), Bound::Unbounded)?
             } else {
-                self.find_last(table, Bound::Unbounded, as_ref(&bound))
+                self.find_last(table, Bound::Unbounded, as_ref(&bound))?
             };
             let Some((key, source)) = found else {
                 self.read_end(table, first, Bound::Unbounded);
@@ -676,28 +677,28 @@ impl<'s, F: Fs> Transaction<'s, F> {
         table: u32,
         lower: Bound<&[u8]>,
         upper: Bound<&[u8]>,
-    ) -> Option<(Box<[u8]>, Source)> {
+    ) -> Result<Found, Error> {
         if !nonempty(lower, upper) {
-            return None;
+            return Ok(None);
         }
-        let log = self
-            .snapshot
-            .tree_of(table)
-            .and_then(|tree| tree.first_in(lower, upper));
+        let log = match self.snapshot.tree_of(table) {
+            Some(tree) => tree.first_in(lower, upper)?,
+            None => None,
+        };
         let (from, to) = tagged_range(table, lower, upper);
         let own = self
             .writes
             .range::<[u8], _>((as_ref(&from), as_ref(&to)))
             .next();
         let own = own.map(|(key, value)| (untag(key).1, value));
-        match (log, own) {
+        Ok(match (log, own) {
             (None, None) => None,
             (Some((key, entry)), None) => Some((key, Source::Log(entry))),
             (Some((key, entry)), Some((own, _))) if *key < *own => Some((key, Source::Log(entry))),
             (_, Some((own, value))) => {
                 Some((Box::from(own), Source::Own(value.as_ref().map(copy))))
             }
-        }
+        })
     }
 
     /// The greatest key of `table` within both bounds as this transaction
@@ -707,30 +708,33 @@ impl<'s, F: Fs> Transaction<'s, F> {
         table: u32,
         lower: Bound<&[u8]>,
         upper: Bound<&[u8]>,
-    ) -> Option<(Box<[u8]>, Source)> {
+    ) -> Result<Found, Error> {
         if !nonempty(lower, upper) {
-            return None;
+            return Ok(None);
         }
-        let log = self
-            .snapshot
-            .tree_of(table)
-            .and_then(|tree| tree.last_in(lower, upper));
+        let log = match self.snapshot.tree_of(table) {
+            Some(tree) => tree.last_in(lower, upper)?,
+            None => None,
+        };
         let (from, to) = tagged_range(table, lower, upper);
         let own = self
             .writes
             .range::<[u8], _>((as_ref(&from), as_ref(&to)))
             .next_back();
         let own = own.map(|(key, value)| (untag(key).1, value));
-        match (log, own) {
+        Ok(match (log, own) {
             (None, None) => None,
             (Some((key, entry)), None) => Some((key, Source::Log(entry))),
             (Some((key, entry)), Some((own, _))) if *key > *own => Some((key, Source::Log(entry))),
             (_, Some((own, value))) => {
                 Some((Box::from(own), Source::Own(value.as_ref().map(copy))))
             }
-        }
+        })
     }
 }
+
+/// A key and where its value is, if one is within the bounds asked for.
+type Found = Option<(Box<[u8]>, Source)>;
 
 /// The keys and values of a range as a [`Transaction`] sees them, in byte
 /// order from either end. It records what it reads as it goes, so a read
@@ -747,6 +751,8 @@ pub struct TxIter<'t, 's, F: Fs = OsFs> {
     /// Where in the reads each end records what it has read.
     front: Option<usize>,
     back: Option<usize>,
+    /// Whether a read of the index failed, which ends the iteration.
+    failed: bool,
 }
 
 impl<F: Fs> TxIter<'_, '_, F> {
@@ -776,10 +782,20 @@ impl<F: Fs> Iterator for TxIter<'_, '_, F> {
     type Item = Result<(Key, Value), Error>;
 
     fn next(&mut self) -> Option<Self::Item> {
+        if self.failed {
+            return None;
+        }
         loop {
             let found = self
                 .tx
                 .find_first(self.table, as_ref(&self.lower), as_ref(&self.upper));
+            let found = match found {
+                Ok(found) => found,
+                Err(err) => {
+                    self.failed = true;
+                    return Some(Err(err));
+                }
+            };
             let Some((key, source)) = found else {
                 let (from, to) = self.whole();
                 self.read(true, as_ref(&from), as_ref(&to));
@@ -802,10 +818,20 @@ impl<F: Fs> Iterator for TxIter<'_, '_, F> {
 
 impl<F: Fs> DoubleEndedIterator for TxIter<'_, '_, F> {
     fn next_back(&mut self) -> Option<Self::Item> {
+        if self.failed {
+            return None;
+        }
         loop {
             let found = self
                 .tx
                 .find_last(self.table, as_ref(&self.lower), as_ref(&self.upper));
+            let found = match found {
+                Ok(found) => found,
+                Err(err) => {
+                    self.failed = true;
+                    return Some(Err(err));
+                }
+            };
             let Some((key, source)) = found else {
                 let (from, to) = self.whole();
                 self.read(false, as_ref(&from), as_ref(&to));
@@ -894,7 +920,7 @@ impl<F: Fs> Inner<F> {
                 let from = last
                     .as_deref()
                     .map_or_else(|| as_ref(&lower), Bound::Excluded);
-                let Some((key, entry)) = tree.first_in(from, as_ref(&upper)) else {
+                let Some((key, entry)) = tree.first_in(from, as_ref(&upper))? else {
                     break;
                 };
                 let (k, v) = snapshot.read_in(table, &entry, &key)?;

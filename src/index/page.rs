@@ -88,7 +88,7 @@ fn checksum(page: u32, bytes: &[u8]) -> u32 {
     crc32c::crc32c_append(crc32c::crc32c(&page.to_le_bytes()), &bytes[4..])
 }
 
-fn seal(page: u32, bytes: &mut [u8]) {
+pub(super) fn seal(page: u32, bytes: &mut [u8]) {
     let sum = checksum(page, bytes);
     bytes[..4].copy_from_slice(&sum.to_le_bytes());
 }
@@ -247,6 +247,12 @@ fn keys(
     Some(keys)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The most entries or children a decode has made room for.
+    static RESERVED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Page `at`, which its parent says is `height` above the leaves, and
 /// whose keys are at least `lower` and below `upper`. Each stored key in a
 /// leaf is `id_len` bytes longer than its key.
@@ -274,6 +280,17 @@ fn parse(
     if kind != expected || stored_height != height || generation != at.generation || next != 0 {
         return None;
     }
+    let room = bytes.len() - HEADER;
+    let fixed = if height == 0 {
+        count * LEAF_ENTRY
+    } else {
+        count * CHILD + count.saturating_sub(1) * SEPARATOR
+    };
+    if fixed > room {
+        return None;
+    }
+    #[cfg(test)]
+    RESERVED.with(|most| most.set(most.get().max(count)));
     let mut r = Reader { bytes, at: HEADER };
     let node = if height == 0 {
         if count == 0 {
@@ -356,10 +373,11 @@ pub(super) fn decode_blob(
     let room = blob_room(page_size);
     let mut blob = Vec::with_capacity(len.min(1 << 20));
     let mut page = first.page;
+    let mut linked_from = first.page;
     let mut buf = vec![0; page_size];
     loop {
         if page < FIRST_DATA {
-            return Err(damaged(first.page, page_size));
+            return Err(damaged(linked_from, page_size));
         }
         read(page, &mut buf)?;
         let left = len - blob.len();
@@ -380,6 +398,7 @@ pub(super) fn decode_blob(
         if last {
             return Ok(blob);
         }
+        linked_from = page;
         page = next;
     }
 }
@@ -769,6 +788,64 @@ mod tests {
             )),
             5
         );
+    }
+
+    #[test]
+    fn a_link_below_the_first_data_page_is_damage_at_the_page_holding_it() {
+        let blob: Vec<u8> = (0..250u8).collect();
+        let pages = encode_blob(&blob, &[5, 3, 1], 4, 128);
+        let file = |p: u32, buf: &mut [u8]| {
+            let i = [5, 3].iter().position(|&q| q == p).unwrap();
+            buf.copy_from_slice(&pages[i]);
+            Ok(())
+        };
+        let first = PageRef {
+            page: 5,
+            generation: 4,
+        };
+        match decode_blob(first, 250, 128, file) {
+            Err(Error::Corruption {
+                offset,
+                reason: CorruptionReason::IndexPage,
+            }) => assert_eq!(offset, 3 * 128),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_count_the_page_cannot_hold_is_damage_before_room_is_made_for_it() {
+        let one = Node::Leaf {
+            keys: keys_of(&[b"a"]),
+            entries: vec![entry(1, 1, 1)],
+        };
+        let leaf = changed(&one, 0, |p| {
+            p[6..8].copy_from_slice(&u16::MAX.to_le_bytes())
+        });
+        let branch = Node::Branch {
+            keys: keys_of(&[b"m"]),
+            children: vec![
+                PageRef {
+                    page: 2,
+                    generation: 1,
+                },
+                PageRef {
+                    page: 3,
+                    generation: 1,
+                },
+            ],
+        };
+        let wide = changed(&branch, 1, |p| {
+            p[6..8].copy_from_slice(&12u16.to_le_bytes())
+        });
+        RESERVED.with(|most| most.set(0));
+        assert!(decode(&leaf, AT, 0, 0, None, None).is_err());
+        assert!(decode(&wide, AT, 1, 0, None, None).is_err());
+        assert_eq!(RESERVED.with(|most| most.get()), 0);
+        let fits = changed(&branch, 1, |p| {
+            p[6..8].copy_from_slice(&11u16.to_le_bytes())
+        });
+        assert!(decode(&fits, AT, 1, 0, None, None).is_err());
+        assert_eq!(RESERVED.with(|most| most.get()), 11);
     }
 
     #[test]

@@ -27,6 +27,11 @@ pub enum CorruptionReason {
     NotASet,
     /// Found by `Store::verify`: reading the whole log gives a different
     /// index from the one in memory, or the log ends before the store's end.
+    /// Or a segment's count of dead bytes is not its length less the bytes
+    /// of the records the index points at in it, reported at the segment's
+    /// base. Or found by a read or compaction: an entry of the index points
+    /// outside every segment of the log, reported at where it points. The
+    /// store is not poisoned: other keys still read.
     IndexMismatch,
     /// A Batch record with the wrong lengths, a batch inside a batch, or
     /// records that don't exactly fill the batch.
