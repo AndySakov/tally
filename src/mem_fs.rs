@@ -12,8 +12,8 @@
 //! durable only by a sync of their parent.
 //!
 //! `with_blocks(b)` also cuts each file's writes since its last sync, up to
-//! a pending truncate, into blocks of `b` bytes aligned to the file, and a
-//! cut can land any set of them, each whole with its newest bytes or not at
+//! a pending truncate, into the blocks of `b` bytes, aligned to the file,
+//! that they touch, and a cut can land any set of them, each whole with its newest bytes or not at
 //! all. A block that does not land keeps the synced bytes, or zeros past the
 //! synced length. With at most 10 blocks every set is tried; with more,
 //! every prefix, every prefix plus one later block, and every set missing
@@ -40,6 +40,9 @@
 //! `calls` the syncs, directory syncs, removes and bytes written asked for,
 //! and `failures` the failures injected.
 //!
+//! Page files (`open_or_create_pages`) take writes anywhere; other files
+//! only at their end.
+//!
 //! Every mutation and sync counts as a step. `cut_before(n)` snapshots the
 //! disk just before step `n` runs, as if power failed there, and the run
 //! carries on unaffected, so one run yields a snapshot at any point.
@@ -54,7 +57,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use crate::fs::sealed::Sealed;
-use crate::fs::{Fs, LogFile};
+use crate::fs::{Fs, LogFile, PageFile};
 
 #[derive(Debug, Clone)]
 enum Change {
@@ -167,7 +170,7 @@ impl Disk {
         let sets = self.blocks.map_or(0, |b| {
             self.inodes
                 .iter()
-                .map(|inode| block_sets(inode.blocks(b).1))
+                .map(|inode| block_sets(inode.blocks(b).0.len()))
                 .max()
                 .unwrap_or(0)
         });
@@ -345,35 +348,34 @@ impl Disk {
 }
 
 impl Inode {
-    /// Its contents once its writes up to the first pending truncate land,
-    /// and the first and the number of the `b`-byte blocks, aligned to the
-    /// file, those writes touch.
-    fn blocks(&self, b: usize) -> (usize, usize, Vec<u8>) {
+    /// The `b`-byte blocks, aligned to the file, that its writes up to the
+    /// first pending truncate touch, in order, and its contents once those
+    /// writes land.
+    fn blocks(&self, b: usize) -> (Vec<usize>, Vec<u8>) {
         let mut data = self.synced.clone();
-        let mut first = usize::MAX;
-        let mut end = 0;
+        let mut touched = BTreeSet::new();
         for change in &self.pending {
             let Change::Write { offset, bytes } = change else {
                 break;
             };
             if !bytes.is_empty() {
-                first = first.min(*offset as usize / b);
-                end = end.max((*offset as usize + bytes.len()).div_ceil(b));
+                let start = *offset as usize;
+                touched.extend(start / b..(start + bytes.len()).div_ceil(b));
             }
             apply(&mut data, change);
         }
-        (first, end.saturating_sub(first), data)
+        (touched.into_iter().collect(), data)
     }
 
     /// The inode after a cut lands set `set` of its blocks of `b` bytes, in
     /// the order `block_sets` counts them, or all of them past the last.
     fn landing(&self, b: usize, set: usize) -> Inode {
-        let (first, n, run) = self.blocks(b);
-        let landed = block_set(n, set).unwrap_or_else(|| vec![true; n]);
+        let (touched, run) = self.blocks(b);
+        let landed = block_set(touched.len(), set).unwrap_or_else(|| vec![true; touched.len()]);
         let mut data = self.synced.clone();
-        for (k, _) in landed.iter().enumerate().filter(|(_, landed)| **landed) {
-            let start = (first + k) * b;
-            let end = ((first + k + 1) * b).min(run.len());
+        for (&block, _) in touched.iter().zip(&landed).filter(|(_, landed)| **landed) {
+            let start = block * b;
+            let end = ((block + 1) * b).min(run.len());
             if data.len() < end {
                 data.resize(end, 0);
             }
@@ -426,6 +428,7 @@ fn big_block_sets(n: usize) -> Vec<Vec<bool>> {
 
 fn apply(data: &mut Vec<u8>, change: &Change) {
     match change {
+        Change::Write { bytes, .. } if bytes.is_empty() => {}
         Change::Write { offset, bytes } => {
             let start = *offset as usize;
             if data.len() < start + bytes.len() {
@@ -644,15 +647,19 @@ impl MemFs {
         self.0.borrow_mut().fail_truncates = fail;
     }
 
-    /// How much of a `len`-byte write fits, taking that space.
-    fn take_space(&self, len: usize) -> usize {
+    /// How much of a `len`-byte write at `offset` into a file of `size`
+    /// bytes fits, taking the space it adds to the file.
+    fn take_space(&self, offset: u64, len: usize, size: u64) -> usize {
         let mut state = self.0.borrow_mut();
         state.calls.written += len as u64;
         let Some(free) = &mut state.free else {
             return len;
         };
-        let fits = len.min(usize::try_from(*free).unwrap_or(usize::MAX));
-        *free -= fits as u64;
+        let room = size.saturating_add(*free).saturating_sub(offset);
+        let fits = len.min(usize::try_from(room).unwrap_or(usize::MAX));
+        if fits > 0 {
+            *free -= (offset + fits as u64).saturating_sub(size);
+        }
         if fits < len {
             state.failures += 1;
         }
@@ -723,6 +730,7 @@ impl Sealed for MemFs {}
 
 impl Fs for MemFs {
     type File = MemFile;
+    type Pages = MemPages;
 
     fn create_dir(&self, path: &Path) -> io::Result<()> {
         self.step();
@@ -762,6 +770,14 @@ impl Fs for MemFs {
             .get(path)
             .ok_or(ErrorKind::NotFound)?;
         Ok(self.file(ino))
+    }
+
+    fn open_or_create_pages(&self, path: &Path) -> io::Result<MemPages> {
+        self.open_or_create(path).map(MemPages)
+    }
+
+    fn open_existing_pages(&self, path: &Path) -> io::Result<MemPages> {
+        self.open_existing(path).map(MemPages)
     }
 
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
@@ -857,6 +873,40 @@ pub struct MemFile {
 
 impl Sealed for MemFile {}
 
+impl MemFile {
+    /// Writes `buf` at `offset`, which must be the file's end unless
+    /// `anywhere`.
+    fn write_at(&self, buf: &[u8], offset: u64, anywhere: bool) -> io::Result<()> {
+        self.fs.step();
+        let size = self
+            .fs
+            .with_inode(self.ino, |inode| inode.data.len() as u64);
+        assert!(
+            anywhere || offset == size,
+            "LogFile writes go only at the end: {offset} into {size} bytes"
+        );
+        let fits = self.fs.take_space(offset, buf.len(), size);
+        let mut bytes = buf[..fits].to_vec();
+        {
+            let state = self.fs.0.borrow();
+            if let Some((path, tamper)) = &state.tamper
+                && state.disk.files.get(path) == Some(&self.ino)
+            {
+                tamper(offset, &mut bytes);
+            }
+        }
+        self.fs.with_inode(self.ino, |inode| {
+            let change = Change::Write { offset, bytes };
+            apply(&mut inode.data, &change);
+            inode.pending.push(change);
+        });
+        if fits < buf.len() {
+            return Err(ErrorKind::StorageFull.into());
+        }
+        Ok(())
+    }
+}
+
 impl LogFile for MemFile {
     fn size(&self) -> io::Result<u64> {
         Ok(self
@@ -889,31 +939,7 @@ impl LogFile for MemFile {
     }
 
     fn write_all_at(&self, buf: &[u8], offset: u64) -> io::Result<()> {
-        self.fs.step();
-        let fits = self.fs.take_space(buf.len());
-        let mut bytes = buf[..fits].to_vec();
-        {
-            let state = self.fs.0.borrow();
-            if let Some((path, tamper)) = &state.tamper
-                && state.disk.files.get(path) == Some(&self.ino)
-            {
-                tamper(offset, &mut bytes);
-            }
-        }
-        self.fs.with_inode(self.ino, |inode| {
-            assert_eq!(
-                offset,
-                inode.data.len() as u64,
-                "LogFile writes go only at the end"
-            );
-            let change = Change::Write { offset, bytes };
-            apply(&mut inode.data, &change);
-            inode.pending.push(change);
-        });
-        if fits < buf.len() {
-            return Err(ErrorKind::StorageFull.into());
-        }
-        Ok(())
+        self.write_at(buf, offset, false)
     }
 
     fn set_len(&self, len: u64) -> io::Result<()> {
@@ -969,6 +995,29 @@ impl LogFile for MemFile {
     /// One process, so there is no one to lock out.
     fn try_lock(&self) -> Result<(), TryLockError> {
         Ok(())
+    }
+}
+
+/// A page file on a [`MemFs`]: writes go anywhere.
+pub struct MemPages(MemFile);
+
+impl Sealed for MemPages {}
+
+impl PageFile for MemPages {
+    fn size(&self) -> io::Result<u64> {
+        self.0.size()
+    }
+
+    fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> io::Result<()> {
+        self.0.read_exact_at(buf, offset)
+    }
+
+    fn write_all_at(&self, buf: &[u8], offset: u64) -> io::Result<()> {
+        self.0.write_at(buf, offset, true)
+    }
+
+    fn sync(&self) -> io::Result<()> {
+        LogFile::sync(&self.0)
     }
 }
 
@@ -1201,6 +1250,54 @@ mod tests {
             .write_all_at(b"abcd", 0)
             .unwrap();
         assert!(after.disk().cuts().iter().any(|cut| cut.blocks.is_some()));
+    }
+
+    #[test]
+    fn a_cut_lands_any_set_of_the_blocks_page_writes_touch() {
+        let fs = MemFs::with_blocks(4);
+        let a = fs.open_or_create_pages(Path::new("/a")).unwrap();
+        PageFile::write_all_at(&a, b"aaaabbbbccccdddd", 0).unwrap();
+        PageFile::sync(&a).unwrap();
+        fs.sync_dir(Path::new("/")).unwrap();
+        PageFile::write_all_at(&a, b"XX", 1).unwrap();
+        PageFile::write_all_at(&a, b"YYYYZ", 12).unwrap();
+        assert_eq!(fs.read(Path::new("/a")).unwrap(), b"aXXabbbbccccYYYYZ");
+        assert_eq!(
+            block_landings(&fs),
+            [
+                b"aXXabbbbccccYYYY".to_vec(),
+                b"aXXabbbbccccdddd".to_vec(),
+                b"aXXabbbbccccddddZ".to_vec(),
+                b"aaaabbbbccccYYYY".to_vec(),
+                b"aaaabbbbccccYYYYZ".to_vec(),
+                b"aaaabbbbccccddddZ".to_vec(),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_page_write_takes_only_the_space_it_adds() {
+        let fs = MemFs::new();
+        let a = fs.open_or_create_pages(Path::new("/a")).unwrap();
+        PageFile::write_all_at(&a, b"12345678", 0).unwrap();
+        fs.limit_free_space(Some(4));
+        PageFile::write_all_at(&a, b"abcdefgh", 0).unwrap();
+        PageFile::write_all_at(&a, b"ABCDEF", 6).unwrap();
+        let err = PageFile::write_all_at(&a, b"!", 12).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::StorageFull);
+        let err = PageFile::write_all_at(&a, b"!", 20).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::StorageFull);
+        assert_eq!(fs.read(Path::new("/a")).unwrap(), b"abcdefABCDEF");
+        assert_eq!(fs.calls().written, 24);
+    }
+
+    #[test]
+    #[should_panic(expected = "LogFile writes go only at the end: 1 into 3 bytes")]
+    fn a_log_file_is_written_only_at_its_end() {
+        let fs = MemFs::new();
+        let a = fs.open_or_create(Path::new("/a")).unwrap();
+        a.write_all_at(b"abc", 0).unwrap();
+        let _ = a.write_all_at(b"x", 1);
     }
 
     #[test]
