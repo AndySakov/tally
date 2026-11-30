@@ -41,6 +41,8 @@ pub(crate) use background::Phase;
 #[cfg(any(test, fuzzing))]
 pub(crate) use commit::{Did, Write};
 use commit::{Dropping, Queue};
+#[cfg(test)]
+pub(crate) use compact::walking;
 use open::{Opened, load, open_segments};
 use scan::scan;
 pub use snapshot::{Iter, Snapshot};

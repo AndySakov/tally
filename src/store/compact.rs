@@ -182,6 +182,21 @@ fn by_walk() -> bool {
     BY_WALK.with(std::cell::Cell::get)
 }
 
+/// Runs `f` with compactions on this thread walking the index, as they
+/// did before they went by key.
+#[cfg(test)]
+pub(crate) fn walking<T>(f: impl FnOnce() -> T) -> T {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            BY_WALK.with(|walk| walk.set(false));
+        }
+    }
+    BY_WALK.with(|walk| walk.set(true));
+    let _reset = Reset;
+    f()
+}
+
 /// Keys of Set records to look up, a batch at a time, and the offsets of
 /// those the index points at.
 struct Lookups<'t> {
