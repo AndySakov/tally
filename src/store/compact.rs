@@ -1,7 +1,8 @@
 //! Compaction (DESIGN.md, Compaction).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
+#[cfg(test)]
 use std::ops::Bound;
 use std::path::Path;
 use std::sync::Arc;
@@ -9,17 +10,22 @@ use std::sync::atomic::Ordering;
 
 #[cfg(test)]
 use super::Phase;
+#[cfg(test)]
+use super::segment_of;
 use super::{
     Compacting, Inner, Reserved, Segments, hold, remove_if_present, remove_parity,
     scan::{Scanned, scan_into},
-    segment_of,
+    tables::Tables,
 };
 use crate::filter::Filter;
 use crate::fs::{Fs, LogFile};
 use crate::hint;
+use crate::index::Move;
 use crate::manifest;
 use crate::options::AutoCompact;
-use crate::record::{Fields, IndexOp, Kind, Op, Place, encode_op, mark_synced, move_header};
+use crate::record::{
+    Fields, IndexOp, Kind, Op, Place, encode_op, mark_synced, move_header, split_key,
+};
 use crate::segment::{Segment, compact_name, create, hint_name, log_name};
 use crate::{CorruptionReason, Error, Key};
 
@@ -80,6 +86,52 @@ fn each_record<L: LogFile, E: From<Error>>(
     )
 }
 
+/// A Set record: its table, its key, the key as stored, and its offset.
+struct SetAt<'a> {
+    table: u32,
+    key: &'a [u8],
+    stored: &'a [u8],
+    offset: u64,
+}
+
+/// Calls `set` with each Set record of `segment` from `start` to its end.
+fn scanned_sets<L: LogFile>(
+    segment: &Segment<L>,
+    start: u64,
+    set: &mut impl FnMut(SetAt<'_>) -> Result<(), Error>,
+) -> Result<(), Error> {
+    each_record::<_, Error>(segment, start, |read| {
+        if let IndexOp::Set { table, key } = read.op {
+            set(SetAt {
+                table: *table,
+                key,
+                stored: read.stored_key(),
+                offset: read.offset,
+            })?;
+        }
+        Ok(())
+    })
+}
+
+/// Where `tables` points into the `chosen` segments, in order, found by
+/// walking every entry, as compactions did before they went by key.
+#[cfg(test)]
+fn live_by_walk<L>(
+    segments: &[Arc<Segment<L>>],
+    chosen: &[u64],
+    tables: &Tables,
+) -> Result<Vec<u64>, Error> {
+    let mut pointed = Vec::new();
+    tables.for_each(|_, _, entry| {
+        if chosen.contains(&segments[segment_of(segments, entry)?].base) {
+            pointed.push(entry.offset);
+        }
+        Ok(())
+    })?;
+    pointed.sort_unstable();
+    Ok(pointed)
+}
+
 /// A hint whose checksum matched failing to read back: an io error.
 fn unreadable(hint::Invalid(why): hint::Invalid) -> Error {
     Error::Io(io::Error::other(format!(
@@ -115,6 +167,62 @@ const COMPACT_BUFFER: usize = 1 << 20;
 /// The leaves a repoint looks at each time it holds the index, so a group
 /// of writes waits for no more than these.
 pub(super) const REPOINT_LEAVES: usize = 64;
+
+/// How many keys a compaction sorts and looks up, or repoints, at a time.
+const BY_KEY: usize = 1 << 16;
+
+#[cfg(test)]
+thread_local! {
+    /// Whether compactions on this thread find live records and repoint by
+    /// walking the index, as they did before they went by key.
+    pub(crate) static BY_WALK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+fn by_walk() -> bool {
+    BY_WALK.with(std::cell::Cell::get)
+}
+
+/// Keys of Set records to look up, a batch at a time, and the offsets of
+/// those the index points at.
+struct Lookups<'t> {
+    tables: &'t Tables,
+    batch: Vec<(u32, Box<[u8]>, u64)>,
+    live: Vec<u64>,
+}
+
+impl Lookups<'_> {
+    fn push(&mut self, table: u32, key: &[u8], offset: u64) -> Result<(), Error> {
+        self.batch.push((table, Box::from(key), offset));
+        if self.batch.len() == BY_KEY {
+            self.flush()?;
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<(), Error> {
+        let Lookups {
+            tables,
+            batch,
+            live,
+        } = self;
+        batch.sort_unstable();
+        for run in batch.chunk_by(|a, b| a.0 == b.0) {
+            // A dropped table points at nothing.
+            let Some(tree) = tables.tree(run[0].0) else {
+                continue;
+            };
+            let keys: Vec<&[u8]> = run.iter().map(|(_, key, _)| &**key).collect();
+            tree.get_sorted(&keys, |i, entry| {
+                if entry.is_some_and(|entry| entry.offset == run[i].2) {
+                    live.push(run[i].2);
+                }
+            })?;
+        }
+        batch.clear();
+        Ok(())
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct SegmentSize {
@@ -335,23 +443,30 @@ impl<F: Fs> Inner<F> {
             .finish(written)
             .and_then(|file| file.sync().map(|()| file))
             .map_err(Error::from)
-            .and_then(|file| check_hint(&output, &file, moved.len()));
-        self.repoint(&output, &moved, written - carried)?;
-        if let Err(err) = hinted {
-            {
-                // The cleaned segments stay in use, so they are listed again.
-                let _writing = self.writer();
-                let kept: Vec<u64> = self.segments().iter().map(|s| s.base).collect();
-                if let Err(unlisted) = manifest::write(&self.fs, &self.dir, &kept) {
-                    self.poison(unlisted);
+            .and_then(|file| check_hint(&output, &file, moved.len()).map(|()| file));
+        let hint_file = match hinted {
+            Ok(file) => file,
+            Err(err) => {
+                // Nothing points at the copies, which the repoint reads
+                // the keys of from the hint.
+                output.add_dead(written - carried);
+                {
+                    // The cleaned segments stay in use, so they are listed
+                    // again.
+                    let _writing = self.writer();
+                    let kept: Vec<u64> = self.segments().iter().map(|s| s.base).collect();
+                    if let Err(unlisted) = manifest::write(&self.fs, &self.dir, &kept) {
+                        self.poison(unlisted);
+                    }
                 }
+                let _ = remove_if_present(&self.fs, &hint_path);
+                if let Err(recount) = self.count_dead(&self.writer()) {
+                    log::warn!("dead bytes not recounted after a failed compaction: {recount}");
+                }
+                return Err(err);
             }
-            let _ = remove_if_present(&self.fs, &hint_path);
-            if let Err(recount) = self.count_dead(&self.writer()) {
-                log::warn!("dead bytes not recounted after a failed compaction: {recount}");
-            }
-            return Err(err);
-        }
+        };
+        self.repoint(&output, &hint_file, &moved, written - carried)?;
         #[cfg(test)]
         self.between(Phase::Repointed);
         self.remove_cleaned(&chosen, Some(listed), dropped_delete)
@@ -369,22 +484,41 @@ impl<F: Fs> Inner<F> {
         let segments = self.segments();
         // The index as published: a snapshot taken from now on reads the
         // list without them. Every live key in them is copied, unless an
-        // entry points at no record the copy read.
-        let tables = self.tables().clone();
-        tables.for_each(|_, _, entry| {
-            if chosen.contains(&segments[segment_of(&segments, entry)?].base) {
-                return Err(Error::Corruption {
-                    offset: entry.offset,
-                    reason: CorruptionReason::IndexMismatch,
-                });
-            }
-            Ok(())
-        })?;
+        // entry points at no record the copy read. Production checks the
+        // accounting instead, which reads no leaf; tests walk the index
+        // too, without counting the leaves it reaches.
+        #[cfg(test)]
+        {
+            let reached = crate::index::LEAVES.with(std::cell::Cell::get);
+            let tables = self.tables().clone();
+            tables.for_each(|_, _, entry| {
+                if chosen.contains(&segments[segment_of(&segments, entry)?].base) {
+                    return Err(Error::Corruption {
+                        offset: entry.offset,
+                        reason: CorruptionReason::IndexMismatch,
+                    });
+                }
+                Ok(())
+            })?;
+            crate::index::LEAVES.with(|leaves| leaves.set(reached));
+        }
         let kept = {
             // Out of the list in one step, so a write past `stop_percent`
             // does not wait for their removals.
             let writing = self.writer();
             self.writable()?;
+            // Their records are all dead once every live one is copied and
+            // repointed, unless a dropped table's are still being counted.
+            if self.dropping.load(Ordering::Relaxed) == 0 {
+                for segment in segments.iter().filter(|s| chosen.contains(&s.base)) {
+                    if segment.dead() != segment.len() {
+                        return Err(Error::Corruption {
+                            offset: segment.base,
+                            reason: CorruptionReason::IndexMismatch,
+                        });
+                    }
+                }
+            }
             if listed.is_none() {
                 // The first list without them: the copy held nothing.
                 self.sync_active(&writing)?;
@@ -478,18 +612,20 @@ impl<F: Fs> Inner<F> {
         let mut dropped_delete = false;
         let mut buffer = Vec::new();
         let mut written = 0u64;
-        // Where the index points into the chosen segments, in order: while
-        // it is unchanged, a record is live if it is here, which spares a
-        // lookup in a tree too big for the cache per record.
-        let walked = self.tables().clone();
-        let mut pointed = Vec::new();
-        walked.for_each(|_, _, entry| {
-            if chosen.contains(&segments[segment_of(segments, entry)?].base) {
-                pointed.push(entry.offset);
-            }
-            Ok(())
-        })?;
-        pointed.sort_unstable();
+        // Where a version of the index taken after the reservation points
+        // into the chosen segments, in order: a record is live if it is
+        // here. Offsets are never reused, so a record dead in it stays
+        // dead, and one live in it but overwritten since is copied, and
+        // the copy is dead.
+        let version = self.tables().clone();
+        #[cfg(test)]
+        let pointed = if by_walk() {
+            live_by_walk(segments, chosen, &version)?
+        } else {
+            self.live_by_key(segments, chosen, &version)?
+        };
+        #[cfg(not(test))]
+        let pointed = self.live_by_key(segments, chosen, &version)?;
         let mut next = 0;
         for input in segments.iter().filter(|s| chosen.contains(&s.base)) {
             let read = each_record(input, input.base, |read| {
@@ -499,17 +635,11 @@ impl<F: Fs> Inner<F> {
                     return Err(Stop::Closing);
                 }
                 match *read.op {
-                    IndexOp::Set { table, key } => {
+                    IndexOp::Set { .. } => {
                         while pointed.get(next).is_some_and(|&at| at < read.offset) {
                             next += 1;
                         }
-                        let live = if self.tables().same(&walked) {
-                            pointed.get(next) == Some(&read.offset)
-                        } else {
-                            self.entry(table, key)?
-                                .is_some_and(|entry| entry.offset == read.offset)
-                        };
-                        if live {
+                        if pointed.get(next) == Some(&read.offset) {
                             moved.push((read.offset, base + written + buffer.len() as u64));
                             let fields = Fields {
                                 place: Place::Top,
@@ -608,57 +738,216 @@ impl<F: Fs> Inner<F> {
             return Ok(filter);
         }
         let mut keys = Filter::builder();
-        let mut from = segment.base;
-        if let Ok(file) = self
-            .fs
-            .open_existing(&self.dir.join(hint_name(segment.base)))
-        {
-            let hinted = hint::trailer(&file).and_then(|trailer| {
-                if trailer.log_len > segment.len() {
-                    return Err(hint::Invalid::new(
-                        "the segment is shorter than the hint says",
-                    ));
-                }
-                hint::read_entries(&file, trailer, |fields, key, _| {
-                    if fields.kind == Kind::Set {
-                        keys.add(key);
-                    }
-                })?;
-                Ok(trailer.log_len)
-            });
-            match hinted {
-                Ok(len) => from += len,
-                Err(hint::Invalid(why)) => {
-                    log::warn!(
-                        "ignored the hint for the segment at {} ({why}); reading the segment instead",
-                        segment.base
-                    );
-                    keys.clear();
-                }
+        let from = match self.hinted_sets(segment, &mut |set| {
+            keys.add(set.stored);
+            Ok(())
+        })? {
+            Some(from) => from,
+            None => {
+                keys.clear();
+                segment.base
             }
-        }
-        each_record::<_, Error>(segment, from, |read| {
-            if let IndexOp::Set { .. } = read.op {
-                keys.add(read.stored_key());
-            }
+        };
+        scanned_sets(segment, from, &mut |set| {
+            keys.add(set.stored);
             Ok(())
         })?;
         Ok(segment.sets.get_or_init(|| keys.build()))
     }
 
+    /// Calls `set` with each Set record sealed `segment`'s hint lists, and
+    /// returns where the records past the hint start. `None` if it has no
+    /// hint or the hint fails: then what `set` saw must be thrown away,
+    /// and every record read.
+    fn hinted_sets(
+        &self,
+        segment: &Segment<F::File>,
+        set: &mut impl FnMut(SetAt<'_>) -> Result<(), Error>,
+    ) -> Result<Option<u64>, Error> {
+        let Ok(file) = self
+            .fs
+            .open_existing(&self.dir.join(hint_name(segment.base)))
+        else {
+            return Ok(None);
+        };
+        let mut failed = None;
+        let hinted = hint::trailer(&file).and_then(|trailer| {
+            if trailer.log_len > segment.len() {
+                return Err(hint::Invalid::new(
+                    "the segment is shorter than the hint says",
+                ));
+            }
+            hint::read_entries(&file, trailer, |fields, stored, offset| {
+                if fields.kind != Kind::Set || failed.is_some() {
+                    return;
+                }
+                let (table, key) =
+                    split_key(fields.in_table, stored).expect("read_entries checked it");
+                let at = SetAt {
+                    table,
+                    key,
+                    stored,
+                    offset: segment.base + offset,
+                };
+                if let Err(err) = set(at) {
+                    failed = Some(err);
+                }
+            })?;
+            Ok(trailer.log_len)
+        });
+        if let Some(err) = failed {
+            return Err(err);
+        }
+        match hinted {
+            Ok(len) => Ok(Some(segment.base + len)),
+            Err(hint::Invalid(why)) => {
+                log::warn!(
+                    "ignored the hint for the segment at {} ({why}); reading the segment instead",
+                    segment.base
+                );
+                Ok(None)
+            }
+        }
+    }
+
+    /// The offsets, in order, of the Set records of the `chosen` segments
+    /// that `tables` points at: their keys looked up in sorted batches,
+    /// one descent for each leaf a batch reaches, from each segment's hint
+    /// and the records past it, or from all its records.
+    fn live_by_key(
+        &self,
+        segments: &[Arc<Segment<F::File>>],
+        chosen: &[u64],
+        tables: &Tables,
+    ) -> Result<Vec<u64>, Error> {
+        let mut lookups = Lookups {
+            tables,
+            batch: Vec::new(),
+            live: Vec::new(),
+        };
+        for segment in segments.iter().filter(|s| chosen.contains(&s.base)) {
+            lookups.flush()?;
+            let mark = lookups.live.len();
+            let hinted =
+                self.hinted_sets(segment, &mut |set| lookups.push(set.table, set.key, set.offset))?;
+            let from = match hinted {
+                Some(from) => from,
+                None => {
+                    lookups.batch.clear();
+                    lookups.live.truncate(mark);
+                    segment.base
+                }
+            };
+            scanned_sets(segment, from, &mut |set| {
+                lookups.push(set.table, set.key, set.offset)
+            })?;
+        }
+        lookups.flush()?;
+        let mut live = lookups.live;
+        live.sort_unstable();
+        Ok(live)
+    }
+
     /// Points each key `copy_live` copied at its copy in `output`, if it
     /// still points at the record it was copied from: offsets are never
-    /// reused, so then no write has changed it since. Walks the index in
-    /// key order, `REPOINT_LEAVES` leaves at a time, publishing each run
-    /// before the next, so a leaf is copied once and a group of writes
-    /// waits for one run at most. A copy left unpointed is dead: `copied`
-    /// is the bytes of them all.
+    /// reused, so then no write has changed it since. The keys are read
+    /// from `hint_file`, the copy's hint, beside `moved`, and repointed in
+    /// sorted batches, `REPOINT_LEAVES` leaves at a time, publishing each
+    /// run before the next, so a group of writes waits for one run at most.
+    /// A record repointed is dead where it was. A copy left unpointed is
+    /// dead: `copied` is the bytes of them all.
     fn repoint(
+        &self,
+        output: &Segment<F::File>,
+        hint_file: &impl LogFile,
+        moved: &[(u64, u64)],
+        copied: u64,
+    ) -> Result<(), Error> {
+        #[cfg(test)]
+        if by_walk() {
+            return self.repoint_by_walk(output, moved, copied);
+        }
+        let segments = self.segments();
+        let mut batch: BTreeMap<u32, Vec<Move>> = BTreeMap::new();
+        let mut held = 0;
+        let mut copies = moved.iter();
+        let mut pointed = 0;
+        let mut failed = None;
+        let trailer = hint::trailer(hint_file).map_err(unreadable)?;
+        hint::read_entries(hint_file, trailer, |fields, stored, _| {
+            if fields.kind != Kind::Set || failed.is_some() {
+                return;
+            }
+            let &(old, new) = copies.next().expect("check_hint counted them");
+            let (table, key) = split_key(fields.in_table, stored).expect("read_entries checked it");
+            batch.entry(table).or_default().push((Box::from(key), old, new));
+            held += 1;
+            if held == BY_KEY {
+                held = 0;
+                match self.repoint_batch(&segments, &mut batch) {
+                    Ok(bytes) => pointed += bytes,
+                    Err(err) => failed = Some(err),
+                }
+            }
+        })
+        .map_err(unreadable)?;
+        if let Some(err) = failed {
+            return Err(err);
+        }
+        pointed += self.repoint_batch(&segments, &mut batch)?;
+        output.add_dead(copied - pointed);
+        Ok(())
+    }
+
+    /// Repoints the keys of `batch`, each table's in key order, and returns
+    /// the bytes of the records whose entries it moved.
+    fn repoint_batch(
+        &self,
+        segments: &[Arc<Segment<F::File>>],
+        batch: &mut BTreeMap<u32, Vec<Move>>,
+    ) -> Result<u64, Error> {
+        let mut pointed = 0;
+        for (id, mut moves) in std::mem::take(batch) {
+            moves.sort_unstable();
+            let mut rest = &moves[..];
+            while !rest.is_empty() {
+                #[cfg(test)]
+                self.between(Phase::Repointing);
+                let mut tables = hold(&self.indexing);
+                // A table dropped since has nothing to point at the copies.
+                let Some(tree) = tables.tree(id) else {
+                    break;
+                };
+                let mut tree = tree.clone();
+                let mut died = Vec::new();
+                let went = tree.repoint_sorted(rest, REPOINT_LEAVES, &mut |old, len| {
+                    died.push((old, len));
+                })?;
+                if !died.is_empty() {
+                    *tables.tree_mut(id).expect("held since") = tree;
+                    self.publish(&tables);
+                    for (old, len) in died {
+                        self.died(segments, old, len);
+                        pointed += len;
+                    }
+                }
+                drop(tables);
+                rest = &rest[went..];
+            }
+        }
+        Ok(pointed)
+    }
+
+    /// `repoint`, walking the index in key order for entries at the old
+    /// offsets, as compactions did before they went by key.
+    #[cfg(test)]
+    fn repoint_by_walk(
         &self,
         output: &Segment<F::File>,
         moved: &[(u64, u64)],
         copied: u64,
     ) -> Result<(), Error> {
+        let segments = self.segments();
         let mut pointed = 0;
         let ids: Vec<u32> = hold(&self.indexing).trees().map(|(id, _)| id).collect();
         for id in ids {
@@ -670,19 +959,24 @@ impl<F: Fs> Inner<F> {
             }
             let mut after: Option<Box<[u8]>> = None;
             while !moved.is_empty() {
-                #[cfg(test)]
                 self.between(Phase::Repointing);
                 let mut tables = hold(&self.indexing);
-                // A table dropped since has nothing to point at the copies.
                 let Some(tree) = tables.tree(id) else {
                     break;
                 };
                 let mut tree = tree.clone();
                 let lower = after.as_deref().map_or(Bound::Unbounded, Bound::Excluded);
-                let (next, bytes) = tree.repoint(lower, REPOINT_LEAVES, moved)?;
+                let mut died = Vec::new();
+                let (next, bytes) =
+                    tree.repoint(lower, REPOINT_LEAVES, moved, &mut |old, len| {
+                        died.push((old, len));
+                    })?;
                 if bytes > 0 {
                     *tables.tree_mut(id).expect("held since") = tree;
                     self.publish(&tables);
+                    for (old, len) in died {
+                        self.died(&segments, old, len);
+                    }
                 }
                 drop(tables);
                 pointed += bytes;

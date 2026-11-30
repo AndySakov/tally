@@ -6,7 +6,7 @@ use std::ops::Deref;
 use std::ops::Range;
 use std::ops::RangeBounds;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{
     Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, TryLockError as TryLock,
 };
@@ -178,6 +178,9 @@ pub struct Inner<F: Fs> {
     /// How many times the holder of `writing` has set segments' dead bytes
     /// outright rather than added to them.
     recounts: AtomicU64,
+    /// How many dropped tables' dead bytes their callers have yet to add
+    /// (`commit::Counting`).
+    dropping: Arc<AtomicUsize>,
     /// Held by whoever appends to the log or changes its segments: the
     /// leader of a group of writes, a compaction for each change it makes
     /// to the list, or `verify`. Holds the offsets a running compaction has
@@ -892,6 +895,7 @@ impl<F: Fs> Inner<F> {
             arrived: Condvar::new(),
             last_sync_nanos: AtomicU64::new(0),
             recounts: AtomicU64::new(0),
+            dropping: Arc::default(),
             poisoned: Arc::new(AtomicBool::new(false)),
             #[cfg(test)]
             commits: AtomicU64::new(0),

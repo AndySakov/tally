@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io;
 use std::ops::Bound;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -84,6 +84,26 @@ pub(crate) struct Dropped {
     /// The recounts of dead bytes before the group published the drop.
     /// A segment recounted since counts the tree's records already.
     pub(crate) published: u64,
+    _counting: Counting,
+}
+
+/// A dropped table whose dead bytes its caller has yet to add: from the
+/// group that publishes the drop until its `Dropped` goes, after the
+/// caller adds them or fails to.
+#[derive(Debug)]
+struct Counting(Arc<AtomicUsize>);
+
+impl Counting {
+    fn new(dropping: &Arc<AtomicUsize>) -> Counting {
+        dropping.fetch_add(1, Ordering::Relaxed);
+        Counting(Arc::clone(dropping))
+    }
+}
+
+impl Drop for Counting {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 /// What a write did, and where the leader put it among every write.
@@ -891,7 +911,11 @@ impl<F: Fs> Inner<F> {
         }
         for &(id, result) in &group.dropped {
             let published = self.recounts.load(Ordering::Relaxed);
-            let dropped = tables.remove(id).map(|tree| Dropped { tree, published });
+            let dropped = tables.remove(id).map(|tree| Dropped {
+                tree,
+                published,
+                _counting: Counting::new(&self.dropping),
+            });
             if let Ok(done) = &mut results[result] {
                 done.did = Did::Dropped(dropped);
             }
