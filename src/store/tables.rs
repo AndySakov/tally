@@ -139,11 +139,6 @@ impl Tables {
         Arc::make_mut(&mut self.named).remove(&table)
     }
 
-    /// Whether `other` is this version, unchanged.
-    pub(crate) fn same(&self, other: &Tables) -> bool {
-        self.default.same(&other.default) && Arc::ptr_eq(&self.named, &other.named)
-    }
-
     /// Every table's id and tree, table 0's first.
     pub(crate) fn trees(&self) -> impl Iterator<Item = (u32, &Tree)> {
         std::iter::once((0, &self.default)).chain(self.named.iter().map(|(&id, tree)| (id, tree)))

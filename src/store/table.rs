@@ -237,15 +237,16 @@ impl<F: Fs> Inner<F> {
             unreachable!("a drop drops");
         };
         match dropped {
-            Some(dropped) => self.count_dropped(&dropped),
+            Some(dropped) => self.count_dropped(dropped),
             None => Ok(()),
         }
     }
 
     /// Counts every record a dropped table's tree pointed at as dead, in
     /// each segment no recount has counted it in since, then wakes
-    /// compaction if that makes it due. The walk takes no lock.
-    pub(crate) fn count_dropped(&self, dropped: &Dropped) -> Result<(), Error> {
+    /// compaction if that makes it due, which waits for no other drop's
+    /// count but its own. The walk takes no lock.
+    pub(crate) fn count_dropped(&self, dropped: Dropped) -> Result<(), Error> {
         let segments = self.segments();
         let mut dead = vec![0u64; segments.len()];
         dropped.tree.for_each(|_, entry| {
@@ -263,6 +264,7 @@ impl<F: Fs> Inner<F> {
                 }
             }
         }
+        drop(dropped);
         self.after_group();
         Ok(())
     }

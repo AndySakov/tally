@@ -3477,8 +3477,10 @@ fn a_compaction_that_cannot_list_the_segments_it_keeps_poisons_the_store() {
     );
 }
 
-/// The compaction meets the entry before any recount could count bytes
-/// past the log as live in its last segment.
+/// A compaction by key looks up only the keys of the segments it
+/// cleans, so it copies the others and fails on its hint, and the recount
+/// after the failure meets the entry and counts no bytes past the log as
+/// live in the last segment.
 #[test]
 fn a_compaction_that_meets_an_entry_past_the_log_fails_and_counts_no_bytes_past_it() {
     let fs = MemFs::new();
@@ -3494,17 +3496,51 @@ fn a_compaction_that_meets_an_entry_past_the_log_fails_and_counts_no_bytes_past_
     fs.fail_one_sync_after(3);
     let err = store.compact().unwrap_err();
     fs.fail_syncs(false);
-    assert_eq!(format!("{:?}", Err::<(), _>(err)), mismatch_at(1 << 40));
+    assert!(matches!(err, Error::Io(_)), "{err:?}");
     let dead: Vec<(u64, u64)> = store
         .segments()
         .iter()
         .map(|s| (s.len(), s.dead()))
         .collect();
-    assert_eq!(dead, [(21, 0), (21, 0), (21, 0)]);
+    assert_eq!(dead, [(21, 0), (21, 21), (21, 21), (42, 0)]);
     assert_eq!(
         format!("{:?}", store.count_dead(&store.writer())),
         mismatch_at(1 << 40)
     );
+}
+
+/// The leaves of the index reached by a compaction of `store`'s first
+/// segment.
+fn leaves_compacting(store: &Store<MemFs>) -> u64 {
+    let before = crate::index::LEAVES.with(std::cell::Cell::get);
+    let cleaned = store.clean(&store.compacting(), |segments| vec![segments[0].base]);
+    assert!(cleaned.unwrap());
+    crate::index::LEAVES.with(std::cell::Cell::get) - before
+}
+
+/// 20,000 keys in segments of about 1,000, the first 500 written again.
+fn rewritten(fs: &MemFs) -> Store<MemFs> {
+    let store = open_on(fs, segmented(20 << 10));
+    for i in 0..20_000u32 {
+        store.set(key(&i.to_be_bytes()), value(b"old")).unwrap();
+    }
+    for i in 0..500u32 {
+        store.set(key(&i.to_be_bytes()), value(b"new")).unwrap();
+    }
+    store
+}
+
+/// A compaction of one segment reaches the leaves holding its keys, not
+/// every leaf of the index, as one that walks it did.
+#[test]
+fn a_compaction_reaches_only_the_leaves_of_the_keys_it_cleans() {
+    let fs = MemFs::new();
+    let store = rewritten(&fs);
+    let by_key = leaves_compacting(&store);
+    let walked = MemFs::new();
+    let store_walked = rewritten(&walked);
+    let by_walk = walking(|| leaves_compacting(&store_walked));
+    assert_eq!((by_key, by_walk), (181, 6_719));
 }
 
 #[test]

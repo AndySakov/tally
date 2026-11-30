@@ -1376,7 +1376,7 @@ impl<'s, F: Fs> Thread<'s, F> {
                         Did::Created(id) => Got::Created(id),
                         Did::Dropped(tree) => {
                             if let Some(tree) = tree {
-                                store.count_dropped(&tree).unwrap();
+                                store.count_dropped(tree).unwrap();
                             }
                             Got::Dropped
                         }
@@ -1879,6 +1879,20 @@ mod tests {
     const TEMPLATE_ODDS: u32 = 99;
 
     const CAP: usize = 16 << 20;
+
+    /// Each file of the store `ops` leave, by name.
+    fn files(fs: &crate::mem_fs::MemFs) -> Vec<(String, Option<Vec<u8>>)> {
+        let dir = Path::new("/db");
+        let mut names = fs.list(dir).unwrap();
+        names.sort();
+        names
+            .into_iter()
+            .map(|name| {
+                let bytes = fs.read(&dir.join(&name));
+                (name, bytes)
+            })
+            .collect()
+    }
 
     fn matches_a_map(options: Options, ops: &[Op]) {
         let tmp = tempfile::tempdir().unwrap();
@@ -2405,6 +2419,21 @@ mod tests {
 
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(cases() * 8))]
+
+        /// Compaction by key, run on the test's thread, leaves every file
+        /// byte for byte as compaction by a walk of the index did.
+        #[test]
+        fn compaction_by_key_leaves_the_files_compaction_by_walk_does(
+            ops in ops_of(random, 1..60),
+        ) {
+            let by_key = crate::mem_fs::MemFs::new();
+            Model::run(by_key.clone(), Path::new("/db"), options(false), CAP, &ops);
+            let walked = crate::mem_fs::MemFs::new();
+            crate::store::walking(|| {
+                Model::run(walked.clone(), Path::new("/db"), options(false), CAP, &ops);
+            });
+            prop_assert_eq!(files(&by_key), files(&walked));
+        }
 
         /// On the in-memory disk, where a case costs no fsyncs, with a
         /// history that holds nothing, three keys, or the default, so
