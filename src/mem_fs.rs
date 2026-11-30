@@ -486,6 +486,12 @@ type Tamper = fn(u64, &mut [u8]);
 #[derive(Clone)]
 pub struct MemFs(Rc<RefCell<State>>);
 
+impl Default for MemFs {
+    fn default() -> Self {
+        MemFs::new()
+    }
+}
+
 impl MemFs {
     /// An empty disk holding only the root directory `/`.
     pub fn new() -> MemFs {
