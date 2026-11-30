@@ -15,6 +15,7 @@ use std::ops::Bound;
 use std::sync::Arc;
 use std::{mem, thread};
 
+use crate::Error;
 use crate::record::{self, Fields};
 
 mod cache;
@@ -23,6 +24,10 @@ mod free;
 pub(crate) mod fuzz;
 mod meta;
 mod page;
+#[cfg(test)]
+mod reference;
+
+use page::PageRef;
 
 /// Decodes `bytes`, padded with zeros to `page_size`, as each kind of
 /// page of `tally.index`, and as they are as a state, and checks that what
@@ -64,18 +69,22 @@ thread_local! {
     pub(crate) static DESCENTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-/// The most entries in a leaf, or children in a branch. Small under test,
-/// so tests of a few hundred keys reach the depths and full branches
-/// that at 64 take millions.
+/// The bytes of a page of `tally.index`, which bound each node. Small
+/// under test, so tests of a few hundred keys reach the depths and full
+/// branches that at 4 KiB take millions.
 #[cfg(not(test))]
-pub(crate) const MAX: usize = 64;
+const PAGE_SIZE: usize = 4096;
 #[cfg(test)]
-pub(crate) const MAX: usize = 8;
-/// A node with fewer after a removal is merged with a neighbour or takes
-/// some of its entries.
-const MIN: usize = MAX / 4;
-// A node of one child has no neighbour to its left in `rebalance`.
-const _: () = assert!(MIN >= 2);
+const PAGE_SIZE: usize = page::MIN_PAGE;
+
+/// How many keys of `key_len` bytes a full leaf holds.
+#[cfg(test)]
+pub(crate) fn leaf_holds(key_len: usize) -> usize {
+    (1..)
+        .take_while(|&n| page::leaf_size(n, n * key_len) <= PAGE_SIZE)
+        .last()
+        .expect("a page holds a key")
+}
 
 /// The keys of one node, in order.
 #[derive(Debug, Clone, Default)]
@@ -228,14 +237,101 @@ impl Keys {
 /// leaf is at the same depth, and only the root may be empty.
 #[derive(Clone)]
 enum Node {
-    Leaf {
-        keys: Keys,
-        entries: Vec<Entry>,
-    },
-    Branch {
-        keys: Keys,
-        children: Vec<Arc<Node>>,
-    },
+    Leaf { keys: Keys, entries: Vec<Entry> },
+    Branch { keys: Keys, children: Vec<Child> },
+}
+
+/// A branch's child: in memory, or a page of `tally.index` not read yet.
+#[derive(Clone)]
+enum Child {
+    Node(Arc<Node>),
+    #[cfg_attr(not(test), allow(dead_code))]
+    Page(PageRef),
+}
+
+/// Reads the nodes of a tree's pages.
+trait Load: Send + Sync {
+    /// The node page `at` holds, `height` above the leaves, whose keys
+    /// its parent says are at least `lower` and below `upper`.
+    fn load(
+        &self,
+        at: PageRef,
+        height: u8,
+        lower: Option<&[u8]>,
+        upper: Option<&[u8]>,
+    ) -> Result<Arc<Node>, Error>;
+}
+
+/// What a read or change needs of its tree besides the nodes.
+#[derive(Clone, Copy)]
+struct Cx<'t> {
+    page_size: usize,
+    pages: Option<&'t dyn Load>,
+}
+
+impl Cx<'_> {
+    fn load(
+        &self,
+        at: PageRef,
+        height: u8,
+        lower: Option<&[u8]>,
+        upper: Option<&[u8]>,
+    ) -> Result<Arc<Node>, Error> {
+        self.pages
+            .expect("a tree with pages has a pager")
+            .load(at, height, lower, upper)
+    }
+}
+
+impl Child {
+    /// The child, read from its page if it is one.
+    fn node(
+        &self,
+        cx: Cx<'_>,
+        height: u8,
+        lower: Option<&[u8]>,
+        upper: Option<&[u8]>,
+    ) -> Result<Arc<Node>, Error> {
+        match self {
+            Child::Node(node) => Ok(Arc::clone(node)),
+            Child::Page(at) => cx.load(*at, height, lower, upper),
+        }
+    }
+
+    /// The child, read from its page first if it is one, kept in memory so
+    /// it can change.
+    fn node_mut(
+        &mut self,
+        cx: Cx<'_>,
+        height: u8,
+        lower: Option<&[u8]>,
+        upper: Option<&[u8]>,
+    ) -> Result<&mut Arc<Node>, Error> {
+        if let Child::Page(at) = *self {
+            *self = Child::Node(cx.load(at, height, lower, upper)?);
+        }
+        match self {
+            Child::Node(node) => Ok(node),
+            Child::Page(_) => unreachable!("read above"),
+        }
+    }
+}
+
+/// The bounds on the keys of child `i` of a branch of `keys` whose own
+/// keys are at least `lower` and below `upper`.
+fn bounds<'k>(
+    keys: &'k Keys,
+    i: usize,
+    lower: Option<&'k [u8]>,
+    upper: Option<&'k [u8]>,
+) -> (Option<&'k [u8]>, Option<&'k [u8]>) {
+    let lower = if i == 0 { lower } else { Some(keys.get(i - 1)) };
+    let upper = if i == keys.len() {
+        upper
+    } else {
+        Some(keys.get(i))
+    };
+    (lower, upper)
 }
 
 impl Node {
@@ -253,103 +349,189 @@ impl Node {
         }
     }
 
-    fn first_key(&self) -> &[u8] {
-        let mut node = self;
-        loop {
-            match node {
-                Node::Leaf { keys, .. } => return keys.get(0),
-                Node::Branch { children, .. } => node = &children[0],
-            }
+    /// The bytes it takes as a page.
+    fn size(&self) -> usize {
+        match self {
+            Node::Leaf { keys, entries } => page::leaf_size(entries.len(), keys.bytes.len()),
+            Node::Branch { keys, children } => page::branch_size(children.len(), keys.bytes.len()),
         }
+    }
+
+    /// Whether it takes less than a quarter of a page's room, so that it
+    /// merges with a neighbour or takes some of its entries.
+    fn underfull(&self, page_size: usize) -> bool {
+        self.size() - page::HEADER < (page_size - page::HEADER) / 4
+    }
+
+    /// Whether it no longer fits a page and can split: into leaves of a key
+    /// or more, or branches of 2 children or more.
+    fn overfull(&self, page_size: usize) -> bool {
+        let least = match self {
+            Node::Leaf { .. } => 2,
+            Node::Branch { .. } => 4,
+        };
+        self.size() > page_size && self.len() >= least
     }
 }
 
 /// A node split off to the right, and the least key in it.
 type Split = Option<(Vec<u8>, Arc<Node>)>;
 
-/// Where to split a node of `MAX + 1` that took an entry or child at `i`:
-/// in half, unless it went at the end, so a load in key order leaves full
-/// nodes behind it.
-fn split_at(i: usize) -> usize {
-    if i == MAX { MAX } else { MAX.div_ceil(2) }
+/// Where to split a leaf of `keys`, 2 or more: past the key at `appended`
+/// if it is the last, so a load in key order leaves full leaves behind
+/// it, and otherwise where the larger half is least.
+fn split_leaf(keys: &Keys, appended: Option<usize>) -> usize {
+    let n = keys.len();
+    if appended == Some(n - 1) {
+        return n - 1;
+    }
+    let all = keys.bytes.len();
+    (1..n)
+        .min_by_key(|&at| {
+            let left = keys.start(at);
+            page::leaf_size(at, left).max(page::leaf_size(n - at, all - left))
+        })
+        .expect("2 keys or more")
 }
 
-fn insert(node: &mut Arc<Node>, key: &[u8], entry: Entry) -> (Option<Entry>, Split) {
-    match Arc::make_mut(node) {
+/// Where to split a branch of `keys` and `children` children, 4 or more:
+/// the child that starts the right half, whose key goes up. Each half
+/// keeps 2 children or more: the last 2 if `appended`, as for a leaf, and
+/// otherwise where the larger half is least.
+fn split_branch(keys: &Keys, children: usize, appended: bool) -> usize {
+    let n = children;
+    if appended {
+        return n - 2;
+    }
+    let all = keys.bytes.len();
+    (2..=n - 2)
+        .min_by_key(|&at| {
+            let left = keys.start(at - 1);
+            let right = all - keys.ends[at - 1] as usize;
+            page::branch_size(at, left).max(page::branch_size(n - at, right))
+        })
+        .expect("4 children or more")
+}
+
+fn insert(
+    node: &mut Arc<Node>,
+    key: &[u8],
+    entry: Entry,
+    cx: Cx<'_>,
+    height: u8,
+    lower: Option<&[u8]>,
+    upper: Option<&[u8]>,
+) -> Result<(Option<Entry>, Split), Error> {
+    let node = Arc::make_mut(node);
+    match node {
         Node::Leaf { keys, entries } => match keys.search(key) {
-            Ok(i) => (Some(mem::replace(&mut entries[i], entry)), None),
+            Ok(i) => return Ok((Some(mem::replace(&mut entries[i], entry)), None)),
             Err(i) => {
                 keys.insert(i, key);
                 entries.insert(i, entry);
-                if entries.len() <= MAX {
-                    return (None, None);
-                }
-                let at = split_at(i);
-                let right = Node::Leaf {
-                    keys: keys.split_off(at),
-                    entries: entries.split_off(at),
-                };
-                keys.shrink();
-                entries.shrink_to_fit();
-                (None, Some((right.first_key().to_vec(), Arc::new(right))))
             }
         },
         Node::Branch { keys, children } => {
             let i = keys.rank(key);
-            let (old, split) = insert(&mut children[i], key, entry);
+            let (lo, hi) = bounds(keys, i, lower, upper);
+            let child = children[i].node_mut(cx, height - 1, lo, hi)?;
+            let (old, split) = insert(child, key, entry, cx, height - 1, lo, hi)?;
             let Some((least, right)) = split else {
-                return (old, None);
+                return Ok((old, None));
             };
             keys.insert(i, &least);
-            children.insert(i + 1, right);
-            if children.len() <= MAX {
-                return (old, None);
+            children.insert(i + 1, Child::Node(right));
+            if !node.overfull(cx.page_size) {
+                return Ok((old, None));
             }
-            // Never a branch of one child.
-            let at = split_at(i + 1).min(MAX - 1);
+            let Node::Branch { keys, children } = node else {
+                unreachable!("matched above");
+            };
+            let at = split_branch(keys, children.len(), i + 2 == children.len());
             let right_children = children.split_off(at);
             let mut right_keys = keys.split_off(at - 1);
             let up = right_keys.get(0).to_vec();
             right_keys.remove(0);
+            keys.shrink();
+            children.shrink_to_fit();
             let right = Node::Branch {
                 keys: right_keys,
                 children: right_children,
             };
-            keys.shrink();
-            children.shrink_to_fit();
-            (old, Some((up, Arc::new(right))))
+            return Ok((old, Some((up, Arc::new(right)))));
         }
     }
+    if !node.overfull(cx.page_size) {
+        return Ok((None, None));
+    }
+    let Node::Leaf { keys, entries } = node else {
+        unreachable!("matched above");
+    };
+    let appended = keys.search(key).ok();
+    let at = split_leaf(keys, appended);
+    let right_keys = keys.split_off(at);
+    let least = right_keys.get(0).to_vec();
+    let right = Node::Leaf {
+        keys: right_keys,
+        entries: entries.split_off(at),
+    };
+    keys.shrink();
+    entries.shrink_to_fit();
+    Ok((None, Some((least, Arc::new(right)))))
 }
 
-fn remove(node: &mut Arc<Node>, key: &[u8]) -> Option<Entry> {
+/// Removes `key` below `node`. Every node it could change is read on the
+/// way down, the neighbour a child would merge with too, so an error
+/// leaves the tree as it was.
+fn remove(
+    node: &mut Arc<Node>,
+    key: &[u8],
+    cx: Cx<'_>,
+    height: u8,
+    lower: Option<&[u8]>,
+    upper: Option<&[u8]>,
+) -> Result<Option<Entry>, Error> {
     match Arc::make_mut(node) {
         Node::Leaf { keys, entries } => {
-            let i = keys.search(key).ok()?;
+            let Ok(i) = keys.search(key) else {
+                return Ok(None);
+            };
             keys.remove(i);
-            Some(entries.remove(i))
+            Ok(Some(entries.remove(i)))
         }
         Node::Branch { keys, children } => {
             let i = keys.rank(key);
-            let old = remove(&mut children[i], key)?;
-            if children[i].len() < MIN {
-                rebalance(keys, children, i);
+            let l = if i + 1 < children.len() { i } else { i - 1 };
+            for side in [l, l + 1] {
+                let (lo, hi) = bounds(keys, side, lower, upper);
+                children[side].node_mut(cx, height - 1, lo, hi)?;
             }
-            Some(old)
+            let (lo, hi) = bounds(keys, i, lower, upper);
+            let child = children[i].node_mut(cx, height - 1, lo, hi)?;
+            let Some(old) = remove(child, key, cx, height - 1, lo, hi)? else {
+                return Ok(None);
+            };
+            if child.underfull(cx.page_size) {
+                rebalance(keys, children, l, cx.page_size);
+            }
+            Ok(Some(old))
         }
     }
 }
 
-/// Merges child `i` of a branch with a neighbour, or shares their entries
-/// out evenly if they would not fit in one node.
-fn rebalance(keys: &mut Keys, children: &mut Vec<Arc<Node>>, i: usize) {
-    let l = if i + 1 < children.len() { i } else { i - 1 };
+/// The node child `i` holds, which a removal read into memory.
+fn held(child: &mut Child) -> &mut Node {
+    match child {
+        Child::Node(node) => Arc::make_mut(node),
+        Child::Page(_) => unreachable!("a removal reads both neighbours first"),
+    }
+}
+
+/// Merges children `l` and `l + 1` of a branch, or shares their entries
+/// out evenly by bytes if they would not fit in one page.
+fn rebalance(keys: &mut Keys, children: &mut Vec<Child>, l: usize, page_size: usize) {
     let (lefts, rights) = children.split_at_mut(l + 1);
-    let left = Arc::make_mut(&mut lefts[l]);
-    let right = Arc::make_mut(&mut rights[0]);
-    let total = left.len() + right.len();
-    let even = total / 2;
-    match (left, right) {
+    match (held(&mut lefts[l]), held(&mut rights[0])) {
         (
             Node::Leaf {
                 keys: lk,
@@ -360,22 +542,12 @@ fn rebalance(keys: &mut Keys, children: &mut Vec<Arc<Node>>, i: usize) {
                 entries: re,
             },
         ) => {
-            if total <= MAX {
-                lk.append(rk);
-                le.append(re);
-            } else {
-                if le.len() < even {
-                    let n = even - le.len();
-                    let rest = rk.split_off(n);
-                    lk.append(rk);
-                    *rk = rest;
-                    le.extend(re.drain(..n));
-                } else {
-                    let mut moved = lk.split_off(even);
-                    moved.append(rk);
-                    *rk = moved;
-                    re.splice(0..0, le.split_off(even));
-                }
+            lk.append(rk);
+            le.append(re);
+            if page::leaf_size(le.len(), lk.bytes.len()) > page_size && le.len() >= 2 {
+                let at = split_leaf(lk, None);
+                *rk = lk.split_off(at);
+                *re = le.split_off(at);
                 keys.replace(l, rk.get(0));
                 return;
             }
@@ -390,25 +562,16 @@ fn rebalance(keys: &mut Keys, children: &mut Vec<Arc<Node>>, i: usize) {
                 children: rc,
             },
         ) => {
-            let mut between = keys.get(l).to_vec();
-            if total <= MAX {
-                lk.push(&between);
-                lk.append(rk);
-                lc.append(rc);
-            } else {
-                while lc.len() < even {
-                    lk.push(&between);
-                    between = rk.get(0).to_vec();
-                    rk.remove(0);
-                    lc.push(rc.remove(0));
-                }
-                while lc.len() > even {
-                    rk.insert(0, &between);
-                    between = lk.last().to_vec();
-                    lk.remove(lk.len() - 1);
-                    rc.insert(0, lc.pop().expect("more than even"));
-                }
-                keys.replace(l, &between);
+            lk.push(keys.get(l));
+            lk.append(rk);
+            lc.append(rc);
+            if page::branch_size(lc.len(), lk.bytes.len()) > page_size && lc.len() >= 4 {
+                let at = split_branch(lk, lc.len(), false);
+                *rc = lc.split_off(at);
+                let mut right_keys = lk.split_off(at - 1);
+                keys.replace(l, right_keys.get(0));
+                right_keys.remove(0);
+                *rk = right_keys;
                 return;
             }
         }
@@ -418,12 +581,76 @@ fn rebalance(keys: &mut Keys, children: &mut Vec<Arc<Node>>, i: usize) {
     children.remove(l + 1);
 }
 
+/// Calls `f` with the entries of the leaf where `key` belongs, copying
+/// the path to it that another version holds.
+fn leaf_mut(
+    node: &mut Arc<Node>,
+    key: &[u8],
+    cx: Cx<'_>,
+    height: u8,
+    lower: Option<&[u8]>,
+    upper: Option<&[u8]>,
+    f: &mut impl FnMut(&mut [Entry]),
+) -> Result<(), Error> {
+    match Arc::make_mut(node) {
+        Node::Branch { keys, children } => {
+            let i = keys.rank(key);
+            let (lo, hi) = bounds(keys, i, lower, upper);
+            let child = children[i].node_mut(cx, height - 1, lo, hi)?;
+            leaf_mut(child, key, cx, height - 1, lo, hi, f)
+        }
+        Node::Leaf { entries, .. } => {
+            f(entries);
+            Ok(())
+        }
+    }
+}
+
+/// The keys and entries of a leaf.
+fn leaf(node: &Node) -> (&Keys, &[Entry]) {
+    match node {
+        Node::Leaf { keys, entries } => (keys, entries),
+        Node::Branch { .. } => unreachable!("a descent ends at a leaf"),
+    }
+}
+
+/// A key and its entry, if one is within the bounds asked for.
+pub(crate) type Found = Option<(Box<[u8]>, Entry)>;
+
+/// The greatest key a repoint looked at, unless it reached the last leaf,
+/// and the bytes of the records whose entries it moved.
+pub(crate) type Repointed = (Option<Box<[u8]>>, u64);
+
+/// The branches from a root down, each with the child taken.
+type Steps = Vec<(Arc<Node>, usize)>;
+
+/// The bounds on the keys of the child the last of `steps` takes.
+fn path_bounds(steps: &Steps) -> (Option<&[u8]>, Option<&[u8]>) {
+    let (mut lower, mut upper) = (None, None);
+    for (node, i) in steps.iter().rev() {
+        let Node::Branch { keys, .. } = &**node else {
+            unreachable!("steps are through branches");
+        };
+        if lower.is_none() && *i > 0 {
+            lower = Some(keys.get(i - 1));
+        }
+        if upper.is_none() && *i < keys.len() {
+            upper = Some(keys.get(*i));
+        }
+    }
+    (lower, upper)
+}
+
 /// One version of the index. Cloning it is O(1), and neither copy sees
 /// what the other changes afterwards.
 #[derive(Clone)]
 pub(crate) struct Tree {
     root: Arc<Node>,
     len: u64,
+    /// The root's height above the leaves.
+    height: u8,
+    page_size: usize,
+    pages: Option<Arc<dyn Load>>,
 }
 
 impl std::fmt::Debug for Tree {
@@ -434,27 +661,72 @@ impl std::fmt::Debug for Tree {
 
 impl Default for Tree {
     fn default() -> Self {
-        Tree {
-            root: Arc::new(Node::empty()),
-            len: 0,
-        }
+        Tree::with_page_size(PAGE_SIZE)
     }
 }
 
-/// A leaf's keys and entries, and a position in them.
-type At<'t> = (&'t Keys, &'t [Entry], usize);
-
 impl Tree {
+    fn with_page_size(page_size: usize) -> Tree {
+        Tree {
+            root: Arc::new(Node::empty()),
+            len: 0,
+            height: 0,
+            page_size,
+            pages: None,
+        }
+    }
+
+    fn cx(&self) -> Cx<'_> {
+        Cx {
+            page_size: self.page_size,
+            pages: self.pages.as_deref(),
+        }
+    }
+
     pub(crate) fn len(&self) -> u64 {
         self.len
     }
 
-    pub(crate) fn get(&self, key: &[u8]) -> Option<Entry> {
+    pub(crate) fn get(&self, key: &[u8]) -> Result<Option<Entry>, Error> {
         let mut node = &*self.root;
         loop {
             match node {
-                Node::Leaf { keys, entries } => return keys.search(key).ok().map(|i| entries[i]),
-                Node::Branch { keys, children } => node = &children[keys.rank(key)],
+                Node::Leaf { keys, entries } => {
+                    return Ok(keys.search(key).ok().map(|i| entries[i]));
+                }
+                Node::Branch { keys, children } => match &children[keys.rank(key)] {
+                    Child::Node(child) => node = child,
+                    Child::Page(_) => return self.get_paged(key),
+                },
+            }
+        }
+    }
+
+    /// `get`, through pages.
+    fn get_paged(&self, key: &[u8]) -> Result<Option<Entry>, Error> {
+        let mut steps: Steps = Vec::new();
+        let mut node = Arc::clone(&self.root);
+        while let Node::Branch { keys, .. } = &*node {
+            let i = keys.rank(key);
+            steps.push((node, i));
+            node = self.step(&steps)?;
+        }
+        let (keys, entries) = leaf(&node);
+        Ok(keys.search(key).ok().map(|i| entries[i]))
+    }
+
+    /// The child the last of `steps` takes.
+    fn step(&self, steps: &Steps) -> Result<Arc<Node>, Error> {
+        let (node, i) = steps.last().expect("a step");
+        let Node::Branch { children, .. } = &**node else {
+            unreachable!("steps are through branches");
+        };
+        match &children[*i] {
+            Child::Node(child) => Ok(Arc::clone(child)),
+            Child::Page(at) => {
+                let (lower, upper) = path_bounds(steps);
+                let height = self.height - steps.len() as u8;
+                self.cx().load(*at, height, lower, upper)
             }
         }
     }
@@ -465,128 +737,171 @@ impl Tree {
     }
 
     /// Points `key` at `entry`, returning the entry it replaced.
-    pub(crate) fn insert(&mut self, key: &[u8], entry: Entry) -> Option<Entry> {
-        let (old, split) = insert(&mut self.root, key, entry);
+    pub(crate) fn insert(&mut self, key: &[u8], entry: Entry) -> Result<Option<Entry>, Error> {
+        let cx = Cx {
+            page_size: self.page_size,
+            pages: self.pages.as_deref(),
+        };
+        let (old, split) = insert(&mut self.root, key, entry, cx, self.height, None, None)?;
         if let Some((least, right)) = split {
             let mut keys = Keys::default();
             keys.push(&least);
             let left = mem::replace(&mut self.root, Arc::new(Node::empty()));
             self.root = Arc::new(Node::Branch {
                 keys,
-                children: vec![left, right],
+                children: vec![Child::Node(left), Child::Node(right)],
             });
+            self.height += 1;
         }
         if old.is_none() {
             self.len += 1;
         }
-        old
+        Ok(old)
     }
 
-    pub(crate) fn remove(&mut self, key: &[u8]) -> Option<Entry> {
+    pub(crate) fn remove(&mut self, key: &[u8]) -> Result<Option<Entry>, Error> {
         // No copy of the path to a key that isn't there.
-        self.get(key)?;
-        let old = remove(&mut self.root, key);
-        if let Node::Branch { children, .. } = &*self.root
-            && children.len() == 1
-        {
-            self.root = Arc::clone(&children[0]);
+        if self.get(key)?.is_none() {
+            return Ok(None);
         }
-        self.len -= 1;
-        old
+        let cx = Cx {
+            page_size: self.page_size,
+            pages: self.pages.as_deref(),
+        };
+        let old = remove(&mut self.root, key, cx, self.height, None, None)?;
+        let only = match &*self.root {
+            Node::Branch { children, .. } if children.len() == 1 => {
+                Some(children[0].node(cx, self.height - 1, None, None)?)
+            }
+            _ => None,
+        };
+        if let Some(only) = only {
+            self.root = only;
+            self.height -= 1;
+        }
+        if old.is_some() {
+            self.len -= 1;
+        }
+        Ok(old)
     }
 
-    /// Calls `f` with every key and its entry, in key order.
-    pub(crate) fn for_each(&self, mut f: impl FnMut(&[u8], &Entry)) {
-        fn walk(node: &Node, f: &mut impl FnMut(&[u8], &Entry)) {
+    /// Calls `f` with every key and its entry, in key order, until it
+    /// fails.
+    pub(crate) fn for_each(
+        &self,
+        mut f: impl FnMut(&[u8], &Entry) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        fn walk(
+            node: &Node,
+            cx: Cx<'_>,
+            height: u8,
+            lower: Option<&[u8]>,
+            upper: Option<&[u8]>,
+            f: &mut impl FnMut(&[u8], &Entry) -> Result<(), Error>,
+        ) -> Result<(), Error> {
             match node {
                 Node::Leaf { keys, entries } => {
                     for (i, entry) in entries.iter().enumerate() {
-                        f(keys.get(i), entry);
+                        f(keys.get(i), entry)?;
                     }
                 }
-                Node::Branch { children, .. } => children.iter().for_each(|c| walk(c, f)),
+                Node::Branch { keys, children } => {
+                    for (i, child) in children.iter().enumerate() {
+                        let (lo, hi) = bounds(keys, i, lower, upper);
+                        match child {
+                            Child::Node(child) => walk(child, cx, height - 1, lo, hi, f)?,
+                            Child::Page(at) => {
+                                let child = cx.load(*at, height - 1, lo, hi)?;
+                                walk(&child, cx, height - 1, lo, hi, f)?;
+                            }
+                        }
+                    }
+                }
             }
+            Ok(())
         }
-        walk(&self.root, &mut f);
+        walk(&self.root, self.cx(), self.height, None, None, &mut f)
     }
 
     /// The leaf holding the least key within `lower`, and where that key
     /// is in it.
-    fn first_from(&self, lower: Bound<&[u8]>) -> Option<At<'_>> {
-        let mut path: Vec<(&[Arc<Node>], usize)> = Vec::new();
-        let mut node = &*self.root;
+    fn first_from(&self, lower: Bound<&[u8]>) -> Result<Option<(Arc<Node>, usize)>, Error> {
+        let mut steps: Steps = Vec::new();
+        let mut node = Arc::clone(&self.root);
         loop {
-            match node {
-                Node::Branch { keys, children } => {
-                    let i = match lower {
-                        Bound::Unbounded => 0,
-                        Bound::Included(key) | Bound::Excluded(key) => keys.rank(key),
-                    };
-                    path.push((children, i));
-                    node = &children[i];
-                }
+            let i = match &*node {
+                Node::Branch { keys, .. } => match lower {
+                    Bound::Unbounded => 0,
+                    Bound::Included(key) | Bound::Excluded(key) => keys.rank(key),
+                },
                 Node::Leaf { keys, entries } => {
                     let at = keys.first_within(lower);
                     if at < entries.len() {
-                        return Some((keys, entries, at));
+                        return Ok(Some((node, at)));
                     }
-                    // Every key here is below it: the next leaf's first.
-                    let (children, i) = loop {
-                        let (children, i) = path.pop()?;
-                        if i + 1 < children.len() {
-                            break (children, i + 1);
-                        }
-                    };
-                    node = &children[i];
-                    while let Node::Branch { children, .. } = node {
-                        node = &children[0];
-                    }
-                    let Node::Leaf { keys, entries } = node else {
-                        unreachable!("the descent ends at a leaf");
-                    };
-                    return Some((keys, entries, 0));
+                    break;
                 }
+            };
+            steps.push((node, i));
+            node = self.step(&steps)?;
+        }
+        // Every key here is below it: the next leaf's first.
+        loop {
+            let Some((parent, i)) = steps.pop() else {
+                return Ok(None);
+            };
+            if i + 1 < parent.len() {
+                steps.push((parent, i + 1));
+                break;
             }
         }
+        let mut node = self.step(&steps)?;
+        while matches!(&*node, Node::Branch { .. }) {
+            steps.push((node, 0));
+            node = self.step(&steps)?;
+        }
+        Ok(Some((node, 0)))
     }
 
     /// The leaf holding the greatest key within `upper`, and how many of
     /// its keys are within it.
-    fn last_from(&self, upper: Bound<&[u8]>) -> Option<At<'_>> {
-        let mut path: Vec<(&[Arc<Node>], usize)> = Vec::new();
-        let mut node = &*self.root;
+    fn last_from(&self, upper: Bound<&[u8]>) -> Result<Option<(Arc<Node>, usize)>, Error> {
+        let mut steps: Steps = Vec::new();
+        let mut node = Arc::clone(&self.root);
         loop {
-            match node {
-                Node::Branch { keys, children } => {
-                    let i = match upper {
-                        Bound::Unbounded => children.len() - 1,
-                        Bound::Included(key) | Bound::Excluded(key) => keys.rank(key),
-                    };
-                    path.push((children, i));
-                    node = &children[i];
-                }
-                Node::Leaf { keys, entries } => {
+            let i = match &*node {
+                Node::Branch { keys, children } => match upper {
+                    Bound::Unbounded => children.len() - 1,
+                    Bound::Included(key) | Bound::Excluded(key) => keys.rank(key),
+                },
+                Node::Leaf { keys, .. } => {
                     let within = keys.within(upper);
                     if within > 0 {
-                        return Some((keys, entries, within));
+                        return Ok(Some((node, within)));
                     }
-                    let (children, i) = loop {
-                        let (children, i) = path.pop()?;
-                        if i > 0 {
-                            break (children, i - 1);
-                        }
-                    };
-                    node = &children[i];
-                    while let Node::Branch { children, .. } = node {
-                        node = &children[children.len() - 1];
-                    }
-                    let Node::Leaf { keys, entries } = node else {
-                        unreachable!("the descent ends at a leaf");
-                    };
-                    return Some((keys, entries, entries.len()));
+                    break;
                 }
+            };
+            steps.push((node, i));
+            node = self.step(&steps)?;
+        }
+        loop {
+            let Some((parent, i)) = steps.pop() else {
+                return Ok(None);
+            };
+            if i > 0 {
+                steps.push((parent, i - 1));
+                break;
             }
         }
+        let mut node = self.step(&steps)?;
+        while let Node::Branch { children, .. } = &*node {
+            let last = children.len() - 1;
+            steps.push((node, last));
+            node = self.step(&steps)?;
+        }
+        let len = node.len();
+        Ok(Some((node, len)))
     }
 
     /// The least key within both bounds, and its entry.
@@ -594,24 +909,26 @@ impl Tree {
         &self,
         lower: Bound<&[u8]>,
         upper: Bound<&[u8]>,
-    ) -> Option<(Box<[u8]>, Entry)> {
+    ) -> Result<Found, Error> {
         #[cfg(test)]
         DESCENTS.with(|d| d.set(d.get() + 1));
-        let (keys, entries, at) = self.first_from(lower)?;
-        (at < keys.within(upper)).then(|| (Box::from(keys.get(at)), entries[at]))
+        let Some((node, at)) = self.first_from(lower)? else {
+            return Ok(None);
+        };
+        let (keys, entries) = leaf(&node);
+        Ok((at < keys.within(upper)).then(|| (Box::from(keys.get(at)), entries[at])))
     }
 
     /// The greatest key within both bounds, and its entry.
-    pub(crate) fn last_in(
-        &self,
-        lower: Bound<&[u8]>,
-        upper: Bound<&[u8]>,
-    ) -> Option<(Box<[u8]>, Entry)> {
+    pub(crate) fn last_in(&self, lower: Bound<&[u8]>, upper: Bound<&[u8]>) -> Result<Found, Error> {
         #[cfg(test)]
         DESCENTS.with(|d| d.set(d.get() + 1));
-        let (keys, entries, to) = self.last_from(upper)?;
+        let Some((node, to)) = self.last_from(upper)? else {
+            return Ok(None);
+        };
+        let (keys, entries) = leaf(&node);
         let at = to - 1;
-        (at >= keys.first_within(lower)).then(|| (Box::from(keys.get(at)), entries[at]))
+        Ok((at >= keys.first_within(lower)).then(|| (Box::from(keys.get(at)), entries[at])))
     }
 
     /// Adds to `out`, least first, the keys and entries within both
@@ -621,12 +938,14 @@ impl Tree {
         lower: Bound<&[u8]>,
         upper: Bound<&[u8]>,
         out: &mut Vec<(Box<[u8]>, Entry)>,
-    ) {
-        let Some((keys, entries, from)) = self.first_from(lower) else {
-            return;
+    ) -> Result<(), Error> {
+        let Some((node, from)) = self.first_from(lower)? else {
+            return Ok(());
         };
+        let (keys, entries) = leaf(&node);
         let to = keys.within(upper).max(from);
         out.extend((from..to).map(|i| (Box::from(keys.get(i)), entries[i])));
+        Ok(())
     }
 
     /// Adds to `out`, greatest first, the keys and entries within both
@@ -636,16 +955,18 @@ impl Tree {
         lower: Bound<&[u8]>,
         upper: Bound<&[u8]>,
         out: &mut Vec<(Box<[u8]>, Entry)>,
-    ) {
-        let Some((keys, entries, to)) = self.last_from(upper) else {
-            return;
+    ) -> Result<(), Error> {
+        let Some((node, to)) = self.last_from(upper)? else {
+            return Ok(());
         };
+        let (keys, entries) = leaf(&node);
         let from = keys.first_within(lower).min(to);
         out.extend(
             (from..to)
                 .rev()
                 .map(|i| (Box::from(keys.get(i)), entries[i])),
         );
+        Ok(())
     }
 
     /// Points each entry at an old offset in `moved` at the new one beside
@@ -659,7 +980,7 @@ impl Tree {
         lower: Bound<&[u8]>,
         leaves: usize,
         moved: &[(u64, u64)],
-    ) -> (Option<Box<[u8]>>, u64) {
+    ) -> Result<Repointed, Error> {
         let new_offset = |offset: u64| {
             moved
                 .binary_search_by_key(&offset, |&(old, _)| old)
@@ -670,76 +991,130 @@ impl Tree {
         let mut looked: Option<Box<[u8]>> = None;
         for _ in 0..leaves {
             let at = match &looked {
-                None => self.first_from(lower),
-                Some(key) => self.first_from(Bound::Excluded(key)),
+                None => self.first_from(lower)?,
+                Some(key) => self.first_from(Bound::Excluded(key))?,
             };
-            let Some((keys, entries, _)) = at else {
+            let Some((node, _)) = at else {
                 looked = None;
                 break;
             };
+            let (keys, entries) = leaf(&node);
             if entries.iter().any(|e| new_offset(e.offset).is_some()) {
                 changed.push(Box::<[u8]>::from(keys.get(0)));
             }
             looked = Some(Box::from(keys.last()));
         }
+        let cx = Cx {
+            page_size: self.page_size,
+            pages: self.pages.as_deref(),
+        };
         let mut bytes = 0;
         for key in changed {
-            let mut node = &mut self.root;
-            loop {
-                match Arc::make_mut(node) {
-                    Node::Branch { keys, children } => node = &mut children[keys.rank(&key)],
-                    Node::Leaf { entries, .. } => {
-                        for entry in entries {
-                            if let Some(offset) = new_offset(entry.offset) {
-                                entry.offset = offset;
-                                bytes += entry.record_len();
-                            }
+            leaf_mut(
+                &mut self.root,
+                &key,
+                cx,
+                self.height,
+                None,
+                None,
+                &mut |entries| {
+                    for entry in entries {
+                        if let Some(offset) = new_offset(entry.offset) {
+                            entry.offset = offset;
+                            bytes += entry.record_len();
                         }
-                        break;
+                    }
+                },
+            )?;
+        }
+        Ok((looked, bytes))
+    }
+
+    /// One tree of `trees`, built in memory, which hold keys in ranges
+    /// that don't overlap, in key order: their leaves, under new branches
+    /// as full as a page holds.
+    fn concat(trees: Vec<Tree>) -> Tree {
+        /// Each leaf below `node`, twice: as the node, and as its subtree's
+        /// first leaf.
+        fn leaves(node: &Arc<Node>, out: &mut Vec<(Arc<Node>, Arc<Node>)>) {
+            match &**node {
+                Node::Leaf { entries, .. } if entries.is_empty() => {}
+                Node::Leaf { .. } => out.push((Arc::clone(node), Arc::clone(node))),
+                Node::Branch { children, .. } => {
+                    for child in children {
+                        let Child::Node(child) = child else {
+                            unreachable!("a tree built in memory has no pages");
+                        };
+                        leaves(child, out);
                     }
                 }
             }
         }
-        (looked, bytes)
-    }
-
-    /// One tree of `trees`, which hold keys in ranges that don't overlap,
-    /// in key order: their leaves, under new branches.
-    fn concat(trees: Vec<Tree>) -> Tree {
-        fn leaves(node: &Arc<Node>, out: &mut Vec<Arc<Node>>) {
-            match &**node {
-                Node::Leaf { entries, .. } if entries.is_empty() => {}
-                Node::Leaf { .. } => out.push(Arc::clone(node)),
-                Node::Branch { children, .. } => children.iter().for_each(|c| leaves(c, out)),
-            }
-        }
+        let page_size = trees.first().map_or(PAGE_SIZE, |t| t.page_size);
         let len = trees.iter().map(|t| t.len).sum();
         let mut level = Vec::new();
         for tree in &trees {
             leaves(&tree.root, &mut level);
         }
         drop(trees);
+        let mut height = 0;
         while level.len() > 1 {
-            let groups = level.len().div_ceil(MAX);
-            let (each, more) = (level.len() / groups, level.len() % groups);
-            let mut nodes = level.into_iter();
-            level = (0..groups)
-                .map(|g| {
-                    let children: Vec<Arc<Node>> =
-                        nodes.by_ref().take(each + usize::from(g < more)).collect();
+            let mut groups: Vec<Vec<(Arc<Node>, Arc<Node>)>> = Vec::new();
+            let mut group: Vec<(Arc<Node>, Arc<Node>)> = Vec::new();
+            let mut key_bytes = 0;
+            for (node, first) in level {
+                let key = leaf(&first).0.get(0).len();
+                if group.len() >= 2
+                    && page::branch_size(group.len() + 1, key_bytes + key) > page_size
+                {
+                    groups.push(mem::take(&mut group));
+                    key_bytes = 0;
+                }
+                if !group.is_empty() {
+                    key_bytes += key;
+                }
+                group.push((node, first));
+            }
+            match groups.last_mut() {
+                Some(before) if group.len() < 2 && before.len() > 2 => {
+                    group.insert(0, before.pop().expect("more than 2"));
+                    groups.push(group);
+                }
+                Some(before) if group.len() < 2 => before.append(&mut group),
+                _ => groups.push(group),
+            }
+            level = groups
+                .into_iter()
+                .map(|group| {
+                    let first = Arc::clone(&group[0].1);
                     let mut keys = Keys::default();
-                    for child in &children[1..] {
-                        keys.push(child.first_key());
+                    for (_, first) in &group[1..] {
+                        keys.push(leaf(first).0.get(0));
                     }
-                    Arc::new(Node::Branch { keys, children })
+                    let children = group
+                        .into_iter()
+                        .map(|(node, _)| Child::Node(node))
+                        .collect();
+                    (Arc::new(Node::Branch { keys, children }), first)
                 })
                 .collect();
+            height += 1;
         }
         Tree {
-            root: level.pop().unwrap_or_else(|| Arc::new(Node::empty())),
+            root: level
+                .pop()
+                .map_or_else(|| Arc::new(Node::empty()), |(root, _)| root),
             len,
+            height,
+            page_size,
+            pages: None,
         }
     }
+}
+
+/// A result of a tree built in memory, which never reads a page.
+fn in_memory<T>(result: Result<T, Error>) -> T {
+    result.expect("a tree built in memory reads no pages")
 }
 
 /// The index `open`, `verify` and `repair` build from the log: trees over
@@ -769,17 +1144,17 @@ impl Index {
 
     #[cfg(test)]
     pub(crate) fn get(&self, key: &[u8]) -> Option<Entry> {
-        self.parts[self.part(key)].get(key)
+        in_memory(self.parts[self.part(key)].get(key))
     }
 
     pub(crate) fn insert(&mut self, key: &[u8], entry: Entry) -> Option<Entry> {
         let part = self.part(key);
-        self.parts[part].insert(key, entry)
+        in_memory(self.parts[part].insert(key, entry))
     }
 
     pub(crate) fn remove(&mut self, key: &[u8]) -> Option<Entry> {
         let part = self.part(key);
-        self.parts[part].remove(key)
+        in_memory(self.parts[part].remove(key))
     }
 
     #[cfg(test)]
@@ -790,7 +1165,10 @@ impl Index {
     #[cfg(test)]
     pub(crate) fn for_each(&self, mut f: impl FnMut(&[u8], &Entry)) {
         for part in &self.parts {
-            part.for_each(&mut f);
+            in_memory(part.for_each(|key, entry| {
+                f(key, entry);
+                Ok(())
+            }));
         }
     }
 
@@ -815,10 +1193,11 @@ impl Index {
             .map(|p| Box::from(sample[p * sample.len() / parts]))
             .collect();
         let whole = mem::take(&mut self.parts).pop().expect("one part");
-        self.parts = vec![Tree::default(); parts];
-        whole.for_each(|key, entry| {
+        self.parts = vec![Tree::with_page_size(whole.page_size); parts];
+        in_memory(whole.for_each(|key, entry| {
             self.insert(key, *entry);
-        });
+            Ok(())
+        }));
     }
 
     /// Applies `changes` in order, an insert for `Some` and a remove for
@@ -832,10 +1211,10 @@ impl Index {
         }
         let apply = |tree: &mut Tree, key: &[u8], change: &Option<Entry>| match change {
             Some(entry) => {
-                tree.insert(key, *entry);
+                in_memory(tree.insert(key, *entry));
             }
             None => {
-                tree.remove(key);
+                in_memory(tree.remove(key));
             }
         };
         if threads <= 1 || self.splitters.is_empty() {
@@ -874,33 +1253,210 @@ impl Index {
 mod tests {
     use std::collections::BTreeMap;
     use std::ops::RangeBounds;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     use proptest::prelude::*;
 
+    use super::cache::Cache;
     use super::*;
+    use crate::CorruptionReason;
 
-    fn entry(offset: u64) -> Entry {
+    /// An entry for `key` in a tree whose table id takes `id_len` bytes.
+    fn entry_in(key: &[u8], id_len: u16, offset: u64) -> Entry {
         Entry {
             offset,
             value_len: 1,
-            key_len: 1,
+            key_len: key.len() as u16 + id_len,
         }
     }
 
-    /// Checks the shape every change must keep, and returns the depth.
-    fn check_node(node: &Node, root: bool, lower: Option<&[u8]>, upper: Option<&[u8]>) -> usize {
+    fn entry(key: &[u8], offset: u64) -> Entry {
+        entry_in(key, 0, offset)
+    }
+
+    /// The pages of `tally.index` as one buffer, read through a cache of
+    /// a few pages, so a tree's pages are read again and again.
+    struct Pages {
+        bytes: Mutex<Vec<u8>>,
+        page_size: usize,
+        id_len: u16,
+        cache: Cache<Node>,
+        reads: AtomicU64,
+    }
+
+    impl Pages {
+        fn new(bytes: Vec<u8>, page_size: usize, id_len: u16) -> Arc<Pages> {
+            Arc::new(Pages {
+                bytes: Mutex::new(bytes),
+                page_size,
+                id_len,
+                cache: Cache::new(4 * page_size),
+                reads: AtomicU64::new(0),
+            })
+        }
+
+        /// The same pages, read afresh.
+        fn reload(&self) -> Arc<Pages> {
+            let bytes = self.bytes.lock().unwrap().clone();
+            Pages::new(bytes, self.page_size, self.id_len)
+        }
+
+        fn reads(&self) -> u64 {
+            self.reads.load(Ordering::Relaxed)
+        }
+
+        /// Flips a byte of page `page`.
+        fn damage(&self, page: u32) {
+            self.bytes.lock().unwrap()[page as usize * self.page_size + 20] ^= 1;
+        }
+    }
+
+    impl Load for Pages {
+        fn load(
+            &self,
+            at: PageRef,
+            height: u8,
+            lower: Option<&[u8]>,
+            upper: Option<&[u8]>,
+        ) -> Result<Arc<Node>, Error> {
+            if let Some(node) = self.cache.get(at) {
+                return Ok(node);
+            }
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            let start = at.page as usize * self.page_size;
+            let bytes = self.bytes.lock().unwrap();
+            let page = bytes
+                .get(start..start + self.page_size)
+                .ok_or_else(|| page::damaged(at.page, self.page_size))?;
+            let node = match page::decode(page, at, height, self.id_len, lower, upper)? {
+                page::Node::Leaf { keys, entries } => Node::Leaf { keys, entries },
+                page::Node::Branch { keys, children } => Node::Branch {
+                    keys,
+                    children: children.into_iter().map(Child::Page).collect(),
+                },
+            };
+            let node = Arc::new(node);
+            self.cache.insert(at, Arc::clone(&node), self.page_size);
+            Ok(node)
+        }
+    }
+
+    /// `tree` with every node below its root written to new pages and let
+    /// go of, as a checkpoint will leave it, and those pages.
+    fn evict(tree: &Tree, id_len: u16) -> (Tree, Arc<Pages>) {
+        fn write(
+            tree: &Tree,
+            node: &Node,
+            height: u8,
+            lower: Option<&[u8]>,
+            upper: Option<&[u8]>,
+            id_len: u16,
+            out: &mut Vec<u8>,
+        ) -> PageRef {
+            let on_page = match node {
+                Node::Leaf { keys, entries } => page::Node::Leaf {
+                    keys: keys.clone(),
+                    entries: entries.clone(),
+                },
+                Node::Branch { keys, children } => page::Node::Branch {
+                    keys: keys.clone(),
+                    children: children_of(tree, keys, children, height, lower, upper, id_len, out),
+                },
+            };
+            let at = PageRef {
+                page: (out.len() / tree.page_size) as u32,
+                generation: 1,
+            };
+            out.extend(page::encode(&on_page, at, height, id_len, tree.page_size));
+            at
+        }
+        #[allow(clippy::too_many_arguments)]
+        fn children_of(
+            tree: &Tree,
+            keys: &Keys,
+            children: &[Child],
+            height: u8,
+            lower: Option<&[u8]>,
+            upper: Option<&[u8]>,
+            id_len: u16,
+            out: &mut Vec<u8>,
+        ) -> Vec<PageRef> {
+            children
+                .iter()
+                .enumerate()
+                .map(|(i, child)| {
+                    let (lo, hi) = bounds(keys, i, lower, upper);
+                    let child = child.node(tree.cx(), height - 1, lo, hi).unwrap();
+                    write(tree, &child, height - 1, lo, hi, id_len, out)
+                })
+                .collect()
+        }
+        let mut out = vec![0; page::FIRST_DATA as usize * tree.page_size];
+        let root = match &*tree.root {
+            Node::Leaf { .. } => Arc::clone(&tree.root),
+            Node::Branch { keys, children } => {
+                let refs = children_of(
+                    tree,
+                    keys,
+                    children,
+                    tree.height,
+                    None,
+                    None,
+                    id_len,
+                    &mut out,
+                );
+                Arc::new(Node::Branch {
+                    keys: keys.clone(),
+                    children: refs.into_iter().map(Child::Page).collect(),
+                })
+            }
+        };
+        let pages = Pages::new(out, tree.page_size, id_len);
+        let tree = Tree {
+            root,
+            pages: Some(Arc::clone(&pages) as Arc<dyn Load>),
+            ..tree.clone()
+        };
+        (tree, pages)
+    }
+
+    /// `tree`, reading its pages through `pages` from now on.
+    fn through(tree: &Tree, pages: &Arc<Pages>) -> Tree {
+        Tree {
+            pages: Some(Arc::clone(pages) as Arc<dyn Load>),
+            ..tree.clone()
+        }
+    }
+
+    /// Checks the shape every change must keep below `node`, which is
+    /// `height` above the leaves.
+    fn check_node(
+        tree: &Tree,
+        node: &Node,
+        height: u8,
+        root: bool,
+        lower: Option<&[u8]>,
+        upper: Option<&[u8]>,
+    ) {
         let keys = match node {
             Node::Leaf { keys, entries } => {
+                assert_eq!(height, 0, "a leaf above the leaves");
                 assert_eq!(keys.len(), entries.len());
                 keys
             }
             Node::Branch { keys, children } => {
+                assert!(height > 0, "a branch at the leaves");
                 assert_eq!(keys.len() + 1, children.len());
                 assert!(children.len() >= 2, "a branch of one child");
                 keys
             }
         };
-        assert!(node.len() <= MAX, "{} in a node", node.len());
+        assert!(
+            node.size() <= tree.page_size,
+            "a node of {} bytes",
+            node.size()
+        );
         assert!(root || node.len() >= 1, "an empty node below the root");
         for i in 0..keys.len() {
             assert_eq!(keys.heads[i], head(keys.get(i)));
@@ -911,35 +1467,30 @@ mod tests {
             assert!(upper.is_none_or(|upper| keys.get(i) < upper));
         }
         let Node::Branch { keys, children } = node else {
-            return 1;
+            return;
         };
-        let depths: Vec<usize> = children
-            .iter()
-            .enumerate()
-            .map(|(i, child)| {
-                let lower = if i == 0 { lower } else { Some(keys.get(i - 1)) };
-                let upper = if i == keys.len() {
-                    upper
-                } else {
-                    Some(keys.get(i))
-                };
-                check_node(child, false, lower, upper)
-            })
-            .collect();
-        assert!(
-            depths.iter().all(|&d| d == depths[0]),
-            "leaves at depths {depths:?}"
-        );
-        depths[0] + 1
+        for (i, child) in children.iter().enumerate() {
+            let (lo, hi) = bounds(keys, i, lower, upper);
+            let child = child.node(tree.cx(), height - 1, lo, hi).unwrap();
+            check_node(tree, &child, height - 1, false, lo, hi);
+        }
+    }
+
+    fn all(tree: &Tree) -> Vec<(Vec<u8>, Entry)> {
+        let mut all = Vec::new();
+        tree.for_each(|k, e| {
+            all.push((k.to_vec(), *e));
+            Ok(())
+        })
+        .unwrap();
+        all
     }
 
     fn check(tree: &Tree, model: &BTreeMap<Vec<u8>, Entry>) {
-        check_node(&tree.root, true, None, None);
+        check_node(tree, &tree.root, tree.height, true, None, None);
         assert_eq!(tree.len(), model.len() as u64);
-        let mut all = Vec::new();
-        tree.for_each(|k, e| all.push((k.to_vec(), *e)));
         let expected: Vec<(Vec<u8>, Entry)> = model.iter().map(|(k, e)| (k.clone(), *e)).collect();
-        assert_eq!(all, expected);
+        assert_eq!(all(tree), expected);
     }
 
     /// Keys from a small alphabet and of a few lengths, so they share
@@ -979,6 +1530,10 @@ mod tests {
         /// A walk of the keys within two bounds, from the front or back as
         /// each `bool` says, then from the front.
         Range(Option<(Vec<u8>, bool)>, Option<(Vec<u8>, bool)>, Vec<bool>),
+        /// Every node below the root written to pages and let go of.
+        Evict,
+        /// The pages read afresh.
+        Reload,
     }
 
     fn change() -> impl Strategy<Value = Change> {
@@ -986,19 +1541,21 @@ mod tests {
         prop_oneof![
             8 => (key(), any::<u64>()).prop_map(|(k, o)| Change::Insert(k, o)),
             6 => key().prop_map(Change::Remove),
-            2 => (0..600u16, 1..400u16, any::<bool>(), any::<bool>())
+            2 => (0..2000u16, 1..1000u16, any::<bool>(), any::<bool>())
                 .prop_map(|(from, n, up, remove)| Change::Run { from, n, up, remove }),
             1 => Just(Change::Snapshot),
             2 => (bound(), bound(), prop::collection::vec(any::<bool>(), 0..60))
                 .prop_map(|(lower, upper, sides)| Change::Range(lower, upper, sides)),
+            1 => Just(Change::Evict),
+            1 => Just(Change::Reload),
         ]
     }
 
-    fn bound(b: &Option<(Vec<u8>, bool)>) -> Bound<Vec<u8>> {
+    fn bound(b: &Option<(Vec<u8>, bool)>, widen: &impl Fn(&[u8]) -> Vec<u8>) -> Bound<Vec<u8>> {
         match b {
             None => Bound::Unbounded,
-            Some((k, true)) => Bound::Included(k.clone()),
-            Some((k, false)) => Bound::Excluded(k.clone()),
+            Some((k, true)) => Bound::Included(widen(k)),
+            Some((k, false)) => Bound::Excluded(widen(k)),
         }
     }
 
@@ -1019,9 +1576,11 @@ mod tests {
         for from_front in sides.iter().copied().chain(std::iter::repeat(true)) {
             buffer.clear();
             if from_front {
-                tree.fill_front(as_ref(&lower), as_ref(&upper), &mut buffer);
+                tree.fill_front(as_ref(&lower), as_ref(&upper), &mut buffer)
+                    .unwrap();
             } else {
-                tree.fill_back(as_ref(&lower), as_ref(&upper), &mut buffer);
+                tree.fill_back(as_ref(&lower), as_ref(&upper), &mut buffer)
+                    .unwrap();
             }
             let Some((last, _)) = buffer.last() else {
                 break;
@@ -1041,52 +1600,135 @@ mod tests {
         front
     }
 
-    proptest! {
-        #[test]
-        fn a_tree_matches_a_map_after_every_change_and_its_old_versions_never_change(
-            changes in prop::collection::vec(change(), 1..600),
-        ) {
-            let mut tree = Tree::default();
-            let mut model = BTreeMap::new();
-            let mut versions: Vec<(Tree, BTreeMap<Vec<u8>, Entry>)> = Vec::new();
-            for change in &changes {
-                match change {
-                    Change::Insert(k, o) => {
-                        prop_assert_eq!(tree.insert(k, entry(*o)), model.insert(k.clone(), entry(*o)));
-                    }
-                    Change::Remove(k) => prop_assert_eq!(tree.remove(k), model.remove(k)),
-                    Change::Run { from, n, up, remove } => {
-                        for j in 0..*n {
-                            let i = if *up { from.wrapping_add(j) } else { from.wrapping_sub(j) };
-                            let k = i.to_be_bytes().to_vec();
-                            if *remove {
-                                prop_assert_eq!(tree.remove(&k), model.remove(&k));
-                            } else {
-                                let e = entry(i.into());
-                                prop_assert_eq!(tree.insert(&k, e), model.insert(k, e));
-                            }
-                        }
-                    }
-                    Change::Snapshot => versions.push((tree.clone(), model.clone())),
-                    Change::Range(lower, upper, sides) => {
-                        let (lower, upper) = (bound(lower), bound(upper));
-                        let expected: Vec<Vec<u8>> = model
-                            .keys()
-                            .filter(|k| (as_ref(&lower), as_ref(&upper)).contains(k.as_slice()))
-                            .cloned()
-                            .collect();
-                        let first = tree.first_in(as_ref(&lower), as_ref(&upper));
-                        let last = tree.last_in(as_ref(&lower), as_ref(&upper));
-                        prop_assert_eq!(first.map(|(k, e)| (k.to_vec(), e)), expected.first().map(|k| (k.clone(), model[k])));
-                        prop_assert_eq!(last.map(|(k, e)| (k.to_vec(), e)), expected.last().map(|k| (k.clone(), model[k])));
-                        prop_assert_eq!(walk(&tree, lower, upper, sides), expected);
+    /// Applies `changes` to a tree of `page_size`-byte pages, each key
+    /// through `widen`, and after each checks it against a map and the
+    /// tree before pages, `reference`, and its shape; then checks every
+    /// older version still reads as it did.
+    fn differential(
+        changes: &[Change],
+        page_size: usize,
+        id_len: u16,
+        widen: impl Fn(&[u8]) -> Vec<u8>,
+    ) {
+        let mut tree = Tree::with_page_size(page_size);
+        let mut pages: Option<Arc<Pages>> = None;
+        let mut reference = reference::Tree::default();
+        let mut model = BTreeMap::new();
+        let mut versions: Vec<(Tree, BTreeMap<Vec<u8>, Entry>)> = Vec::new();
+        let set = |tree: &mut Tree,
+                   reference: &mut reference::Tree,
+                   model: &mut BTreeMap<Vec<u8>, Entry>,
+                   k: Vec<u8>,
+                   o: Option<u64>| {
+            match o {
+                Some(o) => {
+                    let e = entry_in(&k, id_len, o);
+                    let expected = model.insert(k.clone(), e);
+                    assert_eq!(reference.insert(&k, e), expected);
+                    assert_eq!(tree.insert(&k, e).unwrap(), expected);
+                }
+                None => {
+                    let expected = model.remove(&k);
+                    assert_eq!(reference.remove(&k), expected);
+                    assert_eq!(tree.remove(&k).unwrap(), expected);
+                }
+            }
+            assert_eq!(tree.get(&k).unwrap(), model.get(&k).copied());
+        };
+        for change in changes {
+            match change {
+                Change::Insert(k, o) => {
+                    set(&mut tree, &mut reference, &mut model, widen(k), Some(*o))
+                }
+                Change::Remove(k) => set(&mut tree, &mut reference, &mut model, widen(k), None),
+                Change::Run {
+                    from,
+                    n,
+                    up,
+                    remove,
+                } => {
+                    for j in 0..*n {
+                        let i = if *up {
+                            from.wrapping_add(j)
+                        } else {
+                            from.wrapping_sub(j)
+                        };
+                        let k = widen(&i.to_be_bytes());
+                        let o = (!*remove).then_some(u64::from(i));
+                        set(&mut tree, &mut reference, &mut model, k, o);
                     }
                 }
-                check(&tree, &model);
+                Change::Snapshot => versions.push((tree.clone(), model.clone())),
+                Change::Range(lower, upper, sides) => {
+                    let (lower, upper) = (bound(lower, &widen), bound(upper, &widen));
+                    let (l, u) = (as_ref(&lower), as_ref(&upper));
+                    let expected: Vec<Vec<u8>> = model
+                        .keys()
+                        .filter(|k| (l, u).contains(k.as_slice()))
+                        .cloned()
+                        .collect();
+                    let first = tree.first_in(l, u).unwrap();
+                    let last = tree.last_in(l, u).unwrap();
+                    assert_eq!(first, reference.first_in(l, u));
+                    assert_eq!(last, reference.last_in(l, u));
+                    assert_eq!(
+                        first.map(|(k, e)| (k.to_vec(), e)),
+                        expected.first().map(|k| (k.clone(), model[k]))
+                    );
+                    assert_eq!(
+                        last.map(|(k, e)| (k.to_vec(), e)),
+                        expected.last().map(|k| (k.clone(), model[k]))
+                    );
+                    assert_eq!(walk(&tree, lower, upper, sides), expected);
+                }
+                Change::Evict => {
+                    let (evicted, on) = evict(&tree, id_len);
+                    tree = evicted;
+                    pages = Some(on);
+                }
+                Change::Reload => {
+                    if let Some(on) = &pages {
+                        let again = on.reload();
+                        tree = through(&tree, &again);
+                        pages = Some(again);
+                    }
+                }
             }
-            for (tree, model) in &versions {
-                check(tree, model);
-            }
+            check(&tree, &model);
+        }
+        let mut theirs = Vec::new();
+        reference.for_each(|k, e| theirs.push((k.to_vec(), *e)));
+        assert_eq!(all(&tree), theirs);
+        for (tree, model) in &versions {
+            check(tree, model);
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn a_tree_on_pages_matches_a_map_and_the_tree_before_pages(
+            changes in prop::collection::vec(change(), 1..400),
+            large in any::<bool>(),
+        ) {
+            let page_size = if large { 256 } else { 128 };
+            differential(&changes, page_size, 0, <[u8]>::to_vec);
+        }
+
+        #[test]
+        fn a_tree_of_4_kib_pages_holds_keys_of_1006_and_1029_bytes(
+            changes in prop::collection::vec(change(), 1..60),
+            longest in any::<bool>(),
+        ) {
+            // The longest key a named table stores, 1,024 bytes and a
+            // 5-byte table id, and the longest of which a leaf holds 4.
+            let (len, id_len) = if longest { (1024, 5) } else { (1006, 0) };
+            let widen = |k: &[u8]| {
+                let mut wide = vec![k.len() as u8];
+                wide.extend_from_slice(k);
+                wide.resize(len, 0xab);
+                wide
+            };
+            differential(&changes, 4096, id_len, widen);
         }
 
         #[test]
@@ -1100,10 +1742,10 @@ mod tests {
             let mut model = BTreeMap::new();
             let mut index = Index::new();
             for (k, o) in &base {
-                prop_assert_eq!(index.insert(k, entry(*o)), model.insert(k.clone(), entry(*o)));
+                prop_assert_eq!(index.insert(k, entry(k, *o)), model.insert(k.clone(), entry(k, *o)));
             }
             let changes: Vec<(&[u8], Option<Entry>)> =
-                changes.iter().map(|(k, o)| (k.as_slice(), o.map(entry))).collect();
+                changes.iter().map(|(k, o)| (k.as_slice(), o.map(|o| entry(k, o)))).collect();
             for (n, window) in changes.chunks(window).enumerate() {
                 index.apply_in_order(if vary { 1 + n % threads } else { threads }, window);
                 for (k, change) in window {
@@ -1128,12 +1770,16 @@ mod tests {
             lower in prop::option::of((key(), any::<bool>())),
             upper in prop::option::of((key(), any::<bool>())),
             sides in prop::collection::vec(any::<bool>(), 0..900),
+            paged in any::<bool>(),
         ) {
             let mut tree = Tree::default();
             for (i, k) in keys.iter().enumerate() {
-                tree.insert(k, entry(i as u64));
+                tree.insert(k, entry(k, i as u64)).unwrap();
             }
-            let (mut lower, mut upper) = (bound(&lower), bound(&upper));
+            if paged {
+                tree = evict(&tree, 0).0;
+            }
+            let (mut lower, mut upper) = (bound(&lower, &<[u8]>::to_vec), bound(&upper, &<[u8]>::to_vec));
             let expected: Vec<Vec<u8>> = keys
                 .iter()
                 .filter(|k| (as_ref(&lower), as_ref(&upper)).contains(k.as_slice()))
@@ -1144,9 +1790,9 @@ mod tests {
             for &from_front in sides.iter().chain(std::iter::repeat_n(&true, 900)) {
                 buffer.clear();
                 if from_front {
-                    tree.fill_front(as_ref(&lower), as_ref(&upper), &mut buffer);
+                    tree.fill_front(as_ref(&lower), as_ref(&upper), &mut buffer).unwrap();
                 } else {
-                    tree.fill_back(as_ref(&lower), as_ref(&upper), &mut buffer);
+                    tree.fill_back(as_ref(&lower), as_ref(&upper), &mut buffer).unwrap();
                 }
                 let Some((k, _)) = buffer.first() else { break };
                 let k = k.to_vec();
@@ -1164,21 +1810,34 @@ mod tests {
         }
     }
 
-    fn leaves(node: &Node) -> usize {
-        match node {
-            Node::Leaf { .. } => 1,
-            Node::Branch { children, .. } => children.iter().map(|c| leaves(c)).sum(),
+    fn leaves(tree: &Tree) -> usize {
+        fn count(node: &Node) -> usize {
+            match node {
+                Node::Leaf { .. } => 1,
+                Node::Branch { children, .. } => children
+                    .iter()
+                    .map(|c| match c {
+                        Child::Node(c) => count(c),
+                        Child::Page(_) => panic!("a tree in memory"),
+                    })
+                    .sum(),
+            }
         }
+        count(&tree.root)
     }
 
-    /// A full branch that takes a child at its end, as every load in key
-    /// order past `MAX` to a power does.
+    fn key4(i: u32) -> [u8; 4] {
+        i.to_be_bytes()
+    }
+
+    /// `n` keys of 4 bytes, set in key order.
     fn loaded(n: usize) -> (Tree, BTreeMap<Vec<u8>, Entry>) {
         let mut tree = Tree::default();
         let mut model = BTreeMap::new();
         for i in 0..n as u32 {
-            tree.insert(&i.to_be_bytes(), entry(i.into()));
-            model.insert(i.to_be_bytes().to_vec(), entry(i.into()));
+            let k = key4(i);
+            tree.insert(&k, entry(&k, i.into())).unwrap();
+            model.insert(k.to_vec(), entry(&k, i.into()));
         }
         (tree, model)
     }
@@ -1191,7 +1850,8 @@ mod tests {
                 tree.first_in(Bound::Unbounded, Bound::Unbounded)
             } else {
                 tree.last_in(Bound::Unbounded, Bound::Unbounded)
-            };
+            }
+            .unwrap();
             let expected = if front {
                 model.pop_first()
             } else {
@@ -1201,36 +1861,49 @@ mod tests {
             let Some((key, entry)) = found else {
                 break;
             };
-            assert_eq!(tree.remove(&key), Some(entry));
+            assert_eq!(tree.remove(&key).unwrap(), Some(entry));
             check(&tree, &model);
         }
         assert_eq!(tree.len(), 0);
     }
 
+    /// Branches of 4-byte keys at the test page size hold this many.
+    fn fanout() -> usize {
+        (2..)
+            .take_while(|&n| page::branch_size(n, (n - 1) * 4) <= PAGE_SIZE)
+            .last()
+            .unwrap()
+    }
+
     #[test]
     fn popping_every_key_from_either_end_keeps_the_shape() {
+        let (leaf, branch) = (leaf_holds(4), fanout());
+        assert_eq!((leaf, branch), (6, 8));
         let sizes = [
             0,
             1,
             2,
-            MIN - 1,
-            MIN,
-            MAX,
-            MAX + 1,
-            MAX * MAX,
-            MAX * MAX + 1,
+            leaf,
+            leaf + 1,
+            leaf * branch,
+            leaf * branch + 1,
+            leaf * branch * branch + 1,
         ];
-        for n in sizes.into_iter().chain([MAX * MAX * MAX + 1]) {
+        for n in sizes {
             for front in [true, false] {
-                let (tree, model) = loaded(n);
-                pop_all(tree, model, front);
+                for paged in [false, true] {
+                    let (tree, model) = loaded(n);
+                    let tree = if paged { evict(&tree, 0).0 } else { tree };
+                    pop_all(tree, model, front);
+                }
                 let mut tree = Tree::default();
                 let mut model = BTreeMap::new();
                 let mut i: u32 = 1;
                 for _ in 0..n {
                     i = i.wrapping_mul(2_654_435_761).wrapping_add(1);
-                    tree.insert(&i.to_be_bytes(), entry(i.into()));
-                    model.insert(i.to_be_bytes().to_vec(), entry(i.into()));
+                    let k = key4(i);
+                    tree.insert(&k, entry(&k, i.into())).unwrap();
+                    model.insert(k.to_vec(), entry(&k, i.into()));
                 }
                 check(&tree, &model);
                 pop_all(tree, model, front);
@@ -1239,59 +1912,101 @@ mod tests {
     }
 
     #[test]
-    fn a_load_in_key_order_past_a_full_branch_leaves_no_branch_of_one_child() {
-        for n in [MAX * MAX + 1, MAX * MAX * MAX + 1] {
-            let (tree, model) = loaded(n);
-            check(&tree, &model);
-        }
-    }
-
-    #[test]
-    fn the_last_key_of_a_load_in_key_order_past_a_full_branch_can_be_removed() {
-        for n in [MAX * MAX + 1, MAX * MAX * MAX + 1] {
+    fn a_load_in_key_order_past_a_full_branch_keeps_the_shape_and_its_last_key_can_go() {
+        let (leaf, branch) = (leaf_holds(4), fanout());
+        for n in [leaf * branch + 1, leaf * branch * branch + 1] {
             let (mut tree, mut model) = loaded(n);
-            let last = (n as u32 - 1).to_be_bytes();
-            assert_eq!(tree.remove(&last), model.remove(last.as_slice()));
+            check(&tree, &model);
+            let last = key4(n as u32 - 1);
+            assert_eq!(tree.remove(&last).unwrap(), model.remove(last.as_slice()));
             check(&tree, &model);
         }
     }
 
     #[test]
     fn a_load_in_key_order_leaves_full_leaves() {
-        let mut tree = Tree::default();
-        for i in 0..10_000u32 {
-            tree.insert(&i.to_be_bytes(), entry(i.into()));
-        }
-        assert_eq!(leaves(&tree.root), 10_000usize.div_ceil(MAX));
+        let (tree, _) = loaded(10_000);
+        assert_eq!(leaves(&tree), 10_000usize.div_ceil(6));
     }
 
     #[test]
     fn a_change_copies_only_the_path_to_it() {
-        let mut tree = Tree::default();
-        for i in 0..10_000u32 {
-            tree.insert(&i.to_be_bytes(), entry(i.into()));
-        }
+        let (mut tree, _) = loaded(10_000);
         let old = tree.clone();
-        tree.insert(&5u32.to_be_bytes(), entry(1));
+        tree.insert(&key4(5), entry(&key4(5), 1)).unwrap();
         let (Node::Branch { children: a, .. }, Node::Branch { children: b, .. }) =
             (&*old.root, &*tree.root)
         else {
             panic!("10,000 keys take more than a leaf");
         };
-        let shared = a.iter().zip(b).filter(|(a, b)| Arc::ptr_eq(a, b)).count();
+        let shared = a
+            .iter()
+            .zip(b)
+            .filter(|(a, b)| match (a, b) {
+                (Child::Node(a), Child::Node(b)) => Arc::ptr_eq(a, b),
+                _ => false,
+            })
+            .count();
         assert_eq!(shared, a.len() - 1);
-        assert_eq!(old.get(&5u32.to_be_bytes()), Some(entry(5)));
-        assert_eq!(tree.get(&5u32.to_be_bytes()), Some(entry(1)));
+        assert_eq!(old.get(&key4(5)).unwrap(), Some(entry(&key4(5), 5)));
+        assert_eq!(tree.get(&key4(5)).unwrap(), Some(entry(&key4(5), 1)));
+    }
+
+    #[test]
+    fn a_get_on_pages_reads_one_page_a_level_and_a_change_reads_no_more() {
+        let (tree, _) = loaded(10_000);
+        let (mut tree, pages) = evict(&tree, 0);
+        assert_eq!(tree.height, 4);
+        let k = key4(5_000);
+        assert_eq!(tree.get(&k).unwrap(), Some(entry(&k, 5_000)));
+        assert_eq!(pages.reads(), 4);
+        tree.insert(&k, entry(&k, 1)).unwrap();
+        assert_eq!(pages.reads(), 4);
+        assert_eq!(tree.get(&k).unwrap(), Some(entry(&k, 1)));
+        assert_eq!(pages.reads(), 4);
+    }
+
+    #[test]
+    fn a_damaged_page_is_an_error_and_a_removal_that_meets_one_changes_nothing() {
+        let (tree, model) = loaded(100);
+        let (tree, pages) = evict(&tree, 0);
+        // Pages are written children first: the first two are the
+        // tree's first two leaves, of keys 0 to 5 and 6 to 11.
+        pages.damage(page::FIRST_DATA + 1);
+        let damaged = Err(Error::Corruption {
+            offset: 3 * 128,
+            reason: CorruptionReason::IndexPage,
+        });
+        let wrong = |result: Result<Option<Entry>, Error>| format!("{result:?}");
+        assert_eq!(wrong(tree.get(&key4(6))), format!("{damaged:?}"));
+        assert_eq!(tree.get(&key4(0)).unwrap(), Some(entry(&key4(0), 0)));
+        let mut changed = tree.clone();
+        assert_eq!(wrong(changed.remove(&key4(0))), format!("{damaged:?}"));
+        assert_eq!(changed.get(&key4(0)).unwrap(), Some(entry(&key4(0), 0)));
+        assert_eq!(changed.len(), 100);
+        let mut all = Vec::new();
+        let walked = changed.for_each(|k, _| {
+            all.push(k.to_vec());
+            Ok(())
+        });
+        assert_eq!(
+            format!("{walked:?}"),
+            format!("{:?}", damaged.map(|_: Option<Entry>| ()))
+        );
+        assert_eq!(all.len(), 6);
+        assert_eq!(model.len(), 100);
     }
 
     #[test]
     fn repoint_moves_entries_still_at_old_offsets_a_run_of_leaves_at_a_time() {
         let mut tree = Tree::default();
         for i in 0..1_000u64 {
-            tree.insert(&i.to_be_bytes(), entry(i * 10));
+            tree.insert(&i.to_be_bytes(), entry(&i.to_be_bytes(), i * 10))
+                .unwrap();
         }
         // A write moved key 4 before the repoint.
-        tree.insert(&4u64.to_be_bytes(), entry(77_777));
+        tree.insert(&4u64.to_be_bytes(), entry(&[0; 8], 77_777))
+            .unwrap();
         let moved: Vec<(u64, u64)> = (0..1_000u64)
             .step_by(2)
             .map(|i| (i * 10, 100_000 + i * 10))
@@ -1305,7 +2020,7 @@ mod tests {
                 None => Bound::Unbounded,
                 Some(key) => Bound::Excluded(&**key),
             };
-            let (next, moved_bytes) = tree.repoint(lower, 3, &moved);
+            let (next, moved_bytes) = tree.repoint(lower, 3, &moved).unwrap();
             bytes += moved_bytes;
             runs += 1;
             resume = next;
@@ -1313,9 +2028,9 @@ mod tests {
                 break;
             }
         }
-        let leaves = leaves(&tree.root);
+        let leaves = leaves(&tree);
         assert_eq!(runs, leaves / 3 + 1);
-        assert_eq!(bytes, 499 * entry(0).record_len());
+        assert_eq!(bytes, 499 * entry(&[0; 8], 0).record_len());
         for i in 0..1_000u64 {
             let was = if i == 4 { 77_777 } else { i * 10 };
             let now = if i % 2 == 0 && i != 4 {
@@ -1323,8 +2038,9 @@ mod tests {
             } else {
                 was
             };
-            assert_eq!(tree.get(&i.to_be_bytes()).unwrap().offset, now, "key {i}");
-            assert_eq!(before.get(&i.to_be_bytes()).unwrap().offset, was, "key {i}");
+            let k = i.to_be_bytes();
+            assert_eq!(tree.get(&k).unwrap().unwrap().offset, now, "key {i}");
+            assert_eq!(before.get(&k).unwrap().unwrap().offset, was, "key {i}");
         }
     }
 
@@ -1335,18 +2051,18 @@ mod tests {
             .collect();
         let mut changes: Vec<(&[u8], Option<Entry>)> = Vec::new();
         for (i, key) in keys.iter().enumerate() {
-            changes.push((key, Some(entry(i as u64))));
+            changes.push((key, Some(entry(key, i as u64))));
         }
         for (i, key) in keys.iter().enumerate().step_by(2) {
             changes.push((key, None));
             if i % 4 == 0 {
-                changes.push((key, Some(entry(10_000 + i as u64))));
+                changes.push((key, Some(entry(key, 10_000 + i as u64))));
             }
         }
         changes.push((b"older", None));
         let mut expected = BTreeMap::new();
-        expected.insert(b"older".to_vec(), entry(3));
-        expected.insert(b"kept".to_vec(), entry(4));
+        expected.insert(b"older".to_vec(), entry(b"older", 3));
+        expected.insert(b"kept".to_vec(), entry(b"kept", 4));
         for (key, change) in &changes {
             match change {
                 Some(e) => expected.insert(key.to_vec(), *e),
@@ -1355,8 +2071,8 @@ mod tests {
         }
         for threads in [1, 3, 8] {
             let mut index = Index::new();
-            index.insert(b"older", entry(3));
-            index.insert(b"kept", entry(4));
+            index.insert(b"older", entry(b"older", 3));
+            index.insert(b"kept", entry(b"kept", 4));
             for window in changes.chunks(4_000) {
                 index.apply_in_order(threads, window);
             }
@@ -1367,15 +2083,51 @@ mod tests {
             };
             assert_eq!(index.parts.len(), parts, "{threads} threads");
             assert_eq!(index.len(), 3_751, "{threads} threads");
-            assert_eq!(index.get(b"kept"), Some(entry(4)));
+            assert_eq!(index.get(b"kept"), Some(entry(b"kept", 4)));
             check(&index.finish(), &expected);
         }
+    }
+
+    /// Store tests run on 128-byte pages with keys of up to 1 KiB: nodes
+    /// too big for a page are kept whole, and every change still works.
+    #[test]
+    fn keys_too_long_for_a_page_still_go_in_and_out() {
+        let mut tree = Tree::default();
+        let mut model = BTreeMap::new();
+        let key = |i: u32| {
+            let mut k = i.wrapping_mul(2_654_435_761).to_be_bytes().to_vec();
+            k.resize(
+                if i.is_multiple_of(3) {
+                    300
+                } else {
+                    1 + i as usize % 7
+                },
+                b'k',
+            );
+            k
+        };
+        for i in 0..200 {
+            let k = key(i);
+            assert_eq!(
+                tree.insert(&k, entry(&k, i.into())).unwrap(),
+                model.insert(k.clone(), entry(&k, i.into()))
+            );
+        }
+        for i in (0..200).step_by(7).chain(0..200) {
+            let k = key(i);
+            assert_eq!(tree.remove(&k).unwrap(), model.remove(&k));
+            assert_eq!(tree.len(), model.len() as u64);
+            let expected: Vec<(Vec<u8>, Entry)> =
+                model.iter().map(|(k, e)| (k.clone(), *e)).collect();
+            assert_eq!(all(&tree), expected);
+        }
+        assert_eq!(tree.height, 0);
     }
 
     #[test]
     fn concat_of_nothing_is_an_empty_tree() {
         let tree = Tree::concat(vec![Tree::default(), Tree::default()]);
-        assert_eq!(tree.get(b"a"), None);
+        assert_eq!(tree.get(b"a").unwrap(), None);
         check(&tree, &BTreeMap::new());
     }
 

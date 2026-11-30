@@ -376,9 +376,19 @@ impl Store {
 /// The source of every store's `id`.
 static STORES: AtomicU64 = AtomicU64::new(0);
 
-/// The index in `segments` of the segment starting at or before `offset`.
-fn segment_of<L>(segments: &[Arc<Segment<L>>], offset: u64) -> usize {
-    segments.partition_point(|s| s.base <= offset) - 1
+/// The index in `segments` of the segment holding the record an index
+/// entry points at, or `IndexMismatch` corruption at it if none does. The
+/// index may be newer than `segments`, so the last segment holds whatever
+/// is past its base.
+fn segment_of<L>(segments: &[Arc<Segment<L>>], entry: &Entry) -> Result<usize, Error> {
+    let after = segments.partition_point(|s| s.base <= entry.offset);
+    match after.checked_sub(1) {
+        Some(i) if after == segments.len() || segments[i].holds(entry.offset) => Ok(i),
+        _ => Err(Error::Corruption {
+            offset: entry.offset,
+            reason: CorruptionReason::IndexMismatch,
+        }),
+    }
 }
 
 /// The segment in `segments` holding the byte at `offset`, if one does.
@@ -905,7 +915,7 @@ impl<F: Fs> Inner<F> {
             }
         }
         let compacting = store.compacting();
-        store.count_dead(&store.writer());
+        store.count_dead(&store.writer())?;
         if let Err(err) = store.compact_if_due(&compacting)
             && store.writable().is_err()
         {
@@ -941,17 +951,19 @@ impl<F: Fs> Inner<F> {
     }
 
     /// Sets each segment's dead bytes from the index: what no entry covers.
-    fn count_dead(&self, writing: &Writing) {
+    fn count_dead(&self, writing: &Writing) -> Result<(), Error> {
         let recount = self.recount(writing);
         let segments = self.segments();
         let mut live = vec![0u64; segments.len()];
         let tables = self.tables().clone();
         tables.for_each(|_, _, entry| {
-            live[segment_of(&segments, entry.offset)] += entry.record_len();
-        });
+            live[segment_of(&segments, entry)?] += entry.record_len();
+            Ok(())
+        })?;
         for (segment, live) in segments.iter().zip(live) {
             segment.set_dead(segment.len() - live, recount);
         }
+        Ok(())
     }
 
     /// The number of a new recount of dead bytes.
@@ -1010,7 +1022,7 @@ impl<F: Fs> Inner<F> {
     }
 
     /// Where `key`'s latest Set record in `table` is, if it is live.
-    pub(crate) fn entry(&self, table: u32, key: &[u8]) -> Option<Entry> {
+    pub(crate) fn entry(&self, table: u32, key: &[u8]) -> Result<Option<Entry>, Error> {
         self.tables().entry(table, key)
     }
 
@@ -1048,7 +1060,7 @@ impl<F: Fs> Inner<F> {
     }
 
     pub(crate) fn get_in(&self, table: u32, key: &Key) -> Result<Option<Value>, Error> {
-        let Some(entry) = self.entry(table, key.as_bytes()) else {
+        let Some(entry) = self.entry(table, key.as_bytes())? else {
             return Ok(None);
         };
         let Some((entry, segment)) = self.locate(table, key.as_bytes(), entry)? else {
@@ -1082,12 +1094,15 @@ impl<F: Fs> Inner<F> {
             if let Some(segment) = self.holder(entry.offset) {
                 return Ok(Some((entry, segment)));
             }
-            let Some(moved) = self.entry(table, key) else {
+            let Some(moved) = self.entry(table, key)? else {
                 return Ok(None);
             };
             if moved == entry {
                 self.writable()?;
-                panic!("an index entry points outside the log");
+                return Err(Error::Corruption {
+                    offset: entry.offset,
+                    reason: CorruptionReason::IndexMismatch,
+                });
             }
             entry = moved;
         }
@@ -1128,7 +1143,7 @@ impl<F: Fs> Inner<F> {
         }
         let segments = self.segments();
         let scanned = scanned.finish(|table, key, entry| {
-            let segment = &segments[segment_of(&segments, entry.offset)];
+            let segment = &segments[segment_of(&segments, entry)?];
             read_set(&**segment, entry, table, key).map(|(_, value)| value)
         })?;
         let tables = self.tables().clone();
@@ -1136,9 +1151,15 @@ impl<F: Fs> Inner<F> {
             return Err(mismatch(segments.last().expect("a segment").end()));
         }
         let mut ours = Vec::new();
-        tables.for_each(|_, _, entry| ours.push(*entry));
+        tables.for_each(|_, _, entry| {
+            ours.push(*entry);
+            Ok(())
+        })?;
         let mut theirs = Vec::new();
-        scanned.for_each(|_, _, entry| theirs.push(*entry));
+        scanned.for_each(|_, _, entry| {
+            theirs.push(*entry);
+            Ok(())
+        })?;
         drop(scanned);
         ours.sort_unstable_by_key(|e| e.offset);
         theirs.sort_unstable_by_key(|e| e.offset);
@@ -1151,10 +1172,21 @@ impl<F: Fs> Inner<F> {
                     .min()
                     .expect("one side has an entry")
             });
-        match first_difference {
-            Some(offset) => Err(mismatch(offset)),
-            None => self.verify_parity(),
+        if let Some(offset) = first_difference {
+            return Err(mismatch(offset));
         }
+        let mut live = vec![0u64; segments.len()];
+        for entry in &ours {
+            live[segment_of(&segments, entry)?] += entry.record_len();
+        }
+        if let Some((segment, _)) = segments
+            .iter()
+            .zip(live)
+            .find(|(segment, live)| segment.dead() != segment.len() - live)
+        {
+            return Err(mismatch(segment.base));
+        }
+        self.verify_parity()
     }
 }
 

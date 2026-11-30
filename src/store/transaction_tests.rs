@@ -399,11 +399,11 @@ fn a_compactions_repoint_is_not_a_commit() {
     )
     .unwrap();
     fill(&store, &[b"k", b"d", b"d", b"d", b"d", b"d", b"j"]);
-    let at = store.entry(0, b"k").unwrap().offset;
+    let at = store.entry(0, b"k").unwrap().unwrap().offset;
     let mut tx = store.transaction();
     tx_get(&mut tx, b"k");
     store.compact().unwrap();
-    assert_ne!(store.entry(0, b"k").unwrap().offset, at);
+    assert_ne!(store.entry(0, b"k").unwrap().unwrap().offset, at);
     tx.set(key(b"x"), value(b"x"));
     tx.commit().unwrap();
 }

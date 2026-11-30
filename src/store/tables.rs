@@ -114,8 +114,11 @@ impl Tables {
         table == 0 || self.named.contains_key(&table)
     }
 
-    pub(crate) fn entry(&self, table: u32, key: &[u8]) -> Option<Entry> {
-        self.tree(table)?.get(key)
+    pub(crate) fn entry(&self, table: u32, key: &[u8]) -> Result<Option<Entry>, Error> {
+        match self.tree(table) {
+            Some(tree) => tree.get(key),
+            None => Ok(None),
+        }
     }
 
     pub(crate) fn catalog(&self) -> &Catalog {
@@ -146,11 +149,15 @@ impl Tables {
         std::iter::once((0, &self.default)).chain(self.named.iter().map(|(&id, tree)| (id, tree)))
     }
 
-    /// Calls `f` with every entry of every table.
-    pub(crate) fn for_each(&self, mut f: impl FnMut(u32, &[u8], &Entry)) {
+    /// Calls `f` with every entry of every table, until it fails.
+    pub(crate) fn for_each(
+        &self,
+        mut f: impl FnMut(u32, &[u8], &Entry) -> Result<(), Error>,
+    ) -> Result<(), Error> {
         for (table, tree) in self.trees() {
-            tree.for_each(|key, entry| f(table, key, entry));
+            tree.for_each(|key, entry| f(table, key, entry))?;
         }
+        Ok(())
     }
 }
 
@@ -241,10 +248,16 @@ impl Indexes {
         let mut catalog = Catalog::default();
         let mut entries = Vec::new();
         if let Some(counter) = named.get(&COUNTER) {
-            counter.for_each(|key, entry| entries.push((COUNTER, Box::from(key), *entry)));
+            counter.for_each(|key, entry| {
+                entries.push((COUNTER, Box::from(key), *entry));
+                Ok(())
+            })?;
         }
         if let Some(names) = named.get(&CATALOG) {
-            names.for_each(|key, entry| entries.push((CATALOG, Box::from(key), *entry)));
+            names.for_each(|key, entry| {
+                entries.push((CATALOG, Box::from(key), *entry));
+                Ok(())
+            })?;
         }
         let mut ids = BTreeSet::new();
         for (table, key, entry) in entries {

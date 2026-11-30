@@ -236,16 +236,16 @@ impl<F: Fs> Inner<F> {
         let Did::Dropped(dropped) = self.submit(Write::Drop { name })?.did else {
             unreachable!("a drop drops");
         };
-        if let Some(dropped) = dropped {
-            self.count_dropped(&dropped);
+        match dropped {
+            Some(dropped) => self.count_dropped(&dropped),
+            None => Ok(()),
         }
-        Ok(())
     }
 
     /// Counts every record a dropped table's tree pointed at as dead, in
     /// each segment no recount has counted it in since, then wakes
     /// compaction if that makes it due. The walk takes no lock.
-    pub(crate) fn count_dropped(&self, dropped: &Dropped) {
+    pub(crate) fn count_dropped(&self, dropped: &Dropped) -> Result<(), Error> {
         let segments = self.segments();
         let mut dead = vec![0u64; segments.len()];
         dropped.tree.for_each(|_, entry| {
@@ -253,7 +253,8 @@ impl<F: Fs> Inner<F> {
             if after > 0 && segments[after - 1].holds(entry.offset) {
                 dead[after - 1] += entry.record_len();
             }
-        });
+            Ok(())
+        })?;
         {
             let _writing = self.writer();
             for (segment, dead) in segments.iter().zip(dead) {
@@ -263,6 +264,7 @@ impl<F: Fs> Inner<F> {
             }
         }
         self.after_group();
+        Ok(())
     }
 
     /// A handle to the table with id `id`, for a test to read a snapshot

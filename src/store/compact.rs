@@ -336,7 +336,7 @@ impl<F: Fs> Inner<F> {
             .and_then(|file| file.sync().map(|()| file))
             .map_err(Error::from)
             .and_then(|file| check_hint(&output, &file, moved.len()));
-        self.repoint(&output, &moved, written - carried);
+        self.repoint(&output, &moved, written - carried)?;
         if let Err(err) = hinted {
             {
                 // The cleaned segments stay in use, so they are listed again.
@@ -347,7 +347,9 @@ impl<F: Fs> Inner<F> {
                 }
             }
             let _ = remove_if_present(&self.fs, &hint_path);
-            self.count_dead(&self.writer());
+            if let Err(recount) = self.count_dead(&self.writer()) {
+                log::warn!("dead bytes not recounted after a failed compaction: {recount}");
+            }
             return Err(err);
         }
         #[cfg(test)]
@@ -365,16 +367,19 @@ impl<F: Fs> Inner<F> {
         dropped_delete: bool,
     ) -> Result<bool, Error> {
         let segments = self.segments();
-        let mut left_behind = 0usize;
         // The index as published: a snapshot taken from now on reads the
-        // list without them.
+        // list without them. Every live key in them is copied, unless an
+        // entry points at no record the copy read.
         let tables = self.tables().clone();
         tables.for_each(|_, _, entry| {
-            if chosen.contains(&segments[segment_of(&segments, entry.offset)].base) {
-                left_behind += 1;
+            if chosen.contains(&segments[segment_of(&segments, entry)?].base) {
+                return Err(Error::Corruption {
+                    offset: entry.offset,
+                    reason: CorruptionReason::IndexMismatch,
+                });
             }
-        });
-        assert_eq!(left_behind, 0, "every live key in them is copied");
+            Ok(())
+        })?;
         let kept = {
             // Out of the list in one step, so a write past `stop_percent`
             // does not wait for their removals.
@@ -479,10 +484,11 @@ impl<F: Fs> Inner<F> {
         let walked = self.tables().clone();
         let mut pointed = Vec::new();
         walked.for_each(|_, _, entry| {
-            if chosen.contains(&segments[segment_of(segments, entry.offset)].base) {
+            if chosen.contains(&segments[segment_of(segments, entry)?].base) {
                 pointed.push(entry.offset);
             }
-        });
+            Ok(())
+        })?;
         pointed.sort_unstable();
         let mut next = 0;
         for input in segments.iter().filter(|s| chosen.contains(&s.base)) {
@@ -500,7 +506,7 @@ impl<F: Fs> Inner<F> {
                         let live = if self.tables().same(&walked) {
                             pointed.get(next) == Some(&read.offset)
                         } else {
-                            self.entry(table, key)
+                            self.entry(table, key)?
                                 .is_some_and(|entry| entry.offset == read.offset)
                         };
                         if live {
@@ -525,7 +531,7 @@ impl<F: Fs> Inner<F> {
                         // its Deletes have nothing to hide.
                         let (exists, live) = {
                             let tables = self.tables();
-                            (tables.has(table), tables.entry(table, key).is_some())
+                            (tables.has(table), tables.entry(table, key)?.is_some())
                         };
                         if exists && !live {
                             let stored = read.stored_key();
@@ -647,7 +653,12 @@ impl<F: Fs> Inner<F> {
     /// before the next, so a leaf is copied once and a group of writes
     /// waits for one run at most. A copy left unpointed is dead: `copied`
     /// is the bytes of them all.
-    fn repoint(&self, output: &Segment<F::File>, moved: &[(u64, u64)], copied: u64) {
+    fn repoint(
+        &self,
+        output: &Segment<F::File>,
+        moved: &[(u64, u64)],
+        copied: u64,
+    ) -> Result<(), Error> {
         let mut pointed = 0;
         let ids: Vec<u32> = hold(&self.indexing).trees().map(|(id, _)| id).collect();
         for id in ids {
@@ -668,7 +679,7 @@ impl<F: Fs> Inner<F> {
                 };
                 let mut tree = tree.clone();
                 let lower = after.as_deref().map_or(Bound::Unbounded, Bound::Excluded);
-                let (next, bytes) = tree.repoint(lower, REPOINT_LEAVES, moved);
+                let (next, bytes) = tree.repoint(lower, REPOINT_LEAVES, moved)?;
                 if bytes > 0 {
                     *tables.tree_mut(id).expect("held since") = tree;
                     self.publish(&tables);
@@ -682,6 +693,7 @@ impl<F: Fs> Inner<F> {
             }
         }
         output.add_dead(copied - pointed);
+        Ok(())
     }
 
     /// Compacts if automatic compaction is on and due, cleaning the

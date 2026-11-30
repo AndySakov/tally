@@ -9,7 +9,7 @@ use super::tables::Tables;
 use super::{Inner, Segment, Segments, Table, holding, read_set};
 use crate::fs::{Fs, OsFs};
 use crate::index::{Entry, Tree};
-use crate::{Error, Key, Value};
+use crate::{CorruptionReason, Error, Key, Value};
 
 /// The store as it was at one moment: every write that returned before
 /// [`Store::snapshot`](crate::Store::snapshot) was called, and none that
@@ -133,7 +133,7 @@ impl<F: Fs> Snapshot<F> {
     }
 
     pub(super) fn get_in(&self, table: u32, key: &Key) -> Result<Option<Value>, Error> {
-        let Some(entry) = self.tables.entry(table, key.as_bytes()) else {
+        let Some(entry) = self.tables.entry(table, key.as_bytes())? else {
             return Ok(None);
         };
         self.read_in(table, &entry, key.as_bytes())
@@ -147,6 +147,7 @@ impl<F: Fs> Snapshot<F> {
             upper,
             front: Vec::new(),
             back: Vec::new(),
+            failed: false,
         }
     }
 
@@ -169,7 +170,10 @@ impl<F: Fs> Snapshot<F> {
             if self.poisoned.load(Ordering::Acquire) {
                 return Err(Error::Poisoned);
             }
-            panic!("a snapshot's entry points outside its segments");
+            return Err(Error::Corruption {
+                offset: entry.offset,
+                reason: CorruptionReason::IndexMismatch,
+            });
         };
         read_set(&**segment, entry, table, key)
             .map_err(|err| cut(segment, entry, &self.poisoned, err))
@@ -191,6 +195,8 @@ pub struct Iter<F: Fs = OsFs> {
     /// yielded, which the bound it moved stops.
     front: Vec<(Box<[u8]>, Entry)>,
     back: Vec<(Box<[u8]>, Entry)>,
+    /// Whether a read of the index failed, which ends the iteration.
+    failed: bool,
 }
 
 fn below(key: &[u8], upper: &Bound<Box<[u8]>>) -> bool {
@@ -213,9 +219,17 @@ impl<F: Fs> Iterator for Iter<F> {
     type Item = Result<(Key, Value), Error>;
 
     fn next(&mut self) -> Option<Self::Item> {
+        if self.failed {
+            return None;
+        }
         if self.front.is_empty() {
             let tree = &self.snapshot.tree;
-            tree.fill_front(as_ref(&self.lower), as_ref(&self.upper), &mut self.front);
+            if let Err(err) =
+                tree.fill_front(as_ref(&self.lower), as_ref(&self.upper), &mut self.front)
+            {
+                self.failed = true;
+                return Some(Err(err));
+            }
             self.front.reverse();
         }
         let (key, entry) = self.front.pop()?;
@@ -231,9 +245,17 @@ impl<F: Fs> Iterator for Iter<F> {
 
 impl<F: Fs> DoubleEndedIterator for Iter<F> {
     fn next_back(&mut self) -> Option<Self::Item> {
+        if self.failed {
+            return None;
+        }
         if self.back.is_empty() {
             let tree = &self.snapshot.tree;
-            tree.fill_back(as_ref(&self.lower), as_ref(&self.upper), &mut self.back);
+            if let Err(err) =
+                tree.fill_back(as_ref(&self.lower), as_ref(&self.upper), &mut self.back)
+            {
+                self.failed = true;
+                return Some(Err(err));
+            }
             self.back.reverse();
         }
         let (key, entry) = self.back.pop()?;

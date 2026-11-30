@@ -26,6 +26,10 @@ use crate::record::{
 use crate::segment::{Segment, active_hint_name, create, hint_name, log_name};
 use crate::{Batch, Compression, Error, Key, Value};
 
+/// Why the writer's reads and changes of its trees never fail: no
+/// page of `tally.index` is read into them.
+const IN_MEMORY: &str = "the writer's trees are in memory";
+
 /// A write a caller asked for: one operation, or a batch.
 pub(crate) enum Write {
     One(Op),
@@ -312,7 +316,7 @@ impl<'w> Group<'w> {
             .live
             .get(&tagged)
             .copied()
-            .unwrap_or_else(|| index.entry(op.table(), key).is_some());
+            .unwrap_or_else(|| index.entry(op.table(), key).expect(IN_MEMORY).is_some());
         if !is_set && !was_live {
             return;
         }
@@ -691,7 +695,7 @@ impl<F: Fs> Inner<F> {
             if !tables.has(table) {
                 return Err(Error::NoSuchTable);
             }
-            if tables.entry(table, key.as_bytes()).is_none() {
+            if tables.entry(table, key.as_bytes())?.is_none() {
                 return Ok(());
             }
         }
@@ -930,9 +934,9 @@ impl<F: Fs> Inner<F> {
         let cursor = cursors.entry(table).or_insert(Bound::Unbounded);
         let in_tree = loop {
             let found = if first {
-                tree.first_in(snapshot::as_ref(cursor), Bound::Unbounded)
+                tree.first_in(snapshot::as_ref(cursor), Bound::Unbounded)?
             } else {
-                tree.last_in(Bound::Unbounded, snapshot::as_ref(cursor))
+                tree.last_in(Bound::Unbounded, snapshot::as_ref(cursor))?
             };
             match found {
                 Some((key, _)) if group.live.get(&tagged(table, &key)) == Some(&false) => {
@@ -1034,12 +1038,18 @@ impl<F: Fs> Inner<F> {
             .tree_mut(table)
             .expect("the leader checked the table");
         match op {
-            Op::Set { .. } => match tree.insert(key, Entry::new(offset, op.fields())) {
+            Op::Set { .. } => match tree
+                .insert(key, Entry::new(offset, op.fields()))
+                .expect(IN_MEMORY)
+            {
                 Some(old) => died(old.offset, old.record_len()),
                 None => *live += counted,
             },
             Op::Delete { .. } => {
-                let old = tree.remove(key).expect("deleted keys are live");
+                let old = tree
+                    .remove(key)
+                    .expect(IN_MEMORY)
+                    .expect("deleted keys are live");
                 died(old.offset, old.record_len());
                 died(offset, op.fields().record_len());
                 *live -= counted;

@@ -302,14 +302,14 @@ fn dropped_across(fs: &MemFs, between: impl FnOnce(&Store<MemFs>)) -> (Store<Mem
         panic!("a drop drops");
     };
     between(&store);
-    store.count_dropped(&dropped);
+    store.count_dropped(&dropped).unwrap();
     (store, dead)
 }
 
 #[test]
 fn a_recount_between_a_drop_and_its_walk_counts_the_tables_records_once() {
     let fs = MemFs::new();
-    let (store, dead) = dropped_across(&fs, |store| store.count_dead(&store.writer()));
+    let (store, dead) = dropped_across(&fs, |store| store.count_dead(&store.writer()).unwrap());
     assert_eq!(store.dead() - dead, 10 * 23 + 25 + 21);
 }
 
@@ -867,12 +867,12 @@ fn a_tables_records_before_the_catalog_set_naming_it_are_kept() {
     let store = open_with(&fs, small());
     store.set(key(b"x"), value(&[0; 40])).unwrap();
     let a = store.table("a").unwrap();
-    let catalog_at = store.entry(1, b"a").unwrap().offset;
+    let catalog = store.entry(1, b"a").unwrap().unwrap();
     a.set(key(b"k"), value(&[1; 40])).unwrap();
     store.set(key(b"x"), value(b"new")).unwrap();
-    let base = store.segments()[segment_of(&store.segments(), catalog_at)].base;
+    let base = store.segments()[segment_of(&store.segments(), &catalog).unwrap()].base;
     clean_only(&store, base);
-    assert!(store.entry(1, b"a").unwrap().offset > a_offset(&store, &a));
+    assert!(store.entry(1, b"a").unwrap().unwrap().offset > a_offset(&store, &a));
     drop(store);
     let store = open_with(&fs, small());
     assert_eq!(get(&store.table("a").unwrap(), b"k"), Some(vec![1; 40]));
@@ -880,7 +880,7 @@ fn a_tables_records_before_the_catalog_set_naming_it_are_kept() {
 }
 
 fn a_offset<F: Fs>(store: &Store<F>, a: &Table<'_, F>) -> u64 {
-    store.entry(a.id(), b"k").unwrap().offset
+    store.entry(a.id(), b"k").unwrap().unwrap().offset
 }
 
 #[test]
