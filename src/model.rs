@@ -1376,7 +1376,7 @@ impl<'s, F: Fs> Thread<'s, F> {
                         Did::Created(id) => Got::Created(id),
                         Did::Dropped(tree) => {
                             if let Some(tree) = tree {
-                                store.count_dropped(&tree).unwrap();
+                                store.count_dropped(tree).unwrap();
                             }
                             Got::Dropped
                         }

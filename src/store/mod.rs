@@ -1129,18 +1129,23 @@ impl<F: Fs> Inner<F> {
         }
     }
 
-    pub(crate) fn verify(&self) -> Result<(), Error> {
-        // A dropped table's dead bytes are added after its drop is
-        // published, by the caller, without a lock, so a check of dead
-        // bytes waits for them.
-        let (_compacting, _writing) = loop {
+    /// The writer lock, once every dropped table's dead bytes are added:
+    /// its caller adds them after the drop is published, without a lock,
+    /// and a drop is published under it, so they stay added while it is
+    /// held.
+    fn writer_counted(&self) -> Writing<'_> {
+        loop {
             self.dropping.wait();
-            let compacting = self.compacting();
             let writing = self.writer();
             if self.dropping.none() {
-                break (compacting, writing);
+                return writing;
             }
-        };
+        }
+    }
+
+    pub(crate) fn verify(&self) -> Result<(), Error> {
+        let _compacting = self.compacting();
+        let _writing = self.writer_counted();
         let mismatch = |offset| Error::Corruption {
             offset,
             reason: CorruptionReason::IndexMismatch,
@@ -1217,6 +1222,8 @@ impl<F: Fs> Inner<F> {
     }
 }
 
+#[cfg(test)]
+mod by_key_tests;
 #[cfg(test)]
 mod compression_tests;
 #[cfg(test)]

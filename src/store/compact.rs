@@ -523,18 +523,16 @@ impl<F: Fs> Inner<F> {
         let kept = {
             // Out of the list in one step, so a write past `stop_percent`
             // does not wait for their removals.
-            let writing = self.writer();
+            let writing = self.writer_counted();
             self.writable()?;
             // Their records are all dead once every live one is copied and
-            // repointed, unless a dropped table's are still being counted.
-            if self.dropping.none() {
-                for segment in self.segments().iter().filter(|s| chosen.contains(&s.base)) {
-                    if segment.dead() != segment.len() {
-                        return Err(Error::Corruption {
-                            offset: segment.base,
-                            reason: CorruptionReason::IndexMismatch,
-                        });
-                    }
+            // repointed.
+            for segment in self.segments().iter().filter(|s| chosen.contains(&s.base)) {
+                if segment.dead() != segment.len() {
+                    return Err(Error::Corruption {
+                        offset: segment.base,
+                        reason: CorruptionReason::IndexMismatch,
+                    });
                 }
             }
             if listed.is_none() {
@@ -895,11 +893,12 @@ impl<F: Fs> Inner<F> {
         let mut pointed = 0;
         let mut failed = None;
         let trailer = hint::trailer(hint_file).map_err(unreadable)?;
-        hint::read_entries(hint_file, trailer, |fields, stored, _| {
+        hint::read_entries(hint_file, trailer, |fields, stored, at| {
             if fields.kind != Kind::Set || failed.is_some() {
                 return;
             }
             let &(old, new) = copies.next().expect("check_hint counted them");
+            debug_assert_eq!(at, new - output.base, "the hint and the copies disagree");
             let (table, key) = split_key(fields.in_table, stored).expect("read_entries checked it");
             batch
                 .entry(table)
