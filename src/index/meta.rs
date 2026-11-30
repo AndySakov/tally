@@ -12,7 +12,7 @@
 //! 9   slot u8         the page id
 //! 10  zero u16
 //! 12  page_size u32
-//! 16  generation u64  from 1
+//! 16  generation u64  from 1, never with its low 32 bits 0
 //! 24  end u64         the log's end the roots reflect
 //! 32  replay u64      where replay starts: end, or base if lower
 //! 40  base u64        the unrepointed reservation's base, or u64::MAX
@@ -151,7 +151,7 @@ pub(super) fn decode(slot: u32, offset: u64, bytes: &[u8]) -> Result<Meta, Error
         && bytes[10..12] == [0, 0]
         && page::valid_size(size)
         && offset == u64::from(slot) * u64::from(page_size)
-        && generation != 0
+        && generation as u32 != 0
         && meta.slot() == slot
         && u64_at(bytes, 32) == meta.replay()
         && unrepointed.map_or(copies_end == 0, |u| u.copies_end >= u.base)
@@ -166,15 +166,34 @@ pub(super) fn decode(slot: u32, offset: u64, bytes: &[u8]) -> Result<Meta, Error
     if valid { Ok(meta) } else { Err(damaged) }
 }
 
+/// The generation of the checkpoint after one of `generation`. Pages name
+/// theirs by its low 32 bits, and 0 there means no page, so a generation
+/// whose low 32 bits are 0 is skipped.
+pub(super) fn after(generation: u64) -> u64 {
+    let next = generation + 1;
+    if next as u32 == 0 { next + 1 } else { next }
+}
+
 /// The meta page a file's `open` uses: the valid one of the higher
-/// generation. When page 0 is not valid, page 1 is looked for at every
+/// generation, among those whose pages the file is long enough to hold. When page 0 is not valid, page 1 is looked for at every
 /// page size. Otherwise, why none is: a failed read, or another version,
 /// if either meta page gives one, since then which is newer is unknown.
 pub(super) fn newest<P: PageFile>(file: &P) -> Result<Meta, Error> {
+    let len = file.size()?;
     let read = |slot: u32, offset: u64| {
         let mut buf = [0; COVERED];
         match file.read_exact_at(&mut buf, offset) {
-            Ok(()) => decode(slot, offset, &buf),
+            Ok(()) => decode(slot, offset, &buf).and_then(|meta| {
+                let used = u64::from(meta.pages) * u64::from(meta.page_size);
+                if used <= len {
+                    Ok(meta)
+                } else {
+                    Err(Error::Corruption {
+                        offset,
+                        reason: CorruptionReason::IndexPage,
+                    })
+                }
+            }),
             Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => Err(Error::Corruption {
                 offset,
                 reason: CorruptionReason::IndexPage,
@@ -516,9 +535,12 @@ mod tests {
         assert!(sealed(|m| m.state_len = 38 * 240).is_ok());
     }
 
+    /// A file of the 40 pages of 256 bytes `meta` says, with `pages` at
+    /// their offsets.
     fn file_with(pages: &[(u64, Vec<u8>)]) -> (MemFs, crate::mem_fs::MemPages) {
         let fs = MemFs::new();
         let file = fs.open_or_create_pages(Path::new("/i")).unwrap();
+        page_file_write(&file, &[0; 40 * 256], 0);
         for (offset, bytes) in pages {
             page_file_write(&file, bytes, *offset);
         }
@@ -527,6 +549,58 @@ mod tests {
 
     fn page_file_write(file: &crate::mem_fs::MemPages, bytes: &[u8], offset: u64) {
         PageFile::write_all_at(file, bytes, offset).unwrap();
+    }
+
+    #[test]
+    fn a_generation_whose_low_32_bits_are_0_is_never_valid() {
+        let wrapped = Meta {
+            generation: 1 << 32,
+            state: PageRef {
+                page: 30,
+                generation: 0,
+            },
+            ..meta(4)
+        };
+        assert!(matches!(
+            decode(0, 0, &wrapped.encode()),
+            Err(Error::Corruption {
+                offset: 0,
+                reason: CorruptionReason::IndexPage
+            })
+        ));
+        let next = Meta {
+            generation: (1 << 32) + 1,
+            state: PageRef {
+                page: 30,
+                generation: 1,
+            },
+            ..meta(5)
+        };
+        assert_eq!(decode(1, 256, &next.encode()).unwrap(), next);
+        assert_eq!(after(5), 6);
+        assert_eq!(after(u64::from(u32::MAX)), (1 << 32) + 1);
+        assert_eq!(after((1 << 32) + 1), (1 << 32) + 2);
+    }
+
+    #[test]
+    fn a_meta_naming_more_pages_than_the_file_holds_is_not_used() {
+        let past = Meta {
+            pages: u32::MAX,
+            ..meta(5)
+        };
+        let (_, file) = file_with(&[(0, meta(4).encode()), (256, past.encode())]);
+        assert_eq!(newest(&file).unwrap().generation, 4);
+        let (_, file) = file_with(&[(256, past.encode())]);
+        assert!(matches!(
+            newest(&file),
+            Err(Error::Corruption { offset: 0, .. })
+        ));
+        let one_short = Meta {
+            pages: 41,
+            ..meta(5)
+        };
+        let (_, file) = file_with(&[(0, meta(4).encode()), (256, one_short.encode())]);
+        assert_eq!(newest(&file).unwrap().generation, 4);
     }
 
     #[test]

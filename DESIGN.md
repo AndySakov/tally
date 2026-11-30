@@ -420,6 +420,7 @@ The traits are sealed: public because `Store`'s type parameter is, but implement
 - Two copies: writes and compaction's repoint change the master copy, behind a mutex, and then publish it, holding the write lock of the published copy only to swap in the new root. Reads and snapshots take the published copy under its read lock. A group of writes publishes once, after all its changes, so no read or snapshot sees part of a group. A change after a publish copies the path it changes, since the published copy holds the old one: a 4.5 µs overwrite at 10M keys against 1.3 µs at 100k, small beside a write's fsync.
 - `key_len` lets `open` count dead bytes without the keys.
 - Deletes remove the key from the tree. The Delete record stays on disk until compaction, and counts as dead bytes.
+- On disk, in `tally.index`, a page names the checkpoint that wrote it by the low 32 bits of its 64-bit generation, and a pointer to a page carries the same 32 bits, with 0 meaning no page. So a checkpoint never takes a generation whose low 32 bits are 0: the one after 2^32 - 1 is 2^32 + 1. A meta page that names such a generation is damaged, and `open` falls back to the other meta page, as it does when a meta page names more pages than the file holds.
 
 ### Verify
 

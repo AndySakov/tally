@@ -19,6 +19,8 @@ use crate::record::{self, Fields};
 
 mod cache;
 mod free;
+#[cfg(fuzzing)]
+pub(crate) mod fuzz;
 mod meta;
 mod page;
 

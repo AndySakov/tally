@@ -51,6 +51,25 @@ pub mod fuzz {
         crate::index::round_trip(page, page_size, bytes, fix);
     }
 
+    pub use crate::index::fuzz::FreeOp;
+
+    /// Reads the meta pages of a `len`-byte file holding `first` at 0 and
+    /// `second` at `second_at`, and checks what `open` would take.
+    pub fn index_newest(first: &[u8], second: &[u8], second_at: u64, len: u64) {
+        crate::index::fuzz::newest(first, second, second_at, len);
+    }
+
+    /// Decodes a blob from `pages`, page `i` having id `i + 2`, and checks
+    /// it encodes back to the pages it was read from.
+    pub fn index_blob(page_size: usize, pages: Vec<Vec<u8>>, first: u32, len: usize, fix: bool) {
+        crate::index::fuzz::blob(page_size, pages, first, len, fix);
+    }
+
+    /// Runs `ops` on the free pages of a file of `end` pages and on a model.
+    pub fn index_free(end: u8, ops: &[FreeOp]) {
+        crate::index::fuzz::free(end, ops);
+    }
+
     /// `Store::open_with`, with compaction and parity run on the calling
     /// thread, so a store's parity is written before the call that sealed
     /// its segment returns.
