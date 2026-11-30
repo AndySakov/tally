@@ -94,6 +94,28 @@ struct Keys {
     ends: Vec<u32>,
 }
 
+/// A node's vectors grow by doubling up to `SMALL` bytes and by `STEP`
+/// bytes past it. A node is about a page, so doubling to fit one more
+/// entry would leave up to half of a vector unused until the node splits.
+const SMALL: usize = 1024;
+const STEP: usize = 512;
+
+/// Makes room in `v` for `more`.
+fn grow<T>(v: &mut Vec<T>, more: usize) {
+    let needed = v.len() + more;
+    if needed <= v.capacity() {
+        return;
+    }
+    let size = size_of::<T>().max(1);
+    let doubled = (v.capacity() * 2).max(needed).max(4);
+    let target = if doubled * size <= SMALL {
+        doubled
+    } else {
+        (needed * size).next_multiple_of(STEP) / size
+    };
+    v.reserve_exact(target - v.len());
+}
+
 fn head(key: &[u8]) -> u64 {
     let mut bytes = [0u8; 8];
     let n = key.len().min(8);
@@ -171,6 +193,9 @@ impl Keys {
         let at = self.start(i);
         let n = key.len();
         let old = self.bytes.len();
+        grow(&mut self.bytes, n);
+        grow(&mut self.ends, 1);
+        grow(&mut self.heads, 1);
         self.bytes.resize(old + n, 0);
         self.bytes.copy_within(at..old, at + n);
         self.bytes[at..at + n].copy_from_slice(key);
@@ -428,6 +453,7 @@ fn insert(
             Ok(i) => return Ok((Some(mem::replace(&mut entries[i], entry)), None)),
             Err(i) => {
                 keys.insert(i, key);
+                grow(entries, 1);
                 entries.insert(i, entry);
             }
         },
@@ -440,6 +466,7 @@ fn insert(
                 return Ok((old, None));
             };
             keys.insert(i, &least);
+            grow(children, 1);
             children.insert(i + 1, Child::Node(right));
             if !node.overfull(cx.page_size) {
                 return Ok((old, None));
@@ -2086,6 +2113,20 @@ mod tests {
             assert_eq!(index.get(b"kept"), Some(entry(b"kept", 4)));
             check(&index.finish(), &expected);
         }
+    }
+
+    #[test]
+    fn a_vector_past_1_kib_grows_by_512_bytes() {
+        let mut v: Vec<u64> = Vec::new();
+        let mut capacities = Vec::new();
+        for i in 0..300 {
+            grow(&mut v, 1);
+            v.push(i);
+            if capacities.last() != Some(&v.capacity()) {
+                capacities.push(v.capacity());
+            }
+        }
+        assert_eq!(capacities, [4, 8, 16, 32, 64, 128, 192, 256, 320]);
     }
 
     /// Store tests run on 128-byte pages with keys of up to 1 KiB: nodes
