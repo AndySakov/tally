@@ -7,6 +7,8 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+#[cfg(test)]
+use super::Phase;
 use super::tables::{CATALOG, COUNTER, Catalog, NEXT_ID, Tables, tagged, tagged_range, untag};
 use super::transaction::Reads;
 use super::{
@@ -73,17 +75,18 @@ pub(crate) enum Did {
     Popped(Option<(Key, Value)>),
     /// The id of the table named.
     Created(u32),
-    /// The table dropped, if there was one.
-    Dropped(Option<Dropped>),
+    /// How many keys the table dropped held, if there was one, which only
+    /// tests read.
+    Dropped(#[cfg_attr(not(test), allow(dead_code))] Option<u64>),
 }
 
-/// A table a group dropped.
+/// A table a group dropped, whose dead bytes are not added yet.
 #[derive(Debug)]
-pub(crate) struct Dropped {
-    pub(crate) tree: Tree,
+struct Dropped {
+    tree: Tree,
     /// The recounts of dead bytes before the group published the drop.
     /// A segment recounted since counts the tree's records already.
-    pub(crate) published: u64,
+    published: u64,
     _counting: Counting,
 }
 
@@ -137,6 +140,9 @@ impl Drop for Counting {
 #[derive(Debug)]
 pub(crate) struct Done {
     pub(crate) did: Did,
+    /// The table it dropped, until the write's caller adds its dead bytes
+    /// in `count_drops`, before `submit` or `commit` returns.
+    dropped: Option<Dropped>,
     #[cfg(test)]
     order: u64,
 }
@@ -763,6 +769,10 @@ impl<F: Fs> Inner<F> {
         self.arrived.notify_one();
         loop {
             if let Some(result) = queue.done.remove(&ticket) {
+                drop(queue);
+                let mut results = [result];
+                self.count_drops(&mut results);
+                let [result] = results;
                 return result;
             }
             if queue.leading {
@@ -826,7 +836,57 @@ impl<F: Fs> Inner<F> {
     pub(crate) fn commit(&self, writes: &[Write]) -> Vec<Result<Done, Error>> {
         let mut out = None;
         self.commit_then(writes, |results| out = Some(results));
-        out.expect("commit_then hands the results over")
+        let mut results = out.expect("commit_then hands the results over");
+        self.count_drops(&mut results);
+        results
+    }
+
+    /// Adds the dead bytes of every table `results` dropped, in each
+    /// segment no recount has counted them in since, then wakes compaction
+    /// if that makes it due. A drop whose tree can't be walked fails its
+    /// write. Every drop is released before compaction is woken, so no
+    /// thread waits for compaction holding a drop that compaction waits
+    /// for. The walks take no lock.
+    fn count_drops(&self, results: &mut [Result<Done, Error>]) {
+        let mut drops = Vec::new();
+        for (at, result) in results.iter_mut().enumerate() {
+            if let Some(dropped) = result.as_mut().ok().and_then(|done| done.dropped.take()) {
+                drops.push((at, dropped));
+            }
+        }
+        if drops.is_empty() {
+            return;
+        }
+        #[cfg(test)]
+        self.between(Phase::Dropped);
+        let segments = self.segments();
+        let mut counted = Vec::with_capacity(drops.len());
+        for (at, dropped) in drops {
+            let mut dead = vec![0u64; segments.len()];
+            let walked = dropped.tree.for_each(|_, entry| {
+                let after = segments.partition_point(|s| s.base <= entry.offset);
+                if after > 0 && segments[after - 1].holds(entry.offset) {
+                    dead[after - 1] += entry.record_len();
+                }
+                Ok(())
+            });
+            match walked {
+                Ok(()) => counted.push((dropped, dead)),
+                Err(err) => results[at] = Err(err),
+            }
+        }
+        {
+            let _writing = self.writer();
+            for (dropped, dead) in &counted {
+                for (segment, &dead) in segments.iter().zip(dead) {
+                    if segment.recounted() <= dropped.published {
+                        segment.add_dead(dead);
+                    }
+                }
+            }
+        }
+        drop(counted);
+        self.after_group();
     }
 
     /// Writes `writes` as one group, after waiting for compaction if it has
@@ -846,7 +906,7 @@ impl<F: Fs> Inner<F> {
             matches!(
                 result,
                 Ok(Done {
-                    did: Did::Dropped(Some(_)),
+                    dropped: Some(_),
                     ..
                 })
             )
@@ -912,6 +972,7 @@ impl<F: Fs> Inner<F> {
             };
             results.push(did.map(|did| Done {
                 did,
+                dropped: None,
                 #[cfg(test)]
                 order: self.order.fetch_add(1, Ordering::Relaxed),
             }));
@@ -955,7 +1016,8 @@ impl<F: Fs> Inner<F> {
                 _counting: Counting::new(&self.dropping),
             });
             if let Ok(done) = &mut results[result] {
-                done.did = Did::Dropped(dropped);
+                done.did = Did::Dropped(dropped.as_ref().map(|d| d.tree.len()));
+                done.dropped = dropped;
             }
         }
         let mut history = hold(&self.history);
