@@ -465,26 +465,39 @@ impl<F: Fs> Inner<F> {
                 // walk of the index, as `open` without the hint would read
                 // them: newer than what they copy.
                 self.repoint_by_walk(&output, &moved, written - carried)?;
-                {
-                    // The cleaned segments stay in use, so they are listed
-                    // again.
-                    let _writing = self.writer();
-                    let kept: Vec<u64> = self.segments().iter().map(|s| s.base).collect();
-                    if let Err(unlisted) = manifest::write(&self.fs, &self.dir, &kept) {
-                        self.poison(unlisted);
-                    }
-                }
-                let _ = remove_if_present(&self.fs, &hint_path);
-                if let Err(recount) = self.count_dead(&self.writer()) {
-                    log::warn!("dead bytes not recounted after a failed compaction: {recount}");
-                }
+                self.keep_cleaned(Some(&hint_path));
                 return Err(err);
             }
         };
-        self.repoint(&output, &hint_file, &moved, written - carried)?;
+        if let Err(err) = self.repoint(&output, &hint_file, &moved, written - carried) {
+            // Some keys may still point into the cleaned segments.
+            self.keep_cleaned(None);
+            return Err(err);
+        }
         #[cfg(test)]
         self.between(Phase::Repointed);
         self.remove_cleaned(&chosen, Some(listed), dropped_delete)
+    }
+
+    /// Lists the segments a compaction cleaned again, since they stay in
+    /// use, removes the copy's hint at `hint_path` if it is bad, and
+    /// recounts the dead bytes, which the copies left unpointed add to.
+    /// A recount that fails is owed to the next `writer_counted`.
+    fn keep_cleaned(&self, hint_path: Option<&Path>) {
+        {
+            let _writing = self.writer();
+            let kept: Vec<u64> = self.segments().iter().map(|s| s.base).collect();
+            if let Err(unlisted) = manifest::write(&self.fs, &self.dir, &kept) {
+                self.poison(unlisted);
+            }
+        }
+        if let Some(hint_path) = hint_path {
+            let _ = remove_if_present(&self.fs, hint_path);
+        }
+        if let Err(recount) = self.count_dead(&self.writer()) {
+            self.owe_recount();
+            log::warn!("dead bytes not recounted after a failed compaction: {recount}");
+        }
     }
 
     /// Removes the `chosen` segments, whose live records are all in a copy

@@ -2,7 +2,7 @@
 //! are on pages of `tally.index`, read through a cache too small to keep
 //! them, so every change reads its leaves from the file.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use super::*;
 use crate::mem_fs::MemFs;
@@ -218,5 +218,106 @@ fn a_group_indexing_fails_after_its_append_poisons_and_a_reopen_reads_it() {
     let store = Store::open_in(fs, Path::new(DIR), plain()).unwrap();
     assert_eq!(get(&store, 30), Some(b"durable".to_vec()));
     assert_eq!(get(&store, 31), Some(b"v31".to_vec()));
+    store.verify().unwrap();
+}
+
+/// A table "a" of 60 keys and a table 0 of 5 keys set 12 times each,
+/// with every tree paged out.
+fn with_table(options: Options) -> (MemFs, Store<MemFs>) {
+    let fs = MemFs::new();
+    let store = Store::open_in(fs.clone(), Path::new(DIR), options).unwrap();
+    let a = store.table("a").unwrap();
+    for i in 0..60 {
+        a.set(key(&k(i)), value(b"in a")).unwrap();
+        store.set(key(&k(i % 5)), value(b"in 0")).unwrap();
+    }
+    store.page_out(0).unwrap();
+    (fs, store)
+}
+
+/// A dropped table whose tree can't be walked owes a recount: the drop
+/// fails, its dead bytes are those a rebuild counts, and compaction still
+/// runs, asked for or on its own.
+#[test]
+fn a_dropped_table_that_cannot_be_walked_owes_a_recount_and_compaction_still_runs() {
+    let (fs, store) = with_table(plain());
+    fail_index_reads(&fs, true);
+    assert_eq!(injected(store.drop_table("a")), "injected read failure");
+    fail_index_reads(&fs, false);
+    assert!(store.table_names().is_empty());
+    assert!(store.dropping.none());
+    let counted = store.dead();
+    drop(store);
+    let store = Store::open_in(fs.clone(), Path::new(DIR), plain()).unwrap();
+    assert_eq!((counted, store.dead()), (3238, 3238));
+    store.compact().unwrap();
+    store.verify().unwrap();
+    assert_eq!(store.dead(), 0);
+    drop(store);
+
+    let options = Options {
+        auto_compact: crate::options::AutoCompact::new(50, 0),
+        ..plain()
+    };
+    let (fs, store) = with_table(options);
+    let unlisted = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&unlisted);
+    store.on_phase(move |_, now| {
+        if now == Phase::Unlisted {
+            seen.fetch_add(1, Ordering::Relaxed);
+        }
+    });
+    fail_index_reads(&fs, true);
+    assert_eq!(injected(store.drop_table("a")), "injected read failure");
+    fail_index_reads(&fs, false);
+    store.set(key(b"wake"), value(b"up")).unwrap();
+    assert!(unlisted.load(Ordering::Relaxed) > 0, "no compaction ran");
+    store.verify().unwrap();
+}
+
+/// A compaction whose repoint fails lists the segments it cleaned again,
+/// since keys may still point into them, and recounts the dead bytes, so
+/// the next compaction finds them exact.
+#[test]
+fn a_compaction_whose_repoint_fails_keeps_what_it_cleaned_and_recounts() {
+    let fs = MemFs::new();
+    let store = Store::open_in(fs.clone(), Path::new(DIR), plain()).unwrap();
+    for round in 0..3 {
+        for i in 0..40 {
+            store
+                .set(key(&k(i)), value(format!("r{round}").as_bytes()))
+                .unwrap();
+        }
+    }
+    store.page_out(0).unwrap();
+    let bases: Vec<u64> = store.segments().iter().map(|s| s.base).collect();
+    let failing = Arc::new(AtomicUsize::new(1));
+    let left = Arc::clone(&failing);
+    let hooked = fs.clone();
+    store.on_phase(move |_, now| {
+        if now == Phase::Repointing && left.swap(0, Ordering::Relaxed) == 1 {
+            fail_index_reads(&hooked, true);
+        }
+    });
+    assert_eq!(injected(store.compact()), "injected read failure");
+    fail_index_reads(&fs, false);
+    let listed = crate::manifest::read(&fs, Path::new(DIR)).unwrap().unwrap();
+    let now: Vec<u64> = store.segments().iter().map(|s| s.base).collect();
+    assert_eq!(listed, now);
+    assert!(
+        bases.iter().all(|base| listed.contains(base)),
+        "{bases:?} {listed:?}"
+    );
+    store.compact().unwrap();
+    store.verify().unwrap();
+    assert_eq!(store.dead(), 0);
+    for i in 0..40 {
+        assert_eq!(get(&store, i), Some(b"r2".to_vec()));
+    }
+    drop(store);
+    let store = Store::open_in(fs, Path::new(DIR), plain()).unwrap();
+    for i in 0..40 {
+        assert_eq!(get(&store, i), Some(b"r2".to_vec()));
+    }
     store.verify().unwrap();
 }

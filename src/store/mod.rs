@@ -182,6 +182,9 @@ pub struct Inner<F: Fs> {
     recounts: AtomicU64,
     /// Dropped tables whose dead bytes their callers have yet to add.
     dropping: Arc<Dropping>,
+    /// A dropped table's dead bytes could not be added, so the next holder
+    /// of `writer_counted` recounts every segment's.
+    recount_owed: AtomicBool,
     /// Held by whoever appends to the log or changes its segments: the
     /// leader of a group of writes, a compaction for each change it makes
     /// to the list, or `verify`. Holds the offsets a running compaction has
@@ -919,6 +922,7 @@ impl<F: Fs> Inner<F> {
             last_sync_nanos: AtomicU64::new(0),
             recounts: AtomicU64::new(0),
             dropping: Arc::default(),
+            recount_owed: AtomicBool::new(false),
             poisoned: Arc::new(AtomicBool::new(false)),
             #[cfg(test)]
             commits: AtomicU64::new(0),
@@ -1156,15 +1160,29 @@ impl<F: Fs> Inner<F> {
     /// The writer lock, once every dropped table's dead bytes are added:
     /// its caller adds them after the drop is published, without a lock,
     /// and a drop is published under it, so they stay added while it is
-    /// held.
+    /// held. If a caller could not add them, every segment's are recounted
+    /// first.
     fn writer_counted(&self) -> Writing<'_> {
         loop {
             self.dropping.wait();
             let writing = self.writer();
-            if self.dropping.none() {
-                return writing;
+            if !self.dropping.none() {
+                continue;
             }
+            if self.recount_owed.swap(false, Ordering::AcqRel)
+                && let Err(err) = self.count_dead(&writing)
+            {
+                self.recount_owed.store(true, Ordering::Release);
+                log::warn!("dead bytes not recounted after a dropped table's count failed: {err}");
+            }
+            return writing;
         }
+    }
+
+    /// Marks the dead bytes of a dropped table as not added: the next
+    /// holder of `writer_counted` recounts them all.
+    fn owe_recount(&self) {
+        self.recount_owed.store(true, Ordering::Release);
     }
 
     pub(crate) fn verify(&self) -> Result<(), Error> {

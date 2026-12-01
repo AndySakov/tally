@@ -249,13 +249,24 @@ impl<F: Fs> Inner<F> {
     pub(crate) fn count_dropped(&self, dropped: Dropped) -> Result<(), Error> {
         let segments = self.segments();
         let mut dead = vec![0u64; segments.len()];
-        dropped.tree.for_each(|_, entry| {
+        let walked = dropped.tree.for_each(|_, entry| {
             let after = segments.partition_point(|s| s.base <= entry.offset);
             if after > 0 && segments[after - 1].holds(entry.offset) {
                 dead[after - 1] += entry.record_len();
             }
             Ok(())
-        })?;
+        });
+        if let Err(err) = walked {
+            // Owed before the drop stops counting as pending, so whoever
+            // waits for no pending drop finds the recount owed. The index
+            // no longer holds the dropped tree, so the recount needs none
+            // of its pages.
+            self.owe_recount();
+            drop(dropped);
+            drop(self.writer_counted());
+            self.after_group();
+            return Err(err);
+        }
         {
             let _writing = self.writer();
             for (segment, dead) in segments.iter().zip(dead) {
