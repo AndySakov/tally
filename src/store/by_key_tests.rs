@@ -330,7 +330,7 @@ fn a_drop_wakes_compaction_only_once_its_dead_bytes_are_added() {
 /// that what it cleaned is all dead, and removes it.
 #[test]
 fn a_compaction_waits_for_a_drop_published_while_it_runs() {
-    use super::commit::{Did, Dropped, Write};
+    use std::sync::mpsc::channel;
     let tmp = tempfile::tempdir().unwrap();
     let options = Options {
         parity: false,
@@ -344,35 +344,36 @@ fn a_compaction_waits_for_a_drop_published_while_it_runs() {
         store.set(key(&k(i % 10)), value(b"keep")).unwrap();
         a.set(key(&k(i)), value(b"v")).unwrap();
     }
-    let held: Arc<Mutex<Option<Dropped>>> = Arc::default();
+    let (reserve, reserved) = channel();
+    let (publish, published) = channel();
     let pending_at = Arc::new(Mutex::new(Vec::new()));
-    let (stash, seen) = (Arc::clone(&held), Arc::clone(&pending_at));
+    let seen = Arc::clone(&pending_at);
+    let (reserve, publish, published) = (
+        Mutex::new(reserve),
+        Mutex::new(publish),
+        Mutex::new(published),
+    );
     store.on_phase(move |inner, now| match now {
         Phase::Reserved => {
-            let Did::Dropped(Some(dropped)) =
-                inner.submit(Write::Drop { name: key(b"a") }).unwrap().did
-            else {
-                panic!("a drop drops")
-            };
-            *stash.lock().unwrap() = Some(dropped);
+            reserve.lock().unwrap().send(()).unwrap();
+            published.lock().unwrap().recv().unwrap();
+        }
+        Phase::Dropped => {
+            publish.lock().unwrap().send(()).unwrap();
+            // Time for a compaction that does not wait to remove first.
+            std::thread::sleep(std::time::Duration::from_millis(100));
         }
         Phase::Unlisted => seen.lock().unwrap().push(!inner.dropping.none()),
         _ => {}
     });
+    let store = &store;
     std::thread::scope(|scope| {
-        let counted = scope.spawn(|| {
-            let dropped = loop {
-                if let Some(dropped) = held.lock().unwrap().take() {
-                    break dropped;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            };
-            // Time for a compaction that does not wait to remove first.
-            std::thread::sleep(std::time::Duration::from_millis(100));
-            store.count_dropped(dropped)
+        let dropped = scope.spawn(move || {
+            reserved.recv().unwrap();
+            store.drop_table("a")
         });
         store.compact().unwrap();
-        counted.join().unwrap().unwrap();
+        dropped.join().unwrap().unwrap();
     });
     assert_eq!(*pending_at.lock().unwrap(), [false]);
     store.verify().unwrap();

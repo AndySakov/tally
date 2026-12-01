@@ -1,6 +1,6 @@
 //! Named tables (DESIGN.md, Tables).
 
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::thread;
 
 use super::commit::{Did, Write};
@@ -290,19 +290,22 @@ fn a_drop_counts_its_tables_records_as_dead() {
 /// Drops a table "a" of ten keys, running `between` after the drop is
 /// published and before its records are counted dead. Returns the dead
 /// bytes before the drop.
-fn dropped_across(fs: &MemFs, between: impl FnOnce(&Store<MemFs>)) -> (Store<MemFs>, u64) {
+fn dropped_across(
+    fs: &MemFs,
+    between: impl Fn(&Inner<MemFs>) + Send + Sync + 'static,
+) -> (Store<MemFs>, u64) {
     let store = open_on(fs);
     let a = store.table("a").unwrap();
     for i in 0..10u8 {
         a.set(key(&[b'k', b'0' + i]), value(b"v")).unwrap();
     }
     let dead = store.dead();
-    let Did::Dropped(Some(dropped)) = store.submit(Write::Drop { name: key(b"a") }).unwrap().did
-    else {
-        panic!("a drop drops");
-    };
-    between(&store);
-    store.count_dropped(dropped).unwrap();
+    store.on_phase(move |inner, now| {
+        if now == Phase::Dropped {
+            between(inner);
+        }
+    });
+    store.drop_table("a").unwrap();
     (store, dead)
 }
 
@@ -316,15 +319,22 @@ fn verify_during_a_drop_waits_for_its_dead_bytes() {
     for i in 0..10u8 {
         a.set(key(&[b'k', b'0' + i]), value(b"v")).unwrap();
     }
-    let Did::Dropped(Some(dropped)) = store.submit(Write::Drop { name: key(b"a") }).unwrap().did
-    else {
-        panic!("a drop drops");
-    };
-    std::thread::scope(|scope| {
-        let verified = scope.spawn(|| store.verify());
-        // Time for a verify that does not wait to finish first.
-        std::thread::sleep(std::time::Duration::from_millis(100));
-        store.count_dropped(dropped).unwrap();
+    let (published, held) = std::sync::mpsc::channel();
+    let published = std::sync::Mutex::new(published);
+    store.on_phase(move |_, now| {
+        if now == Phase::Dropped {
+            published.lock().unwrap().send(()).unwrap();
+            // Time for a verify that does not wait to finish first.
+            thread::sleep(std::time::Duration::from_millis(100));
+        }
+    });
+    let store = &store;
+    thread::scope(|scope| {
+        let verified = scope.spawn(move || {
+            held.recv().unwrap();
+            store.verify()
+        });
+        store.drop_table("a").unwrap();
         assert_eq!(format!("{:?}", verified.join().unwrap()), "Ok(())");
     });
 }
@@ -332,7 +342,7 @@ fn verify_during_a_drop_waits_for_its_dead_bytes() {
 #[test]
 fn a_recount_between_a_drop_and_its_walk_counts_the_tables_records_once() {
     let fs = MemFs::new();
-    let (store, dead) = dropped_across(&fs, |store| store.count_dead(&store.writer()).unwrap());
+    let (store, dead) = dropped_across(&fs, |inner| inner.count_dead(&inner.writer()).unwrap());
     assert_eq!(store.dead() - dead, 10 * 23 + 25 + 21);
 }
 
@@ -682,7 +692,7 @@ fn a_group_sees_its_own_creates_and_drops_in_order() {
         .map(|result| match result {
             Ok(done) => match done.did {
                 Did::Created(id) => format!("created {id}"),
-                Did::Dropped(tree) => format!("dropped {:?}", tree.map(|t| t.tree.len())),
+                Did::Dropped(keys) => format!("dropped {keys:?}"),
                 Did::Wrote => "wrote".into(),
                 Did::Popped(_) => "popped".into(),
             },
@@ -1198,4 +1208,65 @@ fn table_0s_records_are_the_bytes_main_wrote() {
     let log = table_0_workload(&MemFs::new());
     // As main before tables wrote them.
     assert_eq!((log.len(), crc32c::crc32c(&log)), (438, 1_191_555_183));
+}
+
+/// Runs `f` on a thread of its own, and fails if it has not returned
+/// within 20 s, instead of hanging the test run.
+fn within<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    let (tx, rx) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let _ = tx.send(f());
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(20))
+        .expect("still waiting after 20 s")
+}
+
+/// A store with no thread of its own, so a drop's caller compacts, and
+/// tables "a" and "b" of ten keys each, whose drop makes compaction due.
+fn two_tables(dir: &Path) -> (Arc<Store<crate::fs::OsFs>>, Arc<AtomicUsize>) {
+    let options = Options {
+        parity: false,
+        auto_compact: crate::options::AutoCompact::new(50, 0),
+        segment_bytes: 200,
+        ..Options::default()
+    };
+    let store = Store::open_in(crate::fs::OsFs, dir, options).unwrap();
+    for name in ["a", "b"] {
+        let t = store.table(name).unwrap();
+        for i in 0..10u8 {
+            t.set(key(&[b'k', b'0' + i]), value(b"v")).unwrap();
+        }
+    }
+    let unlisted = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&unlisted);
+    store.on_phase(move |_, now| {
+        if now == Phase::Unlisted {
+            seen.fetch_add(1, Ordering::Relaxed);
+        }
+    });
+    (Arc::new(store), unlisted)
+}
+
+/// One group that drops two tables, on a thread that compacts once
+/// compaction is due: it counts both drops before it compacts, so the
+/// compaction waits for neither.
+#[test]
+fn a_group_of_two_drops_compacts_once_both_are_counted() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (store, unlisted) = two_tables(tmp.path());
+    let committing = Arc::clone(&store);
+    let did = within(move || {
+        committing
+            .commit(&[
+                Write::Drop { name: key(b"a") },
+                Write::Drop { name: key(b"b") },
+            ])
+            .into_iter()
+            .map(|result| format!("{:?}", result.unwrap().did))
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(did, ["Dropped(Some(10))", "Dropped(Some(10))"]);
+    assert_eq!(unlisted.load(Ordering::Relaxed), 1);
+    assert!(store.table_names().is_empty());
+    store.verify().unwrap();
 }

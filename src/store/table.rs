@@ -2,7 +2,7 @@
 
 use std::ops::RangeBounds;
 
-use super::commit::{Did, Dropped, Write};
+use super::commit::{Did, Write};
 use super::transaction::{ExtractIf, Transaction, TxIter};
 use super::{Inner, Iter, Snapshot};
 use crate::fs::{Fs, OsFs};
@@ -233,51 +233,10 @@ impl<F: Fs> Inner<F> {
         if self.tables().catalog().id(name.as_bytes()).is_none() {
             return Ok(());
         }
-        let Did::Dropped(dropped) = self.submit(Write::Drop { name })?.did else {
-            unreachable!("a drop drops");
-        };
-        match dropped {
-            Some(dropped) => self.count_dropped(dropped),
-            None => Ok(()),
+        match self.submit(Write::Drop { name })?.did {
+            Did::Dropped(_) => Ok(()),
+            _ => unreachable!("a drop drops"),
         }
-    }
-
-    /// Counts every record a dropped table's tree pointed at as dead, in
-    /// each segment no recount has counted it in since, then wakes
-    /// compaction if that makes it due, which waits for no other drop's
-    /// count but its own. The walk takes no lock.
-    pub(crate) fn count_dropped(&self, dropped: Dropped) -> Result<(), Error> {
-        let segments = self.segments();
-        let mut dead = vec![0u64; segments.len()];
-        let walked = dropped.tree.for_each(|_, entry| {
-            let after = segments.partition_point(|s| s.base <= entry.offset);
-            if after > 0 && segments[after - 1].holds(entry.offset) {
-                dead[after - 1] += entry.record_len();
-            }
-            Ok(())
-        });
-        if let Err(err) = walked {
-            // Owed before the drop stops counting as pending, so whoever
-            // waits for no pending drop finds the recount owed. The index
-            // no longer holds the dropped tree, so the recount needs none
-            // of its pages.
-            self.owe_recount();
-            drop(dropped);
-            drop(self.writer_counted());
-            self.after_group();
-            return Err(err);
-        }
-        {
-            let _writing = self.writer();
-            for (segment, dead) in segments.iter().zip(dead) {
-                if segment.recounted() <= dropped.published {
-                    segment.add_dead(dead);
-                }
-            }
-        }
-        drop(dropped);
-        self.after_group();
-        Ok(())
     }
 
     /// A handle to the table with id `id`, for a test to read a snapshot

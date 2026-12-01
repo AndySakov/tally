@@ -75,6 +75,9 @@ pub(crate) enum Phase {
     Protecting(u64),
     /// A batch of `Store::retain_in` is judged and not yet committed.
     Judged,
+    /// A caller holds the tables its writes dropped, whose dead bytes it
+    /// has yet to add.
+    Dropped,
 }
 
 /// Poisons the store and wakes writers waiting for compaction if the

@@ -1374,12 +1374,7 @@ impl<'s, F: Fs> Thread<'s, F> {
                         Did::Popped(popped) => Got::Popped(popped.map(|item| read(t, Ok(item)))),
                         Did::Wrote => Got::Wrote,
                         Did::Created(id) => Got::Created(id),
-                        Did::Dropped(tree) => {
-                            if let Some(tree) = tree {
-                                store.count_dropped(tree).unwrap();
-                            }
-                            Got::Dropped
-                        }
+                        Did::Dropped(_) => Got::Dropped,
                     },
                     Err(err) => Got::Failed(Failed::of(&err)),
                 })
