@@ -50,7 +50,7 @@ const BRANCH: u8 = 2;
 const BLOB: u8 = 3;
 
 /// A page, and the generation of the checkpoint that wrote it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct PageRef {
     pub page: u32,
     pub generation: u32,

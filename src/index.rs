@@ -24,10 +24,20 @@ mod free;
 pub(crate) mod fuzz;
 mod meta;
 mod page;
+mod pager;
 #[cfg(test)]
 mod reference;
 
 use page::PageRef;
+pub(crate) use pager::Holding;
+#[cfg(test)]
+pub(crate) use pager::Pager;
+#[cfg(test)]
+pub(crate) use pager::write_out;
+
+/// The first page of `tally.index` a node can take.
+#[cfg(test)]
+pub(crate) const FIRST_PAGE: u32 = page::FIRST_DATA;
 
 /// Decodes `bytes`, padded with zeros to `page_size`, as each kind of
 /// page of `tally.index`, and as they are as a state, and checks that what
@@ -527,7 +537,8 @@ fn split_full_branch(
 
 /// Removes `key` below `node`. Every node it could change is read on the
 /// way down, the neighbour a child would merge with too, so an error
-/// leaves the tree as it was. A child that shares its entries with a
+/// leaves the tree as it was, but the neighbour stays a page unless it
+/// merges or shares. A child that shares its entries with a
 /// neighbour changes the key between them, which can be longer, so a
 /// branch can outgrow its page and split, as an insert splits it.
 fn remove(
@@ -551,10 +562,9 @@ fn remove(
     };
     let i = keys.rank(key);
     let l = if i + 1 < children.len() { i } else { i - 1 };
-    for side in [l, l + 1] {
-        let (lo, hi) = bounds(keys, side, lower, upper);
-        children[side].node_mut(cx, height - 1, lo, hi)?;
-    }
+    let other = if i == l { l + 1 } else { l };
+    let (lo, hi) = bounds(keys, other, lower, upper);
+    let neighbour = children[other].node(cx, height - 1, lo, hi)?;
     let (lo, hi) = bounds(keys, i, lower, upper);
     let child = children[i].node_mut(cx, height - 1, lo, hi)?;
     let (old, split) = remove(child, key, cx, height - 1, lo, hi)?;
@@ -567,7 +577,16 @@ fn remove(
             keys.insert(i, &least);
             children.insert(i + 1, Child::Node(right));
         }
-        None if underfull => rebalance(keys, children, l, cx.page_size),
+        None if underfull => {
+            // Kept as a page until it changes, so an unchanged neighbour
+            // is not written again.
+            if let Child::Page(_) = children[other] {
+                children[other] = Child::Node(neighbour);
+            } else {
+                drop(neighbour);
+            }
+            rebalance(keys, children, l, cx.page_size);
+        }
         None => {}
     }
     if !node.overfull(cx.page_size) {
@@ -752,6 +771,16 @@ impl Tree {
 
     pub(crate) fn len(&self) -> u64 {
         self.len
+    }
+
+    /// Whether any of its nodes is on a page.
+    pub(crate) fn paged(&self) -> bool {
+        self.pages.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn page_size(&self) -> usize {
+        self.page_size
     }
 
     pub(crate) fn get(&self, key: &[u8]) -> Result<Option<Entry>, Error> {
@@ -2597,6 +2626,38 @@ mod tests {
             assert_eq!(all(&tree), expected);
         }
         assert_eq!(tree.height, 0);
+    }
+
+    /// The nodes in memory at or below `node`, reading no page.
+    fn in_memory(node: &Node) -> usize {
+        match node {
+            Node::Leaf { .. } => 1,
+            Node::Branch { children, .. } => {
+                1 + children
+                    .iter()
+                    .map(|child| match child {
+                        Child::Node(node) => in_memory(node),
+                        Child::Page(_) => 0,
+                    })
+                    .sum::<usize>()
+            }
+        }
+    }
+
+    #[test]
+    fn a_removal_that_does_not_rebalance_keeps_its_neighbours_as_pages() {
+        let mut tree = Tree::default();
+        for i in 0..200u64 {
+            let key = format!("{i:04}");
+            tree.insert(key.as_bytes(), entry(key.as_bytes(), i))
+                .unwrap();
+        }
+        let (mut tree, _pages) = evict(&tree, 0);
+        assert_eq!(in_memory(&tree.root), 1);
+        assert_eq!(tree.remove(b"0100").unwrap().unwrap().offset, 100);
+        // The root and the path down to the key's leaf, nothing beside it.
+        assert_eq!((tree.height, in_memory(&tree.root)), (2, 3));
+        assert_eq!(tree.get(b"0101").unwrap().unwrap().offset, 101);
     }
 
     #[test]

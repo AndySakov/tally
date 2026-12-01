@@ -245,6 +245,9 @@ pub struct Inner<F: Fs> {
     /// before it appends.
     #[cfg(test)]
     validated: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
+    /// Indexing a group fails once it is durable.
+    #[cfg(test)]
+    pub(crate) fail_indexing: AtomicBool,
 }
 
 /// Log offsets from `base` to `end` that a compaction's copies may take.
@@ -929,6 +932,8 @@ impl<F: Fs> Inner<F> {
             published_order: AtomicU64::new(0),
             #[cfg(test)]
             validated: std::sync::OnceLock::new(),
+            #[cfg(test)]
+            fail_indexing: AtomicBool::new(false),
         };
         if options.parity {
             let mut queue = hold(&store.unprotected);
@@ -1045,6 +1050,25 @@ impl<F: Fs> Inner<F> {
     /// Where `key`'s latest Set record in `table` is, if it is live.
     pub(crate) fn entry(&self, table: u32, key: &[u8]) -> Result<Option<Entry>, Error> {
         self.tables().entry(table, key)
+    }
+
+    /// Writes every tree out to `tally.index` below its root and reads
+    /// them from there from now on, through a cache of `cache_bytes`, as a
+    /// checkpoint will leave them.
+    #[cfg(test)]
+    pub(crate) fn page_out(&self, cache_bytes: usize) -> Result<(), Error> {
+        let _writing = self.writer_counted();
+        let mut tables = hold(&self.indexing);
+        let file = self
+            .fs
+            .open_or_create_pages(&self.dir.join("tally.index"))?;
+        let page_size = tables.tree(0).expect("table 0").page_size();
+        let pager = crate::index::Pager::new(file, page_size, cache_bytes);
+        let paged = tables.write_out(&pager)?;
+        crate::fs::PageFile::sync(pager.file())?;
+        *tables = paged;
+        self.publish(&tables);
+        Ok(())
     }
 
     /// Makes `tables` the index reads and snapshots take.
@@ -1226,6 +1250,8 @@ impl<F: Fs> Inner<F> {
 mod by_key_tests;
 #[cfg(test)]
 mod compression_tests;
+#[cfg(test)]
+mod paged_tests;
 #[cfg(test)]
 mod parity_tests;
 #[cfg(test)]
