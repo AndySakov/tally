@@ -465,8 +465,12 @@ pub(crate) fn round_trip(page: u32, mut bytes: Vec<u8>, fix: bool) {
             Node::Branch { keys, children } => (keys, children.len() - 1),
         };
         assert_eq!(keys.len(), len);
+        assert_eq!(keys.prefix, keys.all_share());
         for k in 0..keys.len() {
-            assert_eq!(keys.heads[k], crate::index::head(keys.get(k)));
+            assert_eq!(
+                keys.heads[k],
+                crate::index::head(&keys.get(k)[keys.prefix..])
+            );
             assert!(k == 0 || keys.get(k - 1) < keys.get(k));
         }
         assert_eq!(encode(&node, at, height, id_len, size), bytes);

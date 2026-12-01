@@ -6,8 +6,9 @@
 //! another version still holds, so a version is an `Arc` of its root and
 //! a snapshot costs O(1).
 //!
-//! Each node packs its keys into one buffer, with where each ends and its
-//! first 8 bytes as a big-endian `u64`, its head: a search compares heads
+//! Each node packs its keys into one buffer, with where each ends and, as
+//! a big-endian `u64`, its head: its first 8 bytes past the prefix every
+//! key of the node shares. A search compares the prefix once, then heads,
 //! and reads a key's bytes only when two heads tie.
 
 use std::cmp::Ordering;
@@ -77,6 +78,8 @@ impl Entry {
 #[cfg(test)]
 thread_local! {
     pub(crate) static DESCENTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Compares in a search whose heads tied, so the keys' bytes were read.
+    static TIES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// Leaves a walk, a lookup by key or a repoint reached.
     pub(crate) static LEAVES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
@@ -109,6 +112,10 @@ struct Keys {
     heads: Vec<u64>,
     bytes: Vec<u8>,
     ends: Vec<u32>,
+    /// How many leading bytes every key shares, the first key's: all they
+    /// share after an insert, a split or a merge, and no more than that
+    /// after a removal.
+    prefix: usize,
 }
 
 /// A node's vectors grow by doubling up to `SMALL` bytes and by `STEP`
@@ -133,10 +140,17 @@ fn grow<T>(v: &mut Vec<T>, more: usize) {
     v.reserve_exact(target - v.len());
 }
 
+/// How many leading bytes `a` and `b` share.
+fn shared(a: &[u8], b: &[u8]) -> usize {
+    a.iter().zip(b).take_while(|(a, b)| a == b).count()
+}
+
 fn head(key: &[u8]) -> u64 {
+    if let Some(first) = key.first_chunk::<8>() {
+        return u64::from_be_bytes(*first);
+    }
     let mut bytes = [0u8; 8];
-    let n = key.len().min(8);
-    bytes[..n].copy_from_slice(&key[..n]);
+    bytes[..key.len()].copy_from_slice(key);
     u64::from_be_bytes(bytes)
 }
 
@@ -160,14 +174,32 @@ impl Keys {
         self.get(self.len() - 1)
     }
 
+    /// The bytes every key starts with.
+    fn common(&self) -> &[u8] {
+        &self.bytes[..self.prefix]
+    }
+
     fn search(&self, key: &[u8]) -> Result<usize, usize> {
-        let head = head(key);
+        let p = self.prefix;
+        for (i, &c) in self.common().iter().enumerate() {
+            match key.get(i) {
+                Some(&k) if k == c => {}
+                Some(&k) if k > c => return Err(self.len()),
+                _ => return Err(0),
+            }
+        }
+        let rest = &key[p..];
+        let head = head(rest);
         let (mut lo, mut hi) = (0, self.len());
         while lo < hi {
             let mid = (lo + hi) / 2;
+            #[cfg(test)]
+            if self.heads[mid] == head {
+                TIES.with(|ties| ties.set(ties.get() + 1));
+            }
             match self.heads[mid]
                 .cmp(&head)
-                .then_with(|| self.get(mid).cmp(key))
+                .then_with(|| self.get(mid)[p..].cmp(rest))
             {
                 Ordering::Less => lo = mid + 1,
                 Ordering::Greater => hi = mid,
@@ -207,6 +239,10 @@ impl Keys {
     }
 
     fn insert(&mut self, i: usize, key: &[u8]) {
+        let sharing = match self.len() {
+            0 => key.len(),
+            _ => shared(key, self.common()),
+        };
         let at = self.start(i);
         let n = key.len();
         let old = self.bytes.len();
@@ -220,7 +256,39 @@ impl Keys {
         for end in &mut self.ends[i + 1..] {
             *end += n as u32;
         }
-        self.heads.insert(i, head(key));
+        if self.len() == 1 {
+            self.prefix = sharing;
+            self.heads.insert(i, 0);
+        } else if sharing < self.prefix {
+            self.heads.insert(i, 0);
+            self.set_prefix(sharing);
+        } else {
+            self.heads.insert(i, head(&key[self.prefix..]));
+        }
+    }
+
+    /// Takes `prefix` bytes as the prefix, and the heads past it.
+    fn set_prefix(&mut self, prefix: usize) {
+        self.prefix = prefix;
+        for i in 0..self.len() {
+            self.heads[i] = head(&self.get(i)[prefix..]);
+        }
+    }
+
+    /// How many leading bytes all the keys share.
+    fn all_share(&self) -> usize {
+        match self.len() {
+            0 => 0,
+            n => shared(self.get(0), self.get(n - 1)),
+        }
+    }
+
+    /// Takes all the keys share as the prefix.
+    fn refresh(&mut self) {
+        let prefix = self.all_share();
+        if prefix != self.prefix {
+            self.set_prefix(prefix);
+        }
     }
 
     fn remove(&mut self, i: usize) {
@@ -231,6 +299,9 @@ impl Keys {
             *e -= (end - start) as u32;
         }
         self.heads.remove(i);
+        if self.len() == 0 {
+            self.prefix = 0;
+        }
     }
 
     fn replace(&mut self, i: usize, key: &[u8]) {
@@ -239,15 +310,13 @@ impl Keys {
     }
 
     fn push(&mut self, key: &[u8]) {
-        self.bytes.extend_from_slice(key);
-        self.ends.push(self.bytes.len() as u32);
-        self.heads.push(head(key));
+        self.insert(self.len(), key);
     }
 
     /// Takes the keys from `i` on.
     fn split_off(&mut self, i: usize) -> Keys {
         let at = self.start(i);
-        Keys {
+        let mut right = Keys {
             heads: self.heads.split_off(i),
             bytes: self.bytes.split_off(at),
             ends: self
@@ -256,7 +325,14 @@ impl Keys {
                 .into_iter()
                 .map(|e| e - at as u32)
                 .collect(),
+            prefix: self.prefix,
+        };
+        if right.len() == 0 {
+            right.prefix = 0;
         }
+        self.refresh();
+        right.refresh();
+        right
     }
 
     /// Lets go of the room past what the keys take.
@@ -271,6 +347,7 @@ impl Keys {
         self.bytes.extend_from_slice(&other.bytes);
         self.ends.extend(other.ends.iter().map(|e| e + base));
         self.heads.extend_from_slice(&other.heads);
+        self.set_prefix(self.all_share());
     }
 }
 
@@ -526,6 +603,7 @@ fn split_full_branch(
     let mut right_keys = keys.split_off(at - 1);
     let up = right_keys.get(0).to_vec();
     right_keys.remove(0);
+    right_keys.refresh();
     keys.shrink();
     children.shrink_to_fit();
     let right = Node::Branch {
@@ -650,6 +728,7 @@ fn rebalance(keys: &mut Keys, children: &mut Vec<Child>, l: usize, page_size: us
                 let mut right_keys = lk.split_off(at - 1);
                 keys.replace(l, right_keys.get(0));
                 right_keys.remove(0);
+                right_keys.refresh();
                 *rk = right_keys;
                 return;
             }
@@ -1642,7 +1721,11 @@ mod tests {
         );
         assert!(root || node.len() >= 1, "an empty node below the root");
         for i in 0..keys.len() {
-            assert_eq!(keys.heads[i], head(keys.get(i)));
+            assert!(
+                keys.get(i).starts_with(keys.common()),
+                "a key outside the prefix"
+            );
+            assert_eq!(keys.heads[i], head(&keys.get(i)[keys.prefix..]));
             if i > 0 {
                 assert!(keys.get(i - 1) < keys.get(i), "keys out of order");
             }
@@ -1767,6 +1850,26 @@ mod tests {
         let mut wide = vec![k.len() as u8];
         wide.extend_from_slice(k);
         wide.resize(k.len() + 1 + pad, 0xab);
+        wide
+    }
+
+    /// `k`, after its length, behind one of three prefixes that `k`
+    /// decides: `long` bytes of `p`, half of them and then `q`, or none.
+    /// So keys of one prefix fill whole nodes, a node can hold keys of
+    /// two, whose prefix ends partway, and a split or merge can change
+    /// what a node's keys share.
+    fn prefixed(k: &[u8], long: usize) -> Vec<u8> {
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        for &b in k {
+            hash = (hash ^ u64::from(b)).wrapping_mul(0x100_0000_01b3);
+        }
+        let mut wide = match hash % 3 {
+            0 => vec![b'p'; long],
+            1 => [vec![b'p'; long / 2], vec![b'q'; long - long / 2]].concat(),
+            _ => Vec::new(),
+        };
+        wide.push(k.len() as u8);
+        wide.extend_from_slice(k);
         wide
     }
 
@@ -1943,6 +2046,17 @@ mod tests {
         ) {
             let longest = ((page_size - 44) / 2).min(1024);
             differential(&changes, page_size, 0, |k| mixed(k, longest));
+        }
+
+        /// Keys behind long shared prefixes, as long as a page holds a
+        /// branch of 3 children of them, 1,024 bytes at most.
+        #[test]
+        fn a_tree_of_keys_sharing_long_prefixes_matches_a_map(
+            changes in prop::collection::vec(prop_oneof![change(), removing_change()], 1..300),
+            page_size in prop::sample::select(vec![128usize, 256, 4096]),
+        ) {
+            let long = ((page_size - 44) / 2).min(1024) - 13;
+            differential(&changes, page_size, 0, |k| prefixed(k, long));
         }
 
         #[test]
@@ -2590,6 +2704,92 @@ mod tests {
             check_node(&tree, &tree.root, tree.height, true, None, None);
         }
         assert_eq!((tree.len(), tree.height), (21, 2));
+    }
+
+    /// The bytes all of `keys` share, and their heads past them.
+    fn prefix_and_heads(keys: &Keys) -> (&[u8], Vec<u64>) {
+        let heads = (0..keys.len()).map(|i| keys.heads[i]).collect();
+        (keys.common(), heads)
+    }
+
+    fn heads(rests: &[&[u8]]) -> Vec<u64> {
+        rests.iter().map(|rest| head(rest)).collect()
+    }
+
+    #[test]
+    fn a_nodes_prefix_follows_its_keys_through_inserts_splits_and_merges() {
+        let mut keys = Keys::default();
+        for key in [&b"key-0003"[..], b"key-0001", b"key-0002"] {
+            keys.insert(keys.below(key), key);
+        }
+        assert_eq!(
+            prefix_and_heads(&keys),
+            (&b"key-000"[..], heads(&[b"1", b"2", b"3"]))
+        );
+        keys.insert(keys.below(b"key-0010"), b"key-0010");
+        keys.insert(keys.below(b"lock"), b"lock");
+        assert_eq!(
+            prefix_and_heads(&keys),
+            (
+                &b""[..],
+                heads(&[b"key-0001", b"key-0002", b"key-0003", b"key-0010", b"lock"])
+            )
+        );
+        let right = keys.split_off(4);
+        assert_eq!(
+            prefix_and_heads(&keys),
+            (&b"key-00"[..], heads(&[b"01", b"02", b"03", b"10"]))
+        );
+        assert_eq!(prefix_and_heads(&right), (&b"lock"[..], heads(&[b""])));
+        keys.remove(0);
+        assert_eq!(
+            prefix_and_heads(&keys),
+            (&b"key-00"[..], heads(&[b"02", b"03", b"10"]))
+        );
+        keys.append(&right);
+        assert_eq!(
+            prefix_and_heads(&keys),
+            (
+                &b""[..],
+                heads(&[b"key-0002", b"key-0003", b"key-0010", b"lock"])
+            )
+        );
+        keys.remove(3);
+        assert_eq!(prefix_and_heads(&keys).0, b"");
+        keys.refresh();
+        assert_eq!(
+            prefix_and_heads(&keys),
+            (&b"key-00"[..], heads(&[b"02", b"03", b"10"]))
+        );
+        for (key, found) in [
+            (&b"key-0003"[..], Ok(1)),
+            (b"key-00", Err(0)),
+            (b"key-0", Err(0)),
+            (b"jey-0005", Err(0)),
+            (b"key-0005", Err(2)),
+            (b"key-01", Err(3)),
+            (b"z", Err(3)),
+        ] {
+            assert_eq!(keys.search(key), found, "{key:?}");
+        }
+    }
+
+    /// The bench's 10,000 keys, which share 8 bytes or more in every leaf,
+    /// at 4 KiB pages: a miss ties on no head, and a hit on its own.
+    #[test]
+    fn keys_that_share_a_prefix_tie_only_on_the_key_found() {
+        let mut tree = Tree::with_page_size(4096);
+        for i in 0..10_000u64 {
+            let key = format!("key-{i:010}");
+            tree.insert(key.as_bytes(), entry(key.as_bytes(), i))
+                .unwrap();
+        }
+        let ties = |key: &[u8]| {
+            let before = TIES.with(std::cell::Cell::get);
+            tree.get(key).unwrap();
+            TIES.with(std::cell::Cell::get) - before
+        };
+        assert_eq!((ties(b"key-0000absent"), ties(b"key-0000004321")), (0, 1));
     }
 
     /// Store tests run on 128-byte pages with keys of up to 1 KiB: nodes
