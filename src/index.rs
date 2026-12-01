@@ -112,9 +112,10 @@ struct Keys {
     heads: Vec<u64>,
     bytes: Vec<u8>,
     ends: Vec<u32>,
-    /// How many leading bytes every key shares, the first key's: all they
-    /// share after an insert, a split or a merge, and no more than that
-    /// after a removal.
+    /// How many leading bytes of the first key every key shares. A split
+    /// or a merge makes it all they share. An insert only shortens it and a
+    /// removal keeps it, so once a removal has left the keys sharing more,
+    /// it can stay below all they share until the next split or merge.
     prefix: usize,
 }
 
@@ -1513,7 +1514,7 @@ impl Index {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::ops::RangeBounds;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -2870,5 +2871,104 @@ mod tests {
     #[test]
     fn an_entry_is_16_bytes() {
         assert_eq!(size_of::<Entry>(), 16);
+    }
+
+    /// Each key and its head, checked against the prefix the keys keep.
+    fn heads_match(keys: &Keys) -> Result<(), TestCaseError> {
+        for j in 0..keys.len() {
+            prop_assert!(keys.get(j).starts_with(keys.common()));
+            prop_assert_eq!(keys.heads[j], head(&keys.get(j)[keys.prefix..]));
+        }
+        Ok(())
+    }
+
+    proptest! {
+        /// Inserts, removals, replacements, splits and merges of keys that
+        /// share long runs of one byte, against a set: every key and head
+        /// matches, and a search for any key, prefix of a key, or key one
+        /// byte off finds what the set's does.
+        #[test]
+        fn keys_search_as_a_sorted_set_does(
+            ops in prop::collection::vec(
+                (0u8..6, 0usize..64, 0usize..24, prop::collection::vec(0..2u8, 0..10)),
+                1..200,
+            ),
+        ) {
+            let mut keys = Keys::default();
+            let mut set: BTreeSet<Vec<u8>> = BTreeSet::new();
+            for (op, idx, stem, suffix) in ops {
+                let k: Vec<u8> = [vec![1u8; stem], suffix].concat();
+                match op {
+                    0 | 1 => {
+                        if !set.contains(&k) {
+                            keys.insert(keys.below(&k), &k);
+                            set.insert(k);
+                        }
+                    }
+                    2 if !set.is_empty() => {
+                        let i = idx % set.len();
+                        let gone = set.iter().nth(i).unwrap().clone();
+                        set.remove(&gone);
+                        keys.remove(i);
+                    }
+                    3 if !set.is_empty() => {
+                        let v: Vec<_> = set.iter().cloned().collect();
+                        let i = idx % v.len();
+                        let sorts_at_i =
+                            (i == 0 || v[i - 1] < k) && (i + 1 == v.len() || k < v[i + 1]);
+                        if sorts_at_i {
+                            set.remove(&v[i]);
+                            set.insert(k.clone());
+                            keys.replace(i, &k);
+                        }
+                    }
+                    4 if set.len() >= 2 => {
+                        let right = keys.split_off(idx % (set.len() + 1));
+                        heads_match(&keys)?;
+                        heads_match(&right)?;
+                        keys.append(&right);
+                    }
+                    _ => keys.refresh(),
+                }
+                let v: Vec<_> = set.iter().cloned().collect();
+                prop_assert_eq!(keys.len(), v.len());
+                for (j, key) in v.iter().enumerate() {
+                    prop_assert_eq!(keys.get(j), &key[..]);
+                }
+                heads_match(&keys)?;
+                let mut probes: Vec<Vec<u8>> = vec![vec![], vec![0], vec![1], vec![2], vec![255]];
+                for key in &v {
+                    for l in 0..=key.len() {
+                        let mut p = key[..l].to_vec();
+                        probes.push(p.clone());
+                        for b in [0u8, 1, 2, 255] {
+                            p.push(b);
+                            probes.push(p.clone());
+                            p.pop();
+                        }
+                        if l < key.len() {
+                            let mut q = key[..=l].to_vec();
+                            if q[l] > 0 {
+                                q[l] -= 1;
+                                probes.push(q.clone());
+                                q[l] += 1;
+                            }
+                            q[l] = q[l].wrapping_add(1);
+                            probes.push(q);
+                        }
+                    }
+                }
+                for p in probes {
+                    prop_assert_eq!(
+                        keys.search(&p),
+                        v.binary_search(&p),
+                        "probe {:?} keys {:?} prefix {}",
+                        p,
+                        v,
+                        keys.prefix
+                    );
+                }
+            }
+        }
     }
 }
