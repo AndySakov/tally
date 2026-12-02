@@ -884,9 +884,9 @@ impl<F: Fs> Inner<F> {
     /// segment no recount has counted them in since, then wakes compaction
     /// if that makes it due. A drop whose tree can't be walked fails its
     /// write, and owes a recount of every segment's dead bytes, which runs
-    /// before compaction is woken. Every drop is released first, so no
-    /// thread waits for compaction holding a drop that compaction waits
-    /// for. The walks take no lock.
+    /// before compaction is woken unless `compacting` is held. Every drop
+    /// is released first, so no thread waits for compaction holding a drop
+    /// that compaction waits for. The walks take no lock.
     fn count_drops(&self, results: &mut [Result<Done, Error>]) {
         let mut drops = Vec::new();
         for (at, result) in results.iter_mut().enumerate() {
@@ -931,11 +931,16 @@ impl<F: Fs> Inner<F> {
             }
         }
         drop(counted);
-        if self.recount_owed.load(Ordering::Acquire) {
-            // Recounted before compaction judges what is due. The index no
-            // longer holds the dropped trees, so it needs none of their
-            // pages.
-            drop(self.writer_counted());
+        // Recounted before compaction judges what is due, unless a
+        // compaction or a parity write holds `compacting`: a recount
+        // between a repoint's runs would count its copies not yet pointed
+        // at as dead. Then it stays owed to the next `writer_counted`, a
+        // running compaction's once its repoint is done. The index no
+        // longer holds the dropped trees, so it needs none of their pages.
+        if self.recount_owed.load(Ordering::Acquire)
+            && let Some(compacting) = self.try_compacting()
+        {
+            drop(self.writer_counted(&compacting));
         }
         self.after_group();
     }

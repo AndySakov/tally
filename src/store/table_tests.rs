@@ -342,7 +342,11 @@ fn verify_during_a_drop_waits_for_its_dead_bytes() {
 #[test]
 fn a_recount_between_a_drop_and_its_walk_counts_the_tables_records_once() {
     let fs = MemFs::new();
-    let (store, dead) = dropped_across(&fs, |inner| inner.count_dead(&inner.writer()).unwrap());
+    let (store, dead) = dropped_across(&fs, |inner| {
+        inner
+            .count_dead(&inner.compacting(), &inner.writer())
+            .unwrap();
+    });
     assert_eq!(store.dead() - dead, 10 * 23 + 25 + 21);
 }
 

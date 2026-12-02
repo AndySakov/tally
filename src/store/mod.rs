@@ -183,7 +183,7 @@ pub struct Inner<F: Fs> {
     /// Dropped tables whose dead bytes their callers have yet to add.
     dropping: Arc<Dropping>,
     /// A dropped table's dead bytes could not be added, so the next holder
-    /// of `writer_counted` recounts every segment's.
+    /// of `writer_counted`, who holds `compacting`, recounts every segment's.
     recount_owed: AtomicBool,
     /// Held by whoever appends to the log or changes its segments: the
     /// leader of a group of writes, a compaction for each change it makes
@@ -948,7 +948,7 @@ impl<F: Fs> Inner<F> {
             }
         }
         let compacting = store.compacting();
-        store.count_dead(&store.writer())?;
+        store.count_dead(&compacting, &store.writer())?;
         if let Err(err) = store.compact_if_due(&compacting)
             && store.writable().is_err()
         {
@@ -984,8 +984,10 @@ impl<F: Fs> Inner<F> {
     }
 
     /// Sets each segment's dead bytes from the index: what no entry covers.
-    /// Sets none if the index points at more than a segment holds.
-    fn count_dead(&self, writing: &Writing) -> Result<(), Error> {
+    /// Sets none if the index points at more than a segment holds. Under
+    /// `compacting`, so never between the runs of a repoint, whose copies
+    /// not yet pointed at it would count as dead.
+    fn count_dead(&self, _: &Compacting, writing: &Writing) -> Result<(), Error> {
         let segments = self.segments();
         let tables = self.tables().clone();
         let dead = dead_bytes(&segments, &tables)?;
@@ -1061,7 +1063,8 @@ impl<F: Fs> Inner<F> {
     /// checkpoint will leave them.
     #[cfg(test)]
     pub(crate) fn page_out(&self, cache_bytes: usize) -> Result<(), Error> {
-        let _writing = self.writer_counted();
+        let compacting = self.compacting();
+        let _writing = self.writer_counted(&compacting);
         let mut tables = hold(&self.indexing);
         let file = self
             .fs
@@ -1162,7 +1165,7 @@ impl<F: Fs> Inner<F> {
     /// and a drop is published under it, so they stay added while it is
     /// held. If a caller could not add them, every segment's are recounted
     /// first.
-    fn writer_counted(&self) -> Writing<'_> {
+    fn writer_counted(&self, compacting: &Compacting) -> Writing<'_> {
         loop {
             self.dropping.wait();
             let writing = self.writer();
@@ -1170,7 +1173,7 @@ impl<F: Fs> Inner<F> {
                 continue;
             }
             if self.recount_owed.swap(false, Ordering::AcqRel)
-                && let Err(err) = self.count_dead(&writing)
+                && let Err(err) = self.count_dead(compacting, &writing)
             {
                 self.recount_owed.store(true, Ordering::Release);
                 log::warn!("dead bytes not recounted after a dropped table's count failed: {err}");
@@ -1186,8 +1189,8 @@ impl<F: Fs> Inner<F> {
     }
 
     pub(crate) fn verify(&self) -> Result<(), Error> {
-        let _compacting = self.compacting();
-        let _writing = self.writer_counted();
+        let compacting = self.compacting();
+        let _writing = self.writer_counted(&compacting);
         let mismatch = |offset| Error::Corruption {
             offset,
             reason: CorruptionReason::IndexMismatch,

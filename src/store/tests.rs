@@ -3504,7 +3504,10 @@ fn a_compaction_that_meets_an_entry_past_the_log_fails_and_counts_no_bytes_past_
         .collect();
     assert_eq!(dead, [(21, 0), (21, 21), (21, 21), (42, 0)]);
     assert_eq!(
-        format!("{:?}", store.count_dead(&store.writer())),
+        format!(
+            "{:?}",
+            store.count_dead(&store.compacting(), &store.writer())
+        ),
         mismatch_at(1 << 40)
     );
 }

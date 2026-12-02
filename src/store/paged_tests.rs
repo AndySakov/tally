@@ -321,3 +321,50 @@ fn a_compaction_whose_repoint_fails_keeps_what_it_cleaned_and_recounts() {
     }
     store.verify().unwrap();
 }
+
+/// A drop whose walk fails during a compaction's repoint leaves the
+/// recount it owes to the compaction, which runs it once every run is
+/// published: a recount between runs would count the copies not yet
+/// pointed at as dead, and the repoint would count them again.
+#[test]
+fn a_drop_owing_a_recount_during_a_repoint_leaves_it_to_the_compaction() {
+    let fs = MemFs::new();
+    let options = Options {
+        segment_bytes: 64 * 1024,
+        ..plain()
+    };
+    let store = Store::open_in(fs.clone(), Path::new(DIR), options).unwrap();
+    for round in 0..3 {
+        for i in 0..20_000 {
+            store
+                .set(
+                    key(format!("k{i:06}").as_bytes()),
+                    value(format!("r{round}").as_bytes()),
+                )
+                .unwrap();
+        }
+    }
+    store.page_out(0).unwrap();
+    let table_0_pages = fs.read(&index_path()).unwrap().len() as u64;
+    let a = store.table("a").unwrap();
+    for i in 0..300 {
+        a.set(key(&k(i)), value(b"in a")).unwrap();
+    }
+    // Table "a" goes on the pages after table 0's.
+    store.page_out(0).unwrap();
+    let runs = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&runs);
+    let hooked = fs.clone();
+    store.on_phase(move |inner, now| {
+        if now == Phase::Repointing && seen.fetch_add(1, Ordering::Relaxed) == 1 {
+            hooked.fail_reads(&index_path(), table_0_pages..u64::MAX);
+            drop(inner.commit(&[Write::Drop { name: key(b"a") }]));
+            fail_index_reads(&hooked, false);
+        }
+    });
+    store.compact().unwrap();
+    assert!(runs.load(Ordering::Relaxed) > 2);
+    assert!(store.table_names().is_empty());
+    assert!(!store.recount_owed.load(Ordering::Relaxed));
+    store.verify().unwrap();
+}
