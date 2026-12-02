@@ -882,16 +882,17 @@ impl<F: Fs> Inner<F> {
 
     /// Adds the dead bytes of every table `results` dropped, in each
     /// segment no recount has counted them in since, then wakes compaction
-    /// if that makes it due. A drop whose tree can't be walked fails its
-    /// write, and owes a recount of every segment's dead bytes, which runs
-    /// before compaction is woken unless `compacting` is held. Every drop
+    /// if that makes it due. A drop whose tree can't be walked is durable
+    /// all the same, so its write stays Ok, and owes a recount of every
+    /// segment's dead bytes, which runs before compaction is woken unless
+    /// `compacting` is held. Every drop
     /// is released first, so no thread waits for compaction holding a drop
     /// that compaction waits for. The walks take no lock.
     fn count_drops(&self, results: &mut [Result<Done, Error>]) {
         let mut drops = Vec::new();
-        for (at, result) in results.iter_mut().enumerate() {
+        for result in results.iter_mut() {
             if let Some(dropped) = result.as_mut().ok().and_then(|done| done.dropped.take()) {
-                drops.push((at, dropped));
+                drops.push(dropped);
             }
         }
         if drops.is_empty() {
@@ -901,7 +902,7 @@ impl<F: Fs> Inner<F> {
         self.between(Phase::Dropped);
         let segments = self.segments();
         let mut counted = Vec::with_capacity(drops.len());
-        for (at, dropped) in drops {
+        for dropped in drops {
             let mut dead = vec![0u64; segments.len()];
             let walked = dropped.tree.for_each(|_, entry| {
                 let after = segments.partition_point(|s| s.base <= entry.offset);
@@ -916,7 +917,7 @@ impl<F: Fs> Inner<F> {
                     // Owed before the drop stops counting as pending, so
                     // whoever waits for no pending drop finds it owed.
                     self.owe_recount();
-                    results[at] = Err(err);
+                    log::warn!("a dropped table's dead bytes not added, recount owed: {err}");
                 }
             }
         }

@@ -236,13 +236,13 @@ fn with_table(options: Options) -> (MemFs, Store<MemFs>) {
 }
 
 /// A dropped table whose tree can't be walked owes a recount: the drop
-/// fails, its dead bytes are those a rebuild counts, and compaction still
-/// runs, asked for or on its own.
+/// reports Ok, its dead bytes are those a rebuild counts, and compaction
+/// still runs, asked for or on its own.
 #[test]
 fn a_dropped_table_that_cannot_be_walked_owes_a_recount_and_compaction_still_runs() {
     let (fs, store) = with_table(plain());
     fail_index_reads(&fs, true);
-    assert_eq!(injected(store.drop_table("a")), "injected read failure");
+    store.drop_table("a").unwrap();
     fail_index_reads(&fs, false);
     assert!(store.table_names().is_empty());
     assert!(store.dropping.none());
@@ -268,7 +268,7 @@ fn a_dropped_table_that_cannot_be_walked_owes_a_recount_and_compaction_still_run
         }
     });
     fail_index_reads(&fs, true);
-    assert_eq!(injected(store.drop_table("a")), "injected read failure");
+    store.drop_table("a").unwrap();
     fail_index_reads(&fs, false);
     store.set(key(b"wake"), value(b"up")).unwrap();
     assert!(unlisted.load(Ordering::Relaxed) > 0, "no compaction ran");
@@ -366,5 +366,37 @@ fn a_drop_owing_a_recount_during_a_repoint_leaves_it_to_the_compaction() {
     assert!(runs.load(Ordering::Relaxed) > 2);
     assert!(store.table_names().is_empty());
     assert!(!store.recount_owed.load(Ordering::Relaxed));
+    store.verify().unwrap();
+}
+
+fn set_in(table: u32, k: &[u8], v: &[u8]) -> crate::record::Op {
+    crate::record::Op::Set {
+        table,
+        key: key(k),
+        value: value(v),
+        compressed: false,
+    }
+}
+
+/// A drop is durable once its group is appended, so it reports Ok even
+/// when the dropped tree's pages can't be read to count its dead bytes,
+/// and a reopen finds the table gone.
+#[test]
+fn a_durable_drop_reports_ok_when_its_tree_cannot_be_walked() {
+    let (fs, store) = with_table(plain());
+    let armed = fail_once_decided(&fs, &store);
+    armed.store(true, Ordering::Relaxed);
+    let writes = vec![
+        Write::Batch(vec![set_in(3, &k(10), b"x")]),
+        Write::Drop { name: key(b"a") },
+    ];
+    let results = store.commit(&writes);
+    armed.store(false, Ordering::Relaxed);
+    fail_index_reads(&fs, false);
+    assert!(store.table_names().is_empty());
+    drop(store);
+    let store = Store::open_in(fs, Path::new(DIR), plain()).unwrap();
+    assert!(store.table_names().is_empty());
+    assert!(results.iter().all(Result::is_ok), "{results:?}");
     store.verify().unwrap();
 }
