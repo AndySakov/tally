@@ -172,10 +172,11 @@ impl<F: Fs> Inner<F> {
     }
 
     /// After a group that wrote something: wakes the store's thread if
-    /// compaction is due, or, without one, compacts on this thread unless a
-    /// compaction is running, then writes the parity of segments sealed
-    /// meanwhile. No compaction while automatic compaction is off after a
-    /// failure, or the store is poisoned: it would do nothing.
+    /// compaction is due or a recount is owed, which may make it due, or,
+    /// without one, compacts on this thread unless a compaction is running,
+    /// then writes the parity of segments sealed meanwhile. No compaction
+    /// while automatic compaction is off after a failure, or the store is
+    /// poisoned: it would do nothing.
     pub(super) fn after_group(&self) {
         if let Some(auto) = self.auto_compact
             && !self.auto_failed.load(Ordering::Relaxed)
@@ -189,7 +190,7 @@ impl<F: Fs> Inner<F> {
                 }
                 Some(background) => {
                     let (dead, len) = self.dead_and_len();
-                    if auto.is_due(dead, len) {
+                    if auto.is_due(dead, len) || self.recount_owed.load(Ordering::Acquire) {
                         hold(&background.signal).due = true;
                         background.wake.notify_one();
                     }

@@ -1030,16 +1030,20 @@ impl<F: Fs> Inner<F> {
 
     /// Compacts if automatic compaction is on and due, cleaning the
     /// segments with the most dead bytes until it no longer would be, and
-    /// returns whether it cleaned any. A failure is logged and turns
-    /// automatic compaction off until the next open; it is returned only
-    /// for `open`, which fails if it poisoned the store. After a write, the
-    /// write has already succeeded.
+    /// returns whether it cleaned any. A recount a dropped table owes runs
+    /// first, so what is due is judged from exact dead bytes. A failure is
+    /// logged and turns automatic compaction off until the next open; it
+    /// is returned only for `open`, which fails if it poisoned the store.
+    /// After a write, the write has already succeeded.
     pub(super) fn compact_if_due(&self, compacting: &Compacting) -> Result<bool, Error> {
         let Some(auto) = self.auto_compact else {
             return Ok(false);
         };
         if self.auto_failed.load(Ordering::Relaxed) || self.writable().is_err() {
             return Ok(false);
+        }
+        if self.recount_owed.load(Ordering::Acquire) {
+            drop(self.writer_counted(compacting));
         }
         let choose = |segments: &[Arc<Segment<F::File>>]| {
             let sizes: Vec<SegmentSize> = segments
