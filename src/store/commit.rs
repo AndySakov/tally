@@ -987,8 +987,11 @@ impl<F: Fs> Inner<F> {
         // Every node the group's reads and changes of the index reach is
         // read before anything is appended, and held until it is indexed,
         // so a read that fails fails the group while nothing is written.
-        // The keys it names are read before the history is held, so a
-        // transaction's begin never waits on a page.
+        // The keys its writes name are read before the history is held.
+        // Pops (`pop_in_group`) and `Group::take`'s catalog reads for
+        // Create, Drop and Rename still read pages while it is held, so a
+        // transaction's begin can wait on them; a read that fails there
+        // fails the group before the append all the same.
         let _held = Holding::start();
         let paged = |tables: &Tables, op: &Op| tables.tree(op.table()).is_some_and(Tree::paged);
         for op in writes.iter().flat_map(Write::ops) {
