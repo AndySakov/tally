@@ -1083,15 +1083,20 @@ impl<F: Fs> Inner<F> {
         let segments = self.segments();
         let mut count = self.live.load(Ordering::Relaxed);
         let mut tables = hold(&self.indexing);
+        let mut died = Vec::new();
         for (op, offset) in ops.into_iter().zip(offsets) {
-            if let Err(err) = self.indexed(&mut tables, &segments, op, offset, &mut count) {
+            if let Err(err) = self.indexed(&mut tables, op, offset, &mut count, &mut died) {
                 // The group is durable and the index can't show it: a
                 // reopen reads it from the log. Until then the index stays
-                // as published, so no part of the group is seen.
+                // as published, so no part of the group is seen, nor any
+                // of the dead bytes it would add.
                 *tables = self.tables().clone();
                 let err = self.poison(err);
                 return (failed(results, err), false);
             }
+        }
+        for (at, len) in died {
+            self.died(&segments, at, len);
         }
         for &(id, result) in &group.dropped {
             let published = self.recounts.load(Ordering::Relaxed);
@@ -1218,30 +1223,32 @@ impl<F: Fs> Inner<F> {
         Ok(Some((popped, value)))
     }
 
-    /// Updates `tree`, the dead bytes and `live`, the count of live keys,
-    /// for the record of `op`, now durable at `offset`. A Delete's key must
-    /// be live. Only the writer calls it.
+    /// Updates `tree` and `live`, the count of live keys, for the record
+    /// of `op`, now durable at `offset`, and adds the offset and length of
+    /// each record that died to `died`. A Delete's key must be live. Only
+    /// the writer calls it.
     fn indexed(
         &self,
         tables: &mut Tables,
-        segments: &[Arc<Segment<F::File>>],
         op: &Op,
         offset: u64,
         live: &mut u64,
+        died: &mut Vec<(u64, u64)>,
     ) -> Result<(), Error> {
         #[cfg(test)]
-        if self.fail_indexing.load(Ordering::Relaxed) {
+        if self.fail_indexing.load(Ordering::Relaxed) > 0
+            && self.fail_indexing.fetch_sub(1, Ordering::Relaxed) == 1
+        {
             return Err(Error::Io(io::Error::other("injected indexing failure")));
         }
-        let died = |at: u64, len: u64| self.died(segments, at, len);
         let counted = u64::from(op.table() == 0);
         match (op, index_op(tables, op, Entry::new(offset, op.fields()))?) {
-            (Op::Set { .. }, Some(old)) => died(old.offset, old.record_len()),
+            (Op::Set { .. }, Some(old)) => died.push((old.offset, old.record_len())),
             (Op::Set { .. }, None) => *live += counted,
             (Op::Delete { .. }, old) => {
                 let old = old.expect("deleted keys are live");
-                died(old.offset, old.record_len());
-                died(offset, op.fields().record_len());
+                died.push((old.offset, old.record_len()));
+                died.push((offset, op.fields().record_len()));
                 *live -= counted;
             }
         }

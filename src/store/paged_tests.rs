@@ -204,7 +204,7 @@ fn a_group_reads_every_page_it_changes_before_it_appends() {
 #[test]
 fn a_group_indexing_fails_after_its_append_poisons_and_a_reopen_reads_it() {
     let (fs, store) = paged(60);
-    store.fail_indexing.store(true, Ordering::Relaxed);
+    store.fail_indexing.store(1, Ordering::Relaxed);
     assert_eq!(
         injected(store.set(key(&k(30)), value(b"durable"))),
         "injected indexing failure"
@@ -398,5 +398,38 @@ fn a_durable_drop_reports_ok_when_its_tree_cannot_be_walked() {
     let store = Store::open_in(fs, Path::new(DIR), plain()).unwrap();
     assert!(store.table_names().is_empty());
     assert!(results.iter().all(Result::is_ok), "{results:?}");
+    store.verify().unwrap();
+}
+
+/// A group whose indexing fails at a later op, once it is durable, adds
+/// none of the dead bytes of the ops indexed before it: the index goes
+/// back to the one published, which they don't match. Only the frame of
+/// the group's Batch record, dead once appended, counts; the restored
+/// index covers none of the group's records, which a reopen indexes.
+#[test]
+fn a_group_whose_indexing_fails_at_a_later_op_adds_no_dead_bytes_for_the_ops_before_it() {
+    let (fs, store) = paged(60);
+    let dead = |store: &Store<MemFs>| {
+        store
+            .segments()
+            .iter()
+            .map(|s| s.dead())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(dead(&store), [0, 0, 0, 0]);
+    store.fail_indexing.store(3, Ordering::Relaxed);
+    let mut batch = crate::Batch::new();
+    batch.set(key(&k(10)), value(b"x"));
+    batch.delete(key(&k(20)));
+    batch.set(key(&k(30)), value(b"y"));
+    batch.set(key(&k(40)), value(b"z"));
+    assert_eq!(injected(store.write(batch)), "injected indexing failure");
+    assert_eq!(dead(&store), [0, 0, 0, 27]);
+    let rebuilt = dead_bytes(&store.segments(), &store.tables().clone()).unwrap();
+    assert_eq!(rebuilt, [0, 0, 0, 122]);
+    drop(store);
+    let store = Store::open_in(fs, Path::new(DIR), plain()).unwrap();
+    assert_eq!(get(&store, 10), Some(b"x".to_vec()));
+    assert_eq!(get(&store, 20), None);
     store.verify().unwrap();
 }

@@ -248,9 +248,10 @@ pub struct Inner<F: Fs> {
     /// before it appends.
     #[cfg(test)]
     validated: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
-    /// Indexing a group fails once it is durable.
+    /// Indexing the op this many from now fails, once its group is
+    /// durable; 0 for none.
     #[cfg(test)]
-    pub(crate) fail_indexing: AtomicBool,
+    pub(crate) fail_indexing: AtomicU64,
 }
 
 /// Log offsets from `base` to `end` that a compaction's copies may take.
@@ -937,7 +938,7 @@ impl<F: Fs> Inner<F> {
             #[cfg(test)]
             validated: std::sync::OnceLock::new(),
             #[cfg(test)]
-            fail_indexing: AtomicBool::new(false),
+            fail_indexing: AtomicU64::new(0),
         };
         if options.parity {
             let mut queue = hold(&store.unprotected);
