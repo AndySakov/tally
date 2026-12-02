@@ -491,6 +491,10 @@ struct Shared {
     state: Mutex<State>,
     /// The thread holding `state`, or 0.
     owner: AtomicU64,
+    /// Threads in `lock` past the re-entry check and not yet holding
+    /// `state`.
+    #[cfg(test)]
+    waiting: AtomicU64,
 }
 
 const _: () = {
@@ -566,7 +570,11 @@ impl MemFs {
         if self.0.owner.load(Ordering::Acquire) == me {
             panic!("MemFs re-entered");
         }
+        #[cfg(test)]
+        self.0.waiting.fetch_add(1, Ordering::AcqRel);
         let state = self.0.state.lock().unwrap_or_else(PoisonError::into_inner);
+        #[cfg(test)]
+        self.0.waiting.fetch_sub(1, Ordering::AcqRel);
         self.0.owner.store(me, Ordering::Release);
         Held {
             state,
@@ -577,6 +585,8 @@ impl MemFs {
     fn on(disk: Disk) -> MemFs {
         MemFs(Arc::new(Shared {
             owner: AtomicU64::new(0),
+            #[cfg(test)]
+            waiting: AtomicU64::new(0),
             state: Mutex::new(State {
                 disk,
                 steps: 0,
@@ -1146,30 +1156,35 @@ mod tests {
         let _ = file.write_all_at(b"abc", 0);
     }
 
+    static HOLDING: std::sync::Barrier = std::sync::Barrier::new(2);
+
+    /// Holds the disk, inside a write, from one meeting with the test's
+    /// thread to the next.
+    fn hold_the_disk(_: u64, _: &mut [u8]) {
+        HOLDING.wait();
+        HOLDING.wait();
+    }
+
     #[test]
-    fn threads_sharing_a_disk_wait_for_each_other_and_lose_no_write() {
+    fn a_call_from_another_thread_waits_for_the_thread_holding_the_disk() {
         let fs = MemFs::new();
-        let pages = fs.open_or_create_pages(Path::new("/pages")).unwrap();
+        let file = fs.open_or_create(Path::new("/f")).unwrap();
+        fs.tamper(Path::new("/f"), hold_the_disk);
         std::thread::scope(|scope| {
-            for (t, name) in [(0u8, "/a"), (1, "/b")] {
-                let (fs, pages) = (&fs, &pages);
-                scope.spawn(move || {
-                    let file = fs.open_or_create(Path::new(name)).unwrap();
-                    for i in 0..500u64 {
-                        file.write_all_at(&[b'a' + t], i).unwrap();
-                        pages
-                            .write_all_at(&[b'0' + t], 2 * i + u64::from(t))
-                            .unwrap();
-                        file.sync().unwrap();
-                    }
-                });
+            let writer = scope.spawn(|| file.write_all_at(b"abc", 0));
+            HOLDING.wait();
+            let reader = scope.spawn(|| fs.read(Path::new("/f")));
+            while fs.0.waiting.load(Ordering::Acquire) == 0 && !reader.is_finished() {
+                std::thread::yield_now();
             }
+            let waited = !reader.is_finished();
+            HOLDING.wait();
+            writer.join().unwrap().unwrap();
+            let read = reader.join();
+            assert!(waited, "the second thread did not wait: {read:?}");
+            assert!(read.unwrap().is_some());
         });
-        assert_eq!(fs.read(Path::new("/a")).unwrap(), vec![b'a'; 500]);
-        assert_eq!(fs.read(Path::new("/b")).unwrap(), vec![b'b'; 500]);
-        assert_eq!(fs.read(Path::new("/pages")).unwrap(), b"01".repeat(500));
-        assert_eq!(fs.calls().written, 2000);
-        assert_eq!(fs.calls().syncs, 1000);
+        assert_eq!(fs.read(Path::new("/f")).unwrap(), b"abc");
     }
 
     #[test]
