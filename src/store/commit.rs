@@ -17,7 +17,7 @@ use super::{
 };
 use crate::fs::{Fs, LogFile};
 use crate::hint;
-use crate::index::{Entry, Tree};
+use crate::index::{Entry, Holding, Tree};
 use crate::kv::MAX_KEY_LEN;
 use crate::manifest;
 use crate::options::SyncMode;
@@ -27,10 +27,6 @@ use crate::record::{
 };
 use crate::segment::{Segment, active_hint_name, create, hint_name, log_name};
 use crate::{Batch, Compression, Error, Key, Value};
-
-/// Why the writer's reads and changes of its trees never fail: no
-/// page of `tally.index` is read into them.
-const IN_MEMORY: &str = "the writer's trees are in memory";
 
 /// A write a caller asked for: one operation, or a batch.
 pub(crate) enum Write {
@@ -277,6 +273,41 @@ impl Queue {
     }
 }
 
+/// `results`, each failed with `err` unless it failed already.
+fn failed(results: Vec<Result<Done, Error>>, err: Error) -> Vec<Result<Done, Error>> {
+    let errors = each::<()>(err, results.len());
+    results
+        .into_iter()
+        .zip(errors)
+        .map(|(result, error)| result.and_then(|done| error.map(|()| done)))
+        .collect()
+}
+
+/// Applies `op`, whose record `entry` is, to `tables`: to its table's
+/// tree, and to the catalog for a catalog write. Returns the entry it
+/// replaced or removed. A Delete's key must be live.
+fn index_op(tables: &mut Tables, op: &Op, entry: Entry) -> Result<Option<Entry>, Error> {
+    let table = op.table();
+    let key = op.key().as_bytes();
+    if table == CATALOG || table == COUNTER {
+        let value = match op {
+            Op::Set { value, .. } => Some(value.as_bytes()),
+            Op::Delete { .. } => None,
+        };
+        tables.catalog_mut().apply(table, key, value);
+        if let (CATALOG, Some(value)) = (table, value) {
+            tables.add(u32::from_le_bytes(value.try_into().expect("4 bytes")));
+        }
+    }
+    let tree = tables
+        .tree_mut(table)
+        .expect("the leader checked the table");
+    match op {
+        Op::Set { .. } => tree.insert(key, entry),
+        Op::Delete { .. } => tree.remove(key),
+    }
+}
+
 /// `err` for each of `n` writes. `Error` isn't `Clone`: the first write
 /// gets `err` itself, and the rest an `Io` error with its kind and message.
 pub(super) fn each<T>(err: Error, n: usize) -> Vec<Result<T, Error>> {
@@ -320,6 +351,8 @@ pub(super) struct Group<'w> {
     created: BTreeSet<u32>,
     /// The tables the group dropped, and the result of each drop.
     pub(super) dropped: Vec<(u32, usize)>,
+    /// The first read of the index that failed, which fails the group.
+    failed: Option<Error>,
 }
 
 impl<'w> Group<'w> {
@@ -333,6 +366,7 @@ impl<'w> Group<'w> {
             catalog: None,
             created: BTreeSet::new(),
             dropped: Vec::new(),
+            failed: None,
         }
     }
 
@@ -365,11 +399,16 @@ impl<'w> Group<'w> {
         let key = op.key().as_bytes();
         let tagged = tagged(op.table(), key);
         let is_set = matches!(op, Op::Set { .. });
-        let was_live = self
-            .live
-            .get(&tagged)
-            .copied()
-            .unwrap_or_else(|| index.entry(op.table(), key).expect(IN_MEMORY).is_some());
+        let was_live = match self.live.get(&tagged) {
+            Some(&live) => live,
+            None => match index.entry(op.table(), key) {
+                Ok(found) => found.is_some(),
+                Err(err) => {
+                    self.failed.get_or_insert(err);
+                    return;
+                }
+            },
+        };
         if !is_set && !was_live {
             return;
         }
@@ -843,15 +882,17 @@ impl<F: Fs> Inner<F> {
 
     /// Adds the dead bytes of every table `results` dropped, in each
     /// segment no recount has counted them in since, then wakes compaction
-    /// if that makes it due. A drop whose tree can't be walked fails its
-    /// write. Every drop is released before compaction is woken, so no
-    /// thread waits for compaction holding a drop that compaction waits
-    /// for. The walks take no lock.
+    /// if that makes it due. A drop whose tree can't be walked is durable
+    /// all the same, so its write stays Ok, and owes a recount of every
+    /// segment's dead bytes, which runs before compaction is woken unless
+    /// `compacting` is held. Every drop
+    /// is released first, so no thread waits for compaction holding a drop
+    /// that compaction waits for. The walks take no lock.
     fn count_drops(&self, results: &mut [Result<Done, Error>]) {
         let mut drops = Vec::new();
-        for (at, result) in results.iter_mut().enumerate() {
+        for result in results.iter_mut() {
             if let Some(dropped) = result.as_mut().ok().and_then(|done| done.dropped.take()) {
-                drops.push((at, dropped));
+                drops.push(dropped);
             }
         }
         if drops.is_empty() {
@@ -861,7 +902,7 @@ impl<F: Fs> Inner<F> {
         self.between(Phase::Dropped);
         let segments = self.segments();
         let mut counted = Vec::with_capacity(drops.len());
-        for (at, dropped) in drops {
+        for dropped in drops {
             let mut dead = vec![0u64; segments.len()];
             let walked = dropped.tree.for_each(|_, entry| {
                 let after = segments.partition_point(|s| s.base <= entry.offset);
@@ -872,7 +913,12 @@ impl<F: Fs> Inner<F> {
             });
             match walked {
                 Ok(()) => counted.push((dropped, dead)),
-                Err(err) => results[at] = Err(err),
+                Err(err) => {
+                    // Owed before the drop stops counting as pending, so
+                    // whoever waits for no pending drop finds it owed.
+                    self.owe_recount();
+                    log::warn!("a dropped table's dead bytes not added, recount owed: {err}");
+                }
             }
         }
         {
@@ -886,6 +932,17 @@ impl<F: Fs> Inner<F> {
             }
         }
         drop(counted);
+        // Recounted before compaction judges what is due, unless a
+        // compaction or a parity write holds `compacting`: a recount
+        // between a repoint's runs would count its copies not yet pointed
+        // at as dead. Then it stays owed to the next `writer_counted`, a
+        // running compaction's once its repoint is done. The index no
+        // longer holds the dropped trees, so it needs none of their pages.
+        if self.recount_owed.load(Ordering::Acquire)
+            && let Some(compacting) = self.try_compacting()
+        {
+            drop(self.writer_counted(&compacting));
+        }
         self.after_group();
     }
 
@@ -927,6 +984,23 @@ impl<F: Fs> Inner<F> {
             return (each(err, writes.len()), false);
         }
         let tables = self.tables().clone();
+        // Every node the group's reads and changes of the index reach is
+        // read before anything is appended, and held until it is indexed,
+        // so a read that fails fails the group while nothing is written.
+        // The keys its writes name are read before the history is held.
+        // Pops (`pop_in_group`) and `Group::take`'s catalog reads for
+        // Create, Drop and Rename still read pages while it is held, so a
+        // transaction's begin can wait on them; a read that fails there
+        // fails the group before the append all the same.
+        let _held = Holding::start();
+        let paged = |tables: &Tables, op: &Op| tables.tree(op.table()).is_some_and(Tree::paged);
+        for op in writes.iter().flat_map(Write::ops) {
+            if paged(&tables, op)
+                && let Err(err) = tables.entry(op.table(), op.key().as_bytes())
+            {
+                return (each(err, writes.len()), false);
+            }
+        }
         let mut group = Group::new();
         let mut results = Vec::with_capacity(writes.len());
         let history = hold(&self.history);
@@ -978,35 +1052,51 @@ impl<F: Fs> Inner<F> {
             }));
         }
         drop(history);
+        if let Some(err) = group.failed.take() {
+            return (each(err, writes.len()), false);
+        }
+        let ops: Vec<&Op> = group.kept.iter().map(Kept::op).collect();
+        // Indexed once on a copy, so whatever indexing reads is held. A
+        // tree with no page reads nothing.
+        let mut trial = hold(&self.indexing).clone();
+        for op in &ops {
+            if paged(&trial, op)
+                && let Err(err) = index_op(&mut trial, op, Entry::new(0, op.fields()))
+            {
+                return (failed(results, err), false);
+            }
+        }
+        drop(trial);
         #[cfg(test)]
         if let Some(validated) = self.validated.get() {
             validated();
         }
-        if group.kept.is_empty() {
+        if ops.is_empty() {
             return (results, false);
         }
-        let ops: Vec<&Op> = group.kept.iter().map(Kept::op).collect();
         let offsets = match self.append(writing, &ops) {
             Ok(offsets) => offsets,
-            Err(err) => {
-                let mut errors = each(err, writes.len()).into_iter();
-                let results = results
-                    .into_iter()
-                    .map(|result| {
-                        let error = errors.next().expect("one for each write");
-                        result.and(error)
-                    })
-                    .collect();
-                return (results, false);
-            }
+            Err(err) => return (failed(results, err), false),
         };
         let at = offsets[0];
         let end = self.active().end();
         let segments = self.segments();
         let mut count = self.live.load(Ordering::Relaxed);
         let mut tables = hold(&self.indexing);
+        let mut died = Vec::new();
         for (op, offset) in ops.into_iter().zip(offsets) {
-            self.indexed(&mut tables, &segments, op, offset, &mut count);
+            if let Err(err) = self.indexed(&mut tables, op, offset, &mut count, &mut died) {
+                // The group is durable and the index can't show it: a
+                // reopen reads it from the log. Until then the index stays
+                // as published, so no part of the group is seen, nor any
+                // of the dead bytes it would add.
+                *tables = self.tables().clone();
+                let err = self.poison(err);
+                return (failed(results, err), false);
+            }
+        }
+        for (at, len) in died {
+            self.died(&segments, at, len);
         }
         for &(id, result) in &group.dropped {
             let published = self.recounts.load(Ordering::Relaxed);
@@ -1133,52 +1223,36 @@ impl<F: Fs> Inner<F> {
         Ok(Some((popped, value)))
     }
 
-    /// Updates `tree`, the dead bytes and `live`, the count of live keys,
-    /// for the record of `op`, now durable at `offset`. A Delete's key must
-    /// be live. Only the writer calls it.
+    /// Updates `tree` and `live`, the count of live keys, for the record
+    /// of `op`, now durable at `offset`, and adds the offset and length of
+    /// each record that died to `died`. A Delete's key must be live. Only
+    /// the writer calls it.
     fn indexed(
         &self,
         tables: &mut Tables,
-        segments: &[Arc<Segment<F::File>>],
         op: &Op,
         offset: u64,
         live: &mut u64,
-    ) {
-        let died = |at: u64, len: u64| self.died(segments, at, len);
-        let table = op.table();
-        let key = op.key().as_bytes();
-        let counted = u64::from(table == 0);
-        if table == CATALOG || table == COUNTER {
-            let value = match op {
-                Op::Set { value, .. } => Some(value.as_bytes()),
-                Op::Delete { .. } => None,
-            };
-            tables.catalog_mut().apply(table, key, value);
-            if let (CATALOG, Some(value)) = (table, value) {
-                tables.add(u32::from_le_bytes(value.try_into().expect("4 bytes")));
-            }
+        died: &mut Vec<(u64, u64)>,
+    ) -> Result<(), Error> {
+        #[cfg(test)]
+        if self.fail_indexing.load(Ordering::Relaxed) > 0
+            && self.fail_indexing.fetch_sub(1, Ordering::Relaxed) == 1
+        {
+            return Err(Error::Io(io::Error::other("injected indexing failure")));
         }
-        let tree = tables
-            .tree_mut(table)
-            .expect("the leader checked the table");
-        match op {
-            Op::Set { .. } => match tree
-                .insert(key, Entry::new(offset, op.fields()))
-                .expect(IN_MEMORY)
-            {
-                Some(old) => died(old.offset, old.record_len()),
-                None => *live += counted,
-            },
-            Op::Delete { .. } => {
-                let old = tree
-                    .remove(key)
-                    .expect(IN_MEMORY)
-                    .expect("deleted keys are live");
-                died(old.offset, old.record_len());
-                died(offset, op.fields().record_len());
+        let counted = u64::from(op.table() == 0);
+        match (op, index_op(tables, op, Entry::new(offset, op.fields()))?) {
+            (Op::Set { .. }, Some(old)) => died.push((old.offset, old.record_len())),
+            (Op::Set { .. }, None) => *live += counted,
+            (Op::Delete { .. }, old) => {
+                let old = old.expect("deleted keys are live");
+                died.push((old.offset, old.record_len()));
+                died.push((offset, op.fields().record_len()));
                 *live -= counted;
             }
         }
+        Ok(())
     }
 
     /// Adds `len` dead bytes to the segment holding `at`. A compaction

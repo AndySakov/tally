@@ -182,6 +182,9 @@ pub struct Inner<F: Fs> {
     recounts: AtomicU64,
     /// Dropped tables whose dead bytes their callers have yet to add.
     dropping: Arc<Dropping>,
+    /// A dropped table's dead bytes could not be added, so the next holder
+    /// of `writer_counted`, who holds `compacting`, recounts every segment's.
+    recount_owed: AtomicBool,
     /// Held by whoever appends to the log or changes its segments: the
     /// leader of a group of writes, a compaction for each change it makes
     /// to the list, or `verify`. Holds the offsets a running compaction has
@@ -245,6 +248,10 @@ pub struct Inner<F: Fs> {
     /// before it appends.
     #[cfg(test)]
     validated: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
+    /// Indexing the op this many from now fails, once its group is
+    /// durable; 0 for none.
+    #[cfg(test)]
+    pub(crate) fail_indexing: AtomicU64,
 }
 
 /// Log offsets from `base` to `end` that a compaction's copies may take.
@@ -916,6 +923,7 @@ impl<F: Fs> Inner<F> {
             last_sync_nanos: AtomicU64::new(0),
             recounts: AtomicU64::new(0),
             dropping: Arc::default(),
+            recount_owed: AtomicBool::new(false),
             poisoned: Arc::new(AtomicBool::new(false)),
             #[cfg(test)]
             commits: AtomicU64::new(0),
@@ -929,6 +937,8 @@ impl<F: Fs> Inner<F> {
             published_order: AtomicU64::new(0),
             #[cfg(test)]
             validated: std::sync::OnceLock::new(),
+            #[cfg(test)]
+            fail_indexing: AtomicU64::new(0),
         };
         if options.parity {
             let mut queue = hold(&store.unprotected);
@@ -939,7 +949,7 @@ impl<F: Fs> Inner<F> {
             }
         }
         let compacting = store.compacting();
-        store.count_dead(&store.writer())?;
+        store.count_dead(&compacting, &store.writer())?;
         if let Err(err) = store.compact_if_due(&compacting)
             && store.writable().is_err()
         {
@@ -975,8 +985,10 @@ impl<F: Fs> Inner<F> {
     }
 
     /// Sets each segment's dead bytes from the index: what no entry covers.
-    /// Sets none if the index points at more than a segment holds.
-    fn count_dead(&self, writing: &Writing) -> Result<(), Error> {
+    /// Sets none if the index points at more than a segment holds. Under
+    /// `compacting`, so never between the runs of a repoint, whose copies
+    /// not yet pointed at it would count as dead.
+    fn count_dead(&self, _: &Compacting, writing: &Writing) -> Result<(), Error> {
         let segments = self.segments();
         let tables = self.tables().clone();
         let dead = dead_bytes(&segments, &tables)?;
@@ -1045,6 +1057,26 @@ impl<F: Fs> Inner<F> {
     /// Where `key`'s latest Set record in `table` is, if it is live.
     pub(crate) fn entry(&self, table: u32, key: &[u8]) -> Result<Option<Entry>, Error> {
         self.tables().entry(table, key)
+    }
+
+    /// Writes every tree out to `tally.index` below its root and reads
+    /// them from there from now on, through a cache of `cache_bytes`, as a
+    /// checkpoint will leave them.
+    #[cfg(test)]
+    pub(crate) fn page_out(&self, cache_bytes: usize) -> Result<(), Error> {
+        let compacting = self.compacting();
+        let _writing = self.writer_counted(&compacting);
+        let mut tables = hold(&self.indexing);
+        let file = self
+            .fs
+            .open_or_create_pages(&self.dir.join("tally.index"))?;
+        let page_size = tables.tree(0).expect("table 0").page_size();
+        let pager = crate::index::Pager::new(file, page_size, cache_bytes);
+        let paged = tables.write_out(&pager)?;
+        crate::fs::PageFile::sync(pager.file())?;
+        *tables = paged;
+        self.publish(&tables);
+        Ok(())
     }
 
     /// Makes `tables` the index reads and snapshots take.
@@ -1132,20 +1164,34 @@ impl<F: Fs> Inner<F> {
     /// The writer lock, once every dropped table's dead bytes are added:
     /// its caller adds them after the drop is published, without a lock,
     /// and a drop is published under it, so they stay added while it is
-    /// held.
-    fn writer_counted(&self) -> Writing<'_> {
+    /// held. If a caller could not add them, every segment's are recounted
+    /// first.
+    fn writer_counted(&self, compacting: &Compacting) -> Writing<'_> {
         loop {
             self.dropping.wait();
             let writing = self.writer();
-            if self.dropping.none() {
-                return writing;
+            if !self.dropping.none() {
+                continue;
             }
+            if self.recount_owed.swap(false, Ordering::AcqRel)
+                && let Err(err) = self.count_dead(compacting, &writing)
+            {
+                self.recount_owed.store(true, Ordering::Release);
+                log::warn!("dead bytes not recounted after a dropped table's count failed: {err}");
+            }
+            return writing;
         }
     }
 
+    /// Marks the dead bytes of a dropped table as not added: the next
+    /// holder of `writer_counted` recounts them all.
+    fn owe_recount(&self) {
+        self.recount_owed.store(true, Ordering::Release);
+    }
+
     pub(crate) fn verify(&self) -> Result<(), Error> {
-        let _compacting = self.compacting();
-        let _writing = self.writer_counted();
+        let compacting = self.compacting();
+        let _writing = self.writer_counted(&compacting);
         let mismatch = |offset| Error::Corruption {
             offset,
             reason: CorruptionReason::IndexMismatch,
@@ -1226,6 +1272,8 @@ impl<F: Fs> Inner<F> {
 mod by_key_tests;
 #[cfg(test)]
 mod compression_tests;
+#[cfg(test)]
+mod paged_tests;
 #[cfg(test)]
 mod parity_tests;
 #[cfg(test)]

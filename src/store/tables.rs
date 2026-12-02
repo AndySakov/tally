@@ -144,6 +144,22 @@ impl Tables {
         std::iter::once((0, &self.default)).chain(self.named.iter().map(|(&id, tree)| (id, tree)))
     }
 
+    /// Every tree written out to pages of `pager` below its root, read
+    /// through it from now on, as a checkpoint will leave them.
+    #[cfg(test)]
+    pub(crate) fn write_out<P>(&self, pager: &Arc<crate::index::Pager<P>>) -> Result<Tables, Error>
+    where
+        P: crate::fs::PageFile + Send + Sync + 'static,
+    {
+        let mut next = crate::index::FIRST_PAGE;
+        let mut out = self.clone();
+        for (table, tree) in self.trees() {
+            let paged = crate::index::write_out(tree, pager, table, &mut next)?;
+            *out.tree_mut(table).expect("a table it has") = paged;
+        }
+        Ok(out)
+    }
+
     /// Calls `f` with every entry of every table, until it fails.
     pub(crate) fn for_each(
         &self,

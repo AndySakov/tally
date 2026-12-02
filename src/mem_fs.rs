@@ -49,12 +49,13 @@
 
 #![cfg_attr(not(test), allow(dead_code))]
 
-use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::TryLockError;
 use std::io::{self, ErrorKind, Read};
+use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::fs::sealed::Sealed;
 use crate::fs::{Fs, LogFile, PageFile};
@@ -484,7 +485,57 @@ pub(crate) struct Calls {
 type Tamper = fn(u64, &mut [u8]);
 
 #[derive(Clone)]
-pub struct MemFs(Rc<RefCell<State>>);
+pub struct MemFs(Arc<Shared>);
+
+struct Shared {
+    state: Mutex<State>,
+    /// The thread holding `state`, or 0.
+    owner: AtomicU64,
+    /// Threads in `lock` past the re-entry check and not yet holding
+    /// `state`.
+    #[cfg(test)]
+    waiting: AtomicU64,
+}
+
+const _: () = {
+    const fn shared<T: Send + Sync>() {}
+    shared::<MemFs>();
+    shared::<MemFile>();
+    shared::<MemPages>();
+};
+
+static THREADS: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+    /// This thread's number, never 0.
+    static THREAD: u64 = THREADS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// `State`, held by this thread until dropped.
+struct Held<'a> {
+    state: MutexGuard<'a, State>,
+    owner: &'a AtomicU64,
+}
+
+impl Deref for Held<'_> {
+    type Target = State;
+
+    fn deref(&self) -> &State {
+        &self.state
+    }
+}
+
+impl DerefMut for Held<'_> {
+    fn deref_mut(&mut self) -> &mut State {
+        &mut self.state
+    }
+}
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        self.owner.store(0, Ordering::Release);
+    }
+}
 
 impl Default for MemFs {
     fn default() -> Self {
@@ -512,32 +563,56 @@ impl MemFs {
         MemFs::on(snapshot.after(cut))
     }
 
+    /// The state, once no other thread holds it. A call into the file
+    /// system from within one of its own calls on this thread panics.
+    fn lock(&self) -> Held<'_> {
+        let me = THREAD.with(|me| *me);
+        if self.0.owner.load(Ordering::Acquire) == me {
+            panic!("MemFs re-entered");
+        }
+        #[cfg(test)]
+        self.0.waiting.fetch_add(1, Ordering::AcqRel);
+        let state = self.0.state.lock().unwrap_or_else(PoisonError::into_inner);
+        #[cfg(test)]
+        self.0.waiting.fetch_sub(1, Ordering::AcqRel);
+        self.0.owner.store(me, Ordering::Release);
+        Held {
+            state,
+            owner: &self.0.owner,
+        }
+    }
+
     fn on(disk: Disk) -> MemFs {
-        MemFs(Rc::new(RefCell::new(State {
-            disk,
-            steps: 0,
-            cut_before: None,
-            snapshot: None,
-            free: None,
-            syncs_left: None,
-            fail_one_sync: false,
-            dir_syncs_left: None,
-            skip_dir_syncs: false,
-            skip_after_dir_sync_failure: false,
-            calls: Calls::default(),
-            failures: 0,
-            dir_syncs: 0,
-            fail_truncates: false,
-            removes_left: None,
-            tamper: None,
-            unreadable: None,
-            read: BTreeMap::new(),
-        })))
+        MemFs(Arc::new(Shared {
+            owner: AtomicU64::new(0),
+            #[cfg(test)]
+            waiting: AtomicU64::new(0),
+            state: Mutex::new(State {
+                disk,
+                steps: 0,
+                cut_before: None,
+                snapshot: None,
+                free: None,
+                syncs_left: None,
+                fail_one_sync: false,
+                dir_syncs_left: None,
+                skip_dir_syncs: false,
+                skip_after_dir_sync_failure: false,
+                calls: Calls::default(),
+                failures: 0,
+                dir_syncs: 0,
+                fail_truncates: false,
+                removes_left: None,
+                tamper: None,
+                unreadable: None,
+                read: BTreeMap::new(),
+            }),
+        }))
     }
 
     /// Writes `bytes` to `path` and makes it durable, directories included.
     pub(crate) fn put(&self, path: &Path, bytes: &[u8]) {
-        let mut state = self.0.borrow_mut();
+        let mut state = self.lock();
         let disk = &mut state.disk;
         for dir in path.ancestors().skip(1) {
             disk.dirs.insert(dir.to_path_buf());
@@ -555,7 +630,7 @@ impl MemFs {
 
     /// The current contents of `path`, if it exists.
     pub fn read(&self, path: &Path) -> Option<Vec<u8>> {
-        let state = self.0.borrow();
+        let state = self.lock();
         let ino = *state.disk.files.get(path)?;
         Some(state.disk.inodes[ino].data.clone())
     }
@@ -563,35 +638,35 @@ impl MemFs {
     /// From now on, writes can add only `bytes` more, or any amount for
     /// `None`.
     pub(crate) fn limit_free_space(&self, bytes: Option<u64>) {
-        self.0.borrow_mut().free = bytes;
+        self.lock().free = bytes;
     }
 
     pub(crate) fn fail_syncs(&self, fail: bool) {
-        let mut state = self.0.borrow_mut();
+        let mut state = self.lock();
         state.syncs_left = fail.then_some(0);
         state.fail_one_sync = false;
     }
 
     pub(crate) fn fail_syncs_after(&self, n: usize) {
-        let mut state = self.0.borrow_mut();
+        let mut state = self.lock();
         state.syncs_left = Some(n);
         state.fail_one_sync = false;
     }
 
     pub(crate) fn fail_one_sync_after(&self, n: usize) {
-        let mut state = self.0.borrow_mut();
+        let mut state = self.lock();
         state.syncs_left = Some(n);
         state.fail_one_sync = true;
     }
 
     pub(crate) fn fail_removes_after(&self, n: usize) {
-        self.0.borrow_mut().removes_left = Some(n);
+        self.lock().removes_left = Some(n);
     }
 
     /// From now on, `tamper` changes the bytes of each write to the file
     /// at `path`, given the write's offset.
     pub(crate) fn tamper(&self, path: &Path, tamper: Tamper) {
-        self.0.borrow_mut().tamper = Some((path.to_path_buf(), tamper));
+        self.lock().tamper = Some((path.to_path_buf(), tamper));
     }
 
     /// From now on, reads of `range` of the file at `path` fail, as a bad
@@ -608,7 +683,7 @@ impl MemFs {
     }
 
     fn fail_reads_of(&self, path: &Path, range: std::ops::Range<u64>, whole: bool) {
-        let mut state = self.0.borrow_mut();
+        let mut state = self.lock();
         let ino = state.disk.files[path];
         state.unreadable = Some((ino, range, whole));
     }
@@ -616,47 +691,47 @@ impl MemFs {
     /// The bad range of inode `ino`, if it has one, and whether reads that
     /// touch it fail whole.
     fn unreadable(&self, ino: usize) -> Option<(std::ops::Range<u64>, bool)> {
-        let state = self.0.borrow();
+        let state = self.lock();
         let (bad, range, whole) = state.unreadable.as_ref()?;
         (*bad == ino).then(|| (range.clone(), *whole))
     }
 
     pub(crate) fn fail_dir_syncs(&self, fail: bool) {
-        self.0.borrow_mut().dir_syncs_left = fail.then_some(0);
+        self.lock().dir_syncs_left = fail.then_some(0);
     }
 
     pub(crate) fn fail_dir_syncs_after(&self, n: usize) {
-        let mut state = self.0.borrow_mut();
+        let mut state = self.lock();
         state.dir_syncs_left = Some(n);
         state.skip_after_dir_sync_failure = false;
     }
 
     pub(crate) fn fail_one_dir_sync_after(&self, n: usize) {
-        let mut state = self.0.borrow_mut();
+        let mut state = self.lock();
         state.dir_syncs_left = Some(n);
         state.skip_after_dir_sync_failure = true;
     }
 
     pub(crate) fn calls(&self) -> Calls {
-        self.0.borrow().calls
+        self.lock().calls
     }
 
     pub(crate) fn failures(&self) -> u64 {
-        self.0.borrow().failures
+        self.lock().failures
     }
 
     pub(crate) fn skip_dir_syncs(&self, skip: bool) {
-        self.0.borrow_mut().skip_dir_syncs = skip;
+        self.lock().skip_dir_syncs = skip;
     }
 
     pub(crate) fn fail_truncates(&self, fail: bool) {
-        self.0.borrow_mut().fail_truncates = fail;
+        self.lock().fail_truncates = fail;
     }
 
     /// How much of a `len`-byte write at `offset` into a file of `size`
     /// bytes fits, taking the space it adds to the file.
     fn take_space(&self, offset: u64, len: usize, size: u64) -> usize {
-        let mut state = self.0.borrow_mut();
+        let mut state = self.lock();
         state.calls.written += len as u64;
         let Some(free) = &mut state.free else {
             return len;
@@ -673,47 +748,47 @@ impl MemFs {
     }
 
     fn free_space(&self, bytes: u64) {
-        if let Some(free) = &mut self.0.borrow_mut().free {
+        if let Some(free) = &mut self.lock().free {
             *free += bytes;
         }
     }
 
     pub(crate) fn cut_before(&self, step: u64) {
-        self.0.borrow_mut().cut_before = Some(step);
+        self.lock().cut_before = Some(step);
     }
 
     /// The directory syncs that have succeeded.
     pub(crate) fn dir_syncs(&self) -> u64 {
-        self.0.borrow().dir_syncs
+        self.lock().dir_syncs
     }
 
     /// The bytes read so far from the file at `path`.
     pub(crate) fn bytes_read(&self, path: &Path) -> u64 {
-        let state = self.0.borrow();
+        let state = self.lock();
         let ino = state.disk.files[path];
         state.read.get(&ino).copied().unwrap_or(0)
     }
 
     fn count_read(&self, ino: usize, bytes: usize) {
-        *self.0.borrow_mut().read.entry(ino).or_default() += bytes as u64;
+        *self.lock().read.entry(ino).or_default() += bytes as u64;
     }
 
     pub(crate) fn steps(&self) -> u64 {
-        self.0.borrow().steps
+        self.lock().steps
     }
 
     pub(crate) fn snapshot(&self) -> Option<Disk> {
-        self.0.borrow().snapshot.clone()
+        self.lock().snapshot.clone()
     }
 
     /// The disk as it is now, to cut the power at this moment.
     pub(crate) fn disk(&self) -> Disk {
-        self.0.borrow().disk.clone()
+        self.lock().disk.clone()
     }
 
     /// Counts one step, snapshotting first if the cut is due.
     fn step(&self) {
-        let mut state = self.0.borrow_mut();
+        let mut state = self.lock();
         state.steps += 1;
         if state.cut_before == Some(state.steps) {
             state.snapshot = Some(state.disk.clone());
@@ -728,7 +803,7 @@ impl MemFs {
     }
 
     fn with_inode<T>(&self, ino: usize, f: impl FnOnce(&mut Inode) -> T) -> T {
-        f(&mut self.0.borrow_mut().disk.inodes[ino])
+        f(&mut self.lock().disk.inodes[ino])
     }
 }
 
@@ -740,7 +815,7 @@ impl Fs for MemFs {
 
     fn create_dir(&self, path: &Path) -> io::Result<()> {
         self.step();
-        let mut state = self.0.borrow_mut();
+        let mut state = self.lock();
         let disk = &mut state.disk;
         disk.has_dir(path.parent().ok_or(ErrorKind::AlreadyExists)?)?;
         if disk.dirs.contains(path) || disk.files.contains_key(path) {
@@ -751,11 +826,11 @@ impl Fs for MemFs {
     }
 
     fn open_or_create(&self, path: &Path) -> io::Result<MemFile> {
-        if let Some(&ino) = self.0.borrow().disk.files.get(path) {
+        if let Some(&ino) = self.lock().disk.files.get(path) {
             return Ok(self.file(ino));
         }
         self.step();
-        let mut state = self.0.borrow_mut();
+        let mut state = self.lock();
         let disk = &mut state.disk;
         disk.has_dir(path.parent().ok_or(ErrorKind::InvalidInput)?)?;
         disk.inodes.push(Inode::default());
@@ -769,8 +844,7 @@ impl Fs for MemFs {
 
     fn open_existing(&self, path: &Path) -> io::Result<MemFile> {
         let ino = *self
-            .0
-            .borrow()
+            .lock()
             .disk
             .files
             .get(path)
@@ -788,7 +862,7 @@ impl Fs for MemFs {
 
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
         self.step();
-        let mut state = self.0.borrow_mut();
+        let mut state = self.lock();
         let disk = &mut state.disk;
         assert_eq!(from.parent(), to.parent(), "renames stay in one directory");
         let ino = disk.files.remove(from).ok_or(ErrorKind::NotFound)?;
@@ -802,7 +876,7 @@ impl Fs for MemFs {
 
     fn remove(&self, path: &Path) -> io::Result<()> {
         self.step();
-        let mut state = self.0.borrow_mut();
+        let mut state = self.lock();
         state.calls.removes += 1;
         match &mut state.removes_left {
             Some(0) => {
@@ -820,7 +894,7 @@ impl Fs for MemFs {
     }
 
     fn list(&self, path: &Path) -> io::Result<Vec<String>> {
-        let state = self.0.borrow();
+        let state = self.lock();
         state.disk.has_dir(path)?;
         Ok(state
             .disk
@@ -835,7 +909,7 @@ impl Fs for MemFs {
     /// creations, replacements, renames away and removals all land together.
     fn sync_dir(&self, path: &Path) -> io::Result<()> {
         self.step();
-        let mut state = self.0.borrow_mut();
+        let mut state = self.lock();
         state.calls.dir_syncs += 1;
         match &mut state.dir_syncs_left {
             Some(0) => {
@@ -894,7 +968,7 @@ impl MemFile {
         let fits = self.fs.take_space(offset, buf.len(), size);
         let mut bytes = buf[..fits].to_vec();
         {
-            let state = self.fs.0.borrow();
+            let state = self.fs.lock();
             if let Some((path, tamper)) = &state.tamper
                 && state.disk.files.get(path) == Some(&self.ino)
             {
@@ -950,7 +1024,7 @@ impl LogFile for MemFile {
 
     fn set_len(&self, len: u64) -> io::Result<()> {
         self.fs.step();
-        if self.fs.0.borrow().fail_truncates {
+        if self.fs.lock().fail_truncates {
             return Err(io::Error::other("injected truncate failure"));
         }
         let cut = self.fs.with_inode(self.ino, |inode| {
@@ -968,7 +1042,7 @@ impl LogFile for MemFile {
     fn sync(&self) -> io::Result<()> {
         self.fs.step();
         let failed = {
-            let mut state = self.fs.0.borrow_mut();
+            let mut state = self.fs.lock();
             state.calls.syncs += 1;
             match &mut state.syncs_left {
                 Some(0) => {
@@ -1064,6 +1138,54 @@ impl Read for MemReader<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        static REENTERED: std::cell::RefCell<Option<MemFs>> = const { std::cell::RefCell::new(None) };
+    }
+
+    #[test]
+    #[should_panic(expected = "MemFs re-entered")]
+    fn a_call_from_within_a_call_on_the_same_thread_panics() {
+        fn read_back(_: u64, _: &mut [u8]) {
+            REENTERED.with(|fs| fs.borrow().as_ref().unwrap().read(Path::new("/f")));
+        }
+        let fs = MemFs::new();
+        REENTERED.with(|reentered| *reentered.borrow_mut() = Some(fs.clone()));
+        let file = fs.open_or_create(Path::new("/f")).unwrap();
+        fs.tamper(Path::new("/f"), read_back);
+        let _ = file.write_all_at(b"abc", 0);
+    }
+
+    static HOLDING: std::sync::Barrier = std::sync::Barrier::new(2);
+
+    /// Holds the disk, inside a write, from one meeting with the test's
+    /// thread to the next.
+    fn hold_the_disk(_: u64, _: &mut [u8]) {
+        HOLDING.wait();
+        HOLDING.wait();
+    }
+
+    #[test]
+    fn a_call_from_another_thread_waits_for_the_thread_holding_the_disk() {
+        let fs = MemFs::new();
+        let file = fs.open_or_create(Path::new("/f")).unwrap();
+        fs.tamper(Path::new("/f"), hold_the_disk);
+        std::thread::scope(|scope| {
+            let writer = scope.spawn(|| file.write_all_at(b"abc", 0));
+            HOLDING.wait();
+            let reader = scope.spawn(|| fs.read(Path::new("/f")));
+            while fs.0.waiting.load(Ordering::Acquire) == 0 && !reader.is_finished() {
+                std::thread::yield_now();
+            }
+            let waited = !reader.is_finished();
+            HOLDING.wait();
+            writer.join().unwrap().unwrap();
+            let read = reader.join();
+            assert!(waited, "the second thread did not wait: {read:?}");
+            assert!(read.unwrap().is_some());
+        });
+        assert_eq!(fs.read(Path::new("/f")).unwrap(), b"abc");
+    }
 
     #[test]
     fn a_write_that_does_not_fit_lands_what_does() {

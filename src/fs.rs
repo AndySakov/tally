@@ -18,7 +18,7 @@ pub(crate) mod sealed {
 /// Directories, and the files in them.
 pub trait Fs: sealed::Sealed {
     type File: LogFile;
-    type Pages: PageFile;
+    type Pages: PageFile + Send + Sync + 'static;
 
     /// Creates the directory `path`. Fails with `AlreadyExists` if it exists.
     /// The new name is durable only after `sync_dir` on the parent.

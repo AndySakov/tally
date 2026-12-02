@@ -25,10 +25,20 @@ mod free;
 pub(crate) mod fuzz;
 mod meta;
 mod page;
+mod pager;
 #[cfg(test)]
 mod reference;
 
 use page::PageRef;
+pub(crate) use pager::Holding;
+#[cfg(test)]
+pub(crate) use pager::Pager;
+#[cfg(test)]
+pub(crate) use pager::write_out;
+
+/// The first page of `tally.index` a node can take.
+#[cfg(test)]
+pub(crate) const FIRST_PAGE: u32 = page::FIRST_DATA;
 
 /// Decodes `bytes`, padded with zeros to `page_size`, as each kind of
 /// page of `tally.index`, and as they are as a state, and checks that what
@@ -102,9 +112,10 @@ struct Keys {
     heads: Vec<u64>,
     bytes: Vec<u8>,
     ends: Vec<u32>,
-    /// How many leading bytes every key shares, the first key's: all they
-    /// share after an insert, a split or a merge, and no more than that
-    /// after a removal.
+    /// How many leading bytes of the first key every key shares. A split
+    /// or a merge makes it all they share. An insert only shortens it and a
+    /// removal keeps it, so once a removal has left the keys sharing more,
+    /// it can stay below all they share until the next split or merge.
     prefix: usize,
 }
 
@@ -605,7 +616,8 @@ fn split_full_branch(
 
 /// Removes `key` below `node`. Every node it could change is read on the
 /// way down, the neighbour a child would merge with too, so an error
-/// leaves the tree as it was. A child that shares its entries with a
+/// leaves the tree as it was, but the neighbour stays a page unless it
+/// merges or shares. A child that shares its entries with a
 /// neighbour changes the key between them, which can be longer, so a
 /// branch can outgrow its page and split, as an insert splits it.
 fn remove(
@@ -629,10 +641,9 @@ fn remove(
     };
     let i = keys.rank(key);
     let l = if i + 1 < children.len() { i } else { i - 1 };
-    for side in [l, l + 1] {
-        let (lo, hi) = bounds(keys, side, lower, upper);
-        children[side].node_mut(cx, height - 1, lo, hi)?;
-    }
+    let other = if i == l { l + 1 } else { l };
+    let (lo, hi) = bounds(keys, other, lower, upper);
+    let neighbour = children[other].node(cx, height - 1, lo, hi)?;
     let (lo, hi) = bounds(keys, i, lower, upper);
     let child = children[i].node_mut(cx, height - 1, lo, hi)?;
     let (old, split) = remove(child, key, cx, height - 1, lo, hi)?;
@@ -645,7 +656,16 @@ fn remove(
             keys.insert(i, &least);
             children.insert(i + 1, Child::Node(right));
         }
-        None if underfull => rebalance(keys, children, l, cx.page_size),
+        None if underfull => {
+            // Kept as a page until it changes, so an unchanged neighbour
+            // is not written again.
+            if let Child::Page(_) = children[other] {
+                children[other] = Child::Node(neighbour);
+            } else {
+                drop(neighbour);
+            }
+            rebalance(keys, children, l, cx.page_size);
+        }
         None => {}
     }
     if !node.overfull(cx.page_size) {
@@ -831,6 +851,16 @@ impl Tree {
 
     pub(crate) fn len(&self) -> u64 {
         self.len
+    }
+
+    /// Whether any of its nodes is on a page.
+    pub(crate) fn paged(&self) -> bool {
+        self.pages.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn page_size(&self) -> usize {
+        self.page_size
     }
 
     pub(crate) fn get(&self, key: &[u8]) -> Result<Option<Entry>, Error> {
@@ -1484,7 +1514,7 @@ impl Index {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::ops::RangeBounds;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -2799,6 +2829,38 @@ mod tests {
         assert_eq!(tree.height, 0);
     }
 
+    /// The nodes in memory at or below `node`, reading no page.
+    fn in_memory(node: &Node) -> usize {
+        match node {
+            Node::Leaf { .. } => 1,
+            Node::Branch { children, .. } => {
+                1 + children
+                    .iter()
+                    .map(|child| match child {
+                        Child::Node(node) => in_memory(node),
+                        Child::Page(_) => 0,
+                    })
+                    .sum::<usize>()
+            }
+        }
+    }
+
+    #[test]
+    fn a_removal_that_does_not_rebalance_keeps_its_neighbours_as_pages() {
+        let mut tree = Tree::default();
+        for i in 0..200u64 {
+            let key = format!("{i:04}");
+            tree.insert(key.as_bytes(), entry(key.as_bytes(), i))
+                .unwrap();
+        }
+        let (mut tree, _pages) = evict(&tree, 0);
+        assert_eq!(in_memory(&tree.root), 1);
+        assert_eq!(tree.remove(b"0100").unwrap().unwrap().offset, 100);
+        // The root and the path down to the key's leaf, nothing beside it.
+        assert_eq!((tree.height, in_memory(&tree.root)), (2, 3));
+        assert_eq!(tree.get(b"0101").unwrap().unwrap().offset, 101);
+    }
+
     #[test]
     fn concat_of_nothing_is_an_empty_tree() {
         let tree = Tree::concat(vec![Tree::default(), Tree::default()]);
@@ -2809,5 +2871,104 @@ mod tests {
     #[test]
     fn an_entry_is_16_bytes() {
         assert_eq!(size_of::<Entry>(), 16);
+    }
+
+    /// Each key and its head, checked against the prefix the keys keep.
+    fn heads_match(keys: &Keys) -> Result<(), TestCaseError> {
+        for j in 0..keys.len() {
+            prop_assert!(keys.get(j).starts_with(keys.common()));
+            prop_assert_eq!(keys.heads[j], head(&keys.get(j)[keys.prefix..]));
+        }
+        Ok(())
+    }
+
+    proptest! {
+        /// Inserts, removals, replacements, splits and merges of keys that
+        /// share long runs of one byte, against a set: every key and head
+        /// matches, and a search for any key, prefix of a key, or key one
+        /// byte off finds what the set's does.
+        #[test]
+        fn keys_search_as_a_sorted_set_does(
+            ops in prop::collection::vec(
+                (0u8..6, 0usize..64, 0usize..24, prop::collection::vec(0..2u8, 0..10)),
+                1..200,
+            ),
+        ) {
+            let mut keys = Keys::default();
+            let mut set: BTreeSet<Vec<u8>> = BTreeSet::new();
+            for (op, idx, stem, suffix) in ops {
+                let k: Vec<u8> = [vec![1u8; stem], suffix].concat();
+                match op {
+                    0 | 1 => {
+                        if !set.contains(&k) {
+                            keys.insert(keys.below(&k), &k);
+                            set.insert(k);
+                        }
+                    }
+                    2 if !set.is_empty() => {
+                        let i = idx % set.len();
+                        let gone = set.iter().nth(i).unwrap().clone();
+                        set.remove(&gone);
+                        keys.remove(i);
+                    }
+                    3 if !set.is_empty() => {
+                        let v: Vec<_> = set.iter().cloned().collect();
+                        let i = idx % v.len();
+                        let sorts_at_i =
+                            (i == 0 || v[i - 1] < k) && (i + 1 == v.len() || k < v[i + 1]);
+                        if sorts_at_i {
+                            set.remove(&v[i]);
+                            set.insert(k.clone());
+                            keys.replace(i, &k);
+                        }
+                    }
+                    4 if set.len() >= 2 => {
+                        let right = keys.split_off(idx % (set.len() + 1));
+                        heads_match(&keys)?;
+                        heads_match(&right)?;
+                        keys.append(&right);
+                    }
+                    _ => keys.refresh(),
+                }
+                let v: Vec<_> = set.iter().cloned().collect();
+                prop_assert_eq!(keys.len(), v.len());
+                for (j, key) in v.iter().enumerate() {
+                    prop_assert_eq!(keys.get(j), &key[..]);
+                }
+                heads_match(&keys)?;
+                let mut probes: Vec<Vec<u8>> = vec![vec![], vec![0], vec![1], vec![2], vec![255]];
+                for key in &v {
+                    for l in 0..=key.len() {
+                        let mut p = key[..l].to_vec();
+                        probes.push(p.clone());
+                        for b in [0u8, 1, 2, 255] {
+                            p.push(b);
+                            probes.push(p.clone());
+                            p.pop();
+                        }
+                        if l < key.len() {
+                            let mut q = key[..=l].to_vec();
+                            if q[l] > 0 {
+                                q[l] -= 1;
+                                probes.push(q.clone());
+                                q[l] += 1;
+                            }
+                            q[l] = q[l].wrapping_add(1);
+                            probes.push(q);
+                        }
+                    }
+                }
+                for p in probes {
+                    prop_assert_eq!(
+                        keys.search(&p),
+                        v.binary_search(&p),
+                        "probe {:?} keys {:?} prefix {}",
+                        p,
+                        v,
+                        keys.prefix
+                    );
+                }
+            }
+        }
     }
 }

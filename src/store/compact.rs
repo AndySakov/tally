@@ -297,7 +297,7 @@ impl<F: Fs> Inner<F> {
     /// lands in a segment being cleaned, and each is newer than the copies.
     pub(super) fn clean(
         &self,
-        _: &Compacting,
+        compacting: &Compacting,
         choose: impl FnOnce(&[Arc<Segment<F::File>>]) -> Vec<u64>,
     ) -> Result<bool, Error> {
         let (segments, chosen, base) = {
@@ -376,7 +376,7 @@ impl<F: Fs> Inner<F> {
                     self.roll(&writing, base)?;
                 }
                 drop(writing);
-                return self.remove_cleaned(&chosen, None, dropped_delete);
+                return self.remove_cleaned(compacting, &chosen, None, dropped_delete);
             }
             Ok(None) => {
                 drop(discard());
@@ -465,26 +465,39 @@ impl<F: Fs> Inner<F> {
                 // walk of the index, as `open` without the hint would read
                 // them: newer than what they copy.
                 self.repoint_by_walk(&output, &moved, written - carried)?;
-                {
-                    // The cleaned segments stay in use, so they are listed
-                    // again.
-                    let _writing = self.writer();
-                    let kept: Vec<u64> = self.segments().iter().map(|s| s.base).collect();
-                    if let Err(unlisted) = manifest::write(&self.fs, &self.dir, &kept) {
-                        self.poison(unlisted);
-                    }
-                }
-                let _ = remove_if_present(&self.fs, &hint_path);
-                if let Err(recount) = self.count_dead(&self.writer()) {
-                    log::warn!("dead bytes not recounted after a failed compaction: {recount}");
-                }
+                self.keep_cleaned(compacting, Some(&hint_path));
                 return Err(err);
             }
         };
-        self.repoint(&output, &hint_file, &moved, written - carried)?;
+        if let Err(err) = self.repoint(&output, &hint_file, &moved, written - carried) {
+            // Some keys may still point into the cleaned segments.
+            self.keep_cleaned(compacting, None);
+            return Err(err);
+        }
         #[cfg(test)]
         self.between(Phase::Repointed);
-        self.remove_cleaned(&chosen, Some(listed), dropped_delete)
+        self.remove_cleaned(compacting, &chosen, Some(listed), dropped_delete)
+    }
+
+    /// Lists the segments a compaction cleaned again, since they stay in
+    /// use, removes the copy's hint at `hint_path` if it is bad, and
+    /// recounts the dead bytes, which the copies left unpointed add to.
+    /// A recount that fails is owed to the next `writer_counted`.
+    fn keep_cleaned(&self, compacting: &Compacting, hint_path: Option<&Path>) {
+        {
+            let _writing = self.writer();
+            let kept: Vec<u64> = self.segments().iter().map(|s| s.base).collect();
+            if let Err(unlisted) = manifest::write(&self.fs, &self.dir, &kept) {
+                self.poison(unlisted);
+            }
+        }
+        if let Some(hint_path) = hint_path {
+            let _ = remove_if_present(&self.fs, hint_path);
+        }
+        if let Err(recount) = self.count_dead(compacting, &self.writer()) {
+            self.owe_recount();
+            log::warn!("dead bytes not recounted after a failed compaction: {recount}");
+        }
     }
 
     /// Removes the `chosen` segments, whose live records are all in a copy
@@ -492,6 +505,7 @@ impl<F: Fs> Inner<F> {
     /// without them, if it has since the compaction began.
     fn remove_cleaned(
         &self,
+        compacting: &Compacting,
         chosen: &[u64],
         listed: Option<Segments<F::File>>,
         dropped_delete: bool,
@@ -523,7 +537,7 @@ impl<F: Fs> Inner<F> {
         let kept = {
             // Out of the list in one step, so a write past `stop_percent`
             // does not wait for their removals.
-            let writing = self.writer_counted();
+            let writing = self.writer_counted(compacting);
             self.writable()?;
             // Their records are all dead once every live one is copied and
             // repointed.
