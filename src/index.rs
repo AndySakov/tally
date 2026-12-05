@@ -13,13 +13,15 @@
 
 use std::cmp::Ordering;
 use std::ops::Bound;
-use std::sync::Arc;
+use std::sync::atomic::{self, AtomicU64};
+use std::sync::{Arc, OnceLock};
 use std::{mem, thread};
 
 use crate::Error;
 use crate::record::{self, Fields};
 
 mod cache;
+mod checkpoint;
 mod free;
 #[cfg(fuzzing)]
 pub(crate) mod fuzz;
@@ -29,6 +31,7 @@ mod pager;
 #[cfg(test)]
 mod reference;
 
+pub(crate) use checkpoint::{Checkpoints, Clean, Frozen};
 use page::PageRef;
 pub(crate) use pager::Holding;
 #[cfg(test)]
@@ -352,22 +355,232 @@ impl Keys {
     }
 }
 
+/// A node of a tree, and which page it is or replaces.
+struct Node {
+    body: Body,
+    id: Arc<NodeId>,
+}
+
 /// A branch has one key fewer than children: key `i` is at most every key
 /// in child `i + 1`'s subtree, and above every key in child `i`'s. Every
 /// leaf is at the same depth, and only the root may be empty.
 #[derive(Clone)]
-enum Node {
+enum Body {
     Leaf { keys: Keys, entries: Vec<Entry> },
     Branch { keys: Keys, children: Vec<Child> },
 }
 
-/// A branch's child: in memory, or a page of `tally.index` not read yet.
+/// What a checkpoint needs to know of a node in memory: the page a
+/// checkpoint wrote it to, if one has, and else the page it replaces,
+/// which the checkpoint that writes it frees (DESIGN 6.3).
+struct NodeId {
+    /// The page and generation a checkpoint wrote it to, packed, or 0.
+    written: AtomicU64,
+    origin: Origin,
+    /// The freezes its tree had been through when it was made. A node made
+    /// before the last freeze may be in the frozen tree, and be written by
+    /// the checkpoint running.
+    born: u64,
+}
+
+/// The page a node in memory replaces.
+#[derive(Clone)]
+enum Origin {
+    None,
+    Page(PageRef),
+    /// The page of a node made before the last freeze, which the
+    /// checkpoint running may write: that page once it has, else that
+    /// node's origin.
+    Of(Arc<NodeId>),
+}
+
+/// A branch's child: in memory, or a page of `tally.index`, with the
+/// branch it holds once read, kept for as long as the node holding it.
+/// A leaf's is never filled: leaves go through the pager's cache.
 #[derive(Clone)]
 enum Child {
     Node(Arc<Node>),
     #[cfg_attr(not(test), allow(dead_code))]
-    Page(PageRef),
+    Page(PageRef, OnceLock<Arc<Node>>),
 }
+
+impl Child {
+    fn page(at: PageRef, held: Option<Arc<Node>>) -> Child {
+        let slot = OnceLock::new();
+        if let Some(held) = held {
+            let _ = slot.set(held);
+        }
+        Child::Page(at, slot)
+    }
+}
+
+/// `NodeId::written` of an empty root a checkpoint took: it has no page,
+/// and the page it replaced is freed.
+const EMPTY: u64 = u64::MAX;
+
+fn pack(at: PageRef) -> u64 {
+    u64::from(at.page) << 32 | u64::from(at.generation)
+}
+
+impl NodeId {
+    fn new(origin: Origin, born: u64) -> Arc<NodeId> {
+        Arc::new(NodeId {
+            written: AtomicU64::new(0),
+            origin,
+            born,
+        })
+    }
+
+    /// The id of a node read from page `at`, or kept as it once a
+    /// checkpoint wrote it.
+    fn clean(at: PageRef) -> Arc<NodeId> {
+        Arc::new(NodeId {
+            written: AtomicU64::new(pack(at)),
+            origin: Origin::None,
+            born: 0,
+        })
+    }
+
+    fn written(&self) -> Option<PageRef> {
+        match self.written.load(atomic::Ordering::Acquire) {
+            0 | EMPTY => None,
+            packed => Some(PageRef {
+                page: (packed >> 32) as u32,
+                generation: packed as u32,
+            }),
+        }
+    }
+
+    fn set_written(&self, at: Option<PageRef>) {
+        self.written
+            .store(at.map_or(0, pack), atomic::Ordering::Release);
+    }
+
+    /// Whether a checkpoint wrote it or took it as an empty root.
+    fn taken(&self) -> bool {
+        self.written.load(atomic::Ordering::Acquire) != 0
+    }
+
+    fn set_empty(&self) {
+        self.written.store(EMPTY, atomic::Ordering::Release);
+    }
+
+    /// The origin of a node that replaces this one in a tree that has
+    /// been through `epoch` freezes.
+    fn replaced(self: &Arc<Self>, epoch: u64) -> Origin {
+        if self.born < epoch || self.taken() {
+            Origin::Of(Arc::clone(self))
+        } else {
+            self.origin.clone()
+        }
+    }
+}
+
+impl Origin {
+    /// The page it names now.
+    fn page(&self) -> Option<PageRef> {
+        let mut origin = self;
+        loop {
+            match origin {
+                Origin::None => return None,
+                Origin::Page(at) => return Some(*at),
+                Origin::Of(id) => match id.written.load(atomic::Ordering::Acquire) {
+                    0 => origin = &id.origin,
+                    EMPTY => return None,
+                    _ => return id.written(),
+                },
+            }
+        }
+    }
+}
+
+/// The node `node` holds, to change: in place if no other version holds
+/// it, else a copy put in its place that replaces it. A node a checkpoint
+/// wrote is changed only as a node that replaces its page.
+fn touch(node: &mut Arc<Node>, epoch: u64) -> &mut Node {
+    if Arc::get_mut(node).is_none() {
+        let copy = Node {
+            body: node.body.clone(),
+            id: NodeId::new(node.id.replaced(epoch), epoch),
+        };
+        *node = Arc::new(copy);
+    }
+    let node = Arc::get_mut(node).expect("no other version holds it");
+    if node.id.taken() {
+        node.id = NodeId::new(node.id.replaced(epoch), epoch);
+    }
+    node
+}
+
+/// What a tree's changes unlinked from it since the last freeze, for the
+/// next checkpoint to free: a list each version shares the start of, so
+/// cloning it is O(1).
+#[derive(Clone, Default)]
+pub(crate) struct Unlinked(Option<Arc<Link>>);
+
+struct Link {
+    gone: Gone,
+    next: Option<Arc<Link>>,
+}
+
+/// Something unlinked: a node, as the page it is or replaces, or a whole
+/// tree, dropped.
+#[derive(Clone)]
+enum Gone {
+    Node(Origin),
+    Tree(Tree),
+}
+
+impl Drop for Link {
+    fn drop(&mut self) {
+        let mut next = self.next.take();
+        while let Some(link) = next {
+            match Arc::try_unwrap(link) {
+                Ok(mut link) => next = link.next.take(),
+                Err(_) => break,
+            }
+        }
+    }
+}
+
+impl Unlinked {
+    fn push(&mut self, gone: Gone) {
+        if let Gone::Node(Origin::None) = gone {
+            return;
+        }
+        let next = self.0.take();
+        self.0 = Some(Arc::new(Link { gone, next }));
+    }
+
+    /// Adds `tree`, dropped, so all its pages are freed.
+    pub(crate) fn push_tree(&mut self, tree: Tree) {
+        self.push(Gone::Tree(tree));
+    }
+
+    /// Adds every item of `other`.
+    pub(crate) fn append(&mut self, other: Unlinked) {
+        for gone in other.items() {
+            self.push(gone);
+        }
+    }
+
+    fn items(&self) -> Vec<Gone> {
+        let mut items = Vec::new();
+        let mut link = self.0.as_deref();
+        while let Some(at) = link {
+            items.push(at.gone.clone());
+            link = at.next.as_deref();
+        }
+        items.reverse();
+        items
+    }
+}
+
+/// How many freezes a version of the index came after. The checkpoints
+/// keep each one's `Arc`, so they can tell when no version from before a
+/// freeze is left (DESIGN 5.2).
+#[derive(Debug)]
+pub(crate) struct Epoch(pub(crate) u64);
 
 /// Reads the nodes of a tree's pages.
 trait Load: Send + Sync {
@@ -387,6 +600,9 @@ trait Load: Send + Sync {
 struct Cx<'t> {
     page_size: usize,
     pages: Option<&'t dyn Load>,
+    /// The freezes the tree has been through, which a node it makes is
+    /// born at.
+    epoch: u64,
 }
 
 impl Cx<'_> {
@@ -404,7 +620,7 @@ impl Cx<'_> {
 }
 
 impl Child {
-    /// The child, read from its page if it is one.
+    /// The child, read from its page if it is one. A branch read is kept.
     fn node(
         &self,
         cx: Cx<'_>,
@@ -414,12 +630,21 @@ impl Child {
     ) -> Result<Arc<Node>, Error> {
         match self {
             Child::Node(node) => Ok(Arc::clone(node)),
-            Child::Page(at) => cx.load(*at, height, lower, upper),
+            Child::Page(at, held) => {
+                if let Some(node) = held.get() {
+                    return Ok(Arc::clone(node));
+                }
+                let node = cx.load(*at, height, lower, upper)?;
+                if height > 0 {
+                    let _ = held.set(Arc::clone(&node));
+                }
+                Ok(node)
+            }
         }
     }
 
     /// The child, read from its page first if it is one, kept in memory so
-    /// it can change.
+    /// it can change: a page becomes a node that replaces it.
     fn node_mut(
         &mut self,
         cx: Cx<'_>,
@@ -427,12 +652,25 @@ impl Child {
         lower: Option<&[u8]>,
         upper: Option<&[u8]>,
     ) -> Result<&mut Arc<Node>, Error> {
-        if let Child::Page(at) = *self {
-            *self = Child::Node(cx.load(at, height, lower, upper)?);
+        if let Child::Page(at, _) = self {
+            let at = *at;
+            let read = self.node(cx, height, lower, upper)?;
+            *self = Child::Node(Arc::new(Node {
+                body: read.body.clone(),
+                id: NodeId::new(Origin::Page(at), cx.epoch),
+            }));
         }
         match self {
             Child::Node(node) => Ok(node),
-            Child::Page(_) => unreachable!("read above"),
+            Child::Page(..) => unreachable!("read above"),
+        }
+    }
+
+    /// What a checkpoint frees once this is no longer in its tree.
+    fn gone(&self, epoch: u64) -> Gone {
+        match self {
+            Child::Node(node) => Gone::Node(node.id.replaced(epoch)),
+            Child::Page(at, _) => Gone::Node(Origin::Page(*at)),
         }
     }
 }
@@ -455,25 +693,35 @@ fn bounds<'k>(
 }
 
 impl Node {
+    fn new(body: Body, born: u64) -> Node {
+        Node {
+            body,
+            id: NodeId::new(Origin::None, born),
+        }
+    }
+
     fn len(&self) -> usize {
-        match self {
-            Node::Leaf { entries, .. } => entries.len(),
-            Node::Branch { children, .. } => children.len(),
+        match &self.body {
+            Body::Leaf { entries, .. } => entries.len(),
+            Body::Branch { children, .. } => children.len(),
         }
     }
 
     fn empty() -> Node {
-        Node::Leaf {
-            keys: Keys::default(),
-            entries: Vec::new(),
-        }
+        Node::new(
+            Body::Leaf {
+                keys: Keys::default(),
+                entries: Vec::new(),
+            },
+            0,
+        )
     }
 
     /// The bytes it takes as a page.
     fn size(&self) -> usize {
-        match self {
-            Node::Leaf { keys, entries } => page::leaf_size(entries.len(), keys.bytes.len()),
-            Node::Branch { keys, children } => page::branch_size(children.len(), keys.bytes.len()),
+        match &self.body {
+            Body::Leaf { keys, entries } => page::leaf_size(entries.len(), keys.bytes.len()),
+            Body::Branch { keys, children } => page::branch_size(children.len(), keys.bytes.len()),
         }
     }
 
@@ -486,9 +734,9 @@ impl Node {
     /// Whether it no longer fits a page and can split: into leaves of a key
     /// or more, or branches of 2 children or more.
     fn overfull(&self, page_size: usize) -> bool {
-        let least = match self {
-            Node::Leaf { .. } => 2,
-            Node::Branch { .. } => 4,
+        let least = match &self.body {
+            Body::Leaf { .. } => 2,
+            Body::Branch { .. } => 4,
         };
         self.size() > page_size && self.len() >= least
     }
@@ -542,9 +790,9 @@ fn insert(
     lower: Option<&[u8]>,
     upper: Option<&[u8]>,
 ) -> Result<(Option<Entry>, Split), Error> {
-    let node = Arc::make_mut(node);
-    match node {
-        Node::Leaf { keys, entries } => match keys.search(key) {
+    let node = touch(node, cx.epoch);
+    match &mut node.body {
+        Body::Leaf { keys, entries } => match keys.search(key) {
             Ok(i) => return Ok((Some(mem::replace(&mut entries[i], entry)), None)),
             Err(i) => {
                 keys.insert(i, key);
@@ -552,7 +800,7 @@ fn insert(
                 entries.insert(i, entry);
             }
         },
-        Node::Branch { keys, children } => {
+        Body::Branch { keys, children } => {
             let i = keys.rank(key);
             let (lo, hi) = bounds(keys, i, lower, upper);
             let child = children[i].node_mut(cx, height - 1, lo, hi)?;
@@ -566,30 +814,33 @@ fn insert(
             if !node.overfull(cx.page_size) {
                 return Ok((old, None));
             }
-            let Node::Branch { keys, children } = node else {
+            let Body::Branch { keys, children } = &mut node.body else {
                 unreachable!("matched above");
             };
             let appended = i + 2 == children.len();
-            return Ok((old, Some(split_full_branch(keys, children, appended))));
+            return Ok((
+                old,
+                Some(split_full_branch(keys, children, appended, cx.epoch)),
+            ));
         }
     }
     if !node.overfull(cx.page_size) {
         return Ok((None, None));
     }
-    let Node::Leaf { keys, entries } = node else {
+    let Body::Leaf { keys, entries } = &mut node.body else {
         unreachable!("matched above");
     };
     let appended = keys.search(key).ok();
     let at = split_leaf(keys, appended);
     let right_keys = keys.split_off(at);
     let least = right_keys.get(0).to_vec();
-    let right = Node::Leaf {
+    let right = Body::Leaf {
         keys: right_keys,
         entries: entries.split_off(at),
     };
     keys.shrink();
     entries.shrink_to_fit();
-    Ok((None, Some((least, Arc::new(right)))))
+    Ok((None, Some((least, Arc::new(Node::new(right, cx.epoch))))))
 }
 
 /// Splits an overfull branch, keeping the left part, and returns the key
@@ -598,6 +849,7 @@ fn split_full_branch(
     keys: &mut Keys,
     children: &mut Vec<Child>,
     appended: bool,
+    epoch: u64,
 ) -> (Vec<u8>, Arc<Node>) {
     let at = split_branch(keys, children.len(), appended);
     let right_children = children.split_off(at);
@@ -607,11 +859,11 @@ fn split_full_branch(
     right_keys.refresh();
     keys.shrink();
     children.shrink_to_fit();
-    let right = Node::Branch {
+    let right = Body::Branch {
         keys: right_keys,
         children: right_children,
     };
-    (up, Arc::new(right))
+    (up, Arc::new(Node::new(right, epoch)))
 }
 
 /// Removes `key` below `node`. Every node it could change is read on the
@@ -619,7 +871,9 @@ fn split_full_branch(
 /// leaves the tree as it was, but the neighbour stays a page unless it
 /// merges or shares. A child that shares its entries with a
 /// neighbour changes the key between them, which can be longer, so a
-/// branch can outgrow its page and split, as an insert splits it.
+/// branch can outgrow its page and split, as an insert splits it. A child
+/// merged away goes on `unlinked`.
+#[allow(clippy::too_many_arguments)]
 fn remove(
     node: &mut Arc<Node>,
     key: &[u8],
@@ -627,10 +881,11 @@ fn remove(
     height: u8,
     lower: Option<&[u8]>,
     upper: Option<&[u8]>,
+    unlinked: &mut Unlinked,
 ) -> Result<(Option<Entry>, Split), Error> {
-    let node = Arc::make_mut(node);
-    let Node::Branch { keys, children } = node else {
-        let Node::Leaf { keys, entries } = node else {
+    let node = touch(node, cx.epoch);
+    let Body::Branch { keys, children } = &mut node.body else {
+        let Body::Leaf { keys, entries } = &mut node.body else {
             unreachable!("a node is a leaf or a branch");
         };
         let Ok(i) = keys.search(key) else {
@@ -646,7 +901,7 @@ fn remove(
     let neighbour = children[other].node(cx, height - 1, lo, hi)?;
     let (lo, hi) = bounds(keys, i, lower, upper);
     let child = children[i].node_mut(cx, height - 1, lo, hi)?;
-    let (old, split) = remove(child, key, cx, height - 1, lo, hi)?;
+    let (old, split) = remove(child, key, cx, height - 1, lo, hi, unlinked)?;
     let Some(old) = old else {
         return Ok((None, None));
     };
@@ -659,43 +914,56 @@ fn remove(
         None if underfull => {
             // Kept as a page until it changes, so an unchanged neighbour
             // is not written again.
-            if let Child::Page(_) = children[other] {
-                children[other] = Child::Node(neighbour);
+            if let Child::Page(at, _) = &children[other] {
+                children[other] = Child::Node(Arc::new(Node {
+                    body: neighbour.body.clone(),
+                    id: NodeId::new(Origin::Page(*at), cx.epoch),
+                }));
             } else {
                 drop(neighbour);
             }
-            rebalance(keys, children, l, cx.page_size);
+            if let Some(merged) = rebalance(keys, children, l, cx) {
+                unlinked.push(merged.gone(cx.epoch));
+            }
         }
         None => {}
     }
     if !node.overfull(cx.page_size) {
         return Ok((Some(old), None));
     }
-    let Node::Branch { keys, children } = node else {
+    let Body::Branch { keys, children } = &mut node.body else {
         unreachable!("matched above");
     };
-    Ok((Some(old), Some(split_full_branch(keys, children, false))))
+    Ok((
+        Some(old),
+        Some(split_full_branch(keys, children, false, cx.epoch)),
+    ))
 }
 
-/// The node child `i` holds, which a removal read into memory.
-fn held(child: &mut Child) -> &mut Node {
+/// The node `child` holds, which a removal read into memory, to change.
+fn held(child: &mut Child, epoch: u64) -> &mut Node {
     match child {
-        Child::Node(node) => Arc::make_mut(node),
-        Child::Page(_) => unreachable!("a removal reads both neighbours first"),
+        Child::Node(node) => touch(node, epoch),
+        Child::Page(..) => unreachable!("a removal reads both neighbours first"),
     }
 }
 
 /// Merges children `l` and `l + 1` of a branch, or shares their entries
-/// out evenly by bytes if they would not fit in one page.
-fn rebalance(keys: &mut Keys, children: &mut Vec<Child>, l: usize, page_size: usize) {
+/// out evenly by bytes if they would not fit in one page. Returns the
+/// child merged away, if they merged.
+fn rebalance(keys: &mut Keys, children: &mut Vec<Child>, l: usize, cx: Cx<'_>) -> Option<Child> {
+    let page_size = cx.page_size;
     let (lefts, rights) = children.split_at_mut(l + 1);
-    match (held(&mut lefts[l]), held(&mut rights[0])) {
+    match (
+        &mut held(&mut lefts[l], cx.epoch).body,
+        &mut held(&mut rights[0], cx.epoch).body,
+    ) {
         (
-            Node::Leaf {
+            Body::Leaf {
                 keys: lk,
                 entries: le,
             },
-            Node::Leaf {
+            Body::Leaf {
                 keys: rk,
                 entries: re,
             },
@@ -707,15 +975,15 @@ fn rebalance(keys: &mut Keys, children: &mut Vec<Child>, l: usize, page_size: us
                 *rk = lk.split_off(at);
                 *re = le.split_off(at);
                 keys.replace(l, rk.get(0));
-                return;
+                return None;
             }
         }
         (
-            Node::Branch {
+            Body::Branch {
                 keys: lk,
                 children: lc,
             },
-            Node::Branch {
+            Body::Branch {
                 keys: rk,
                 children: rc,
             },
@@ -731,13 +999,13 @@ fn rebalance(keys: &mut Keys, children: &mut Vec<Child>, l: usize, page_size: us
                 right_keys.remove(0);
                 right_keys.refresh();
                 *rk = right_keys;
-                return;
+                return None;
             }
         }
         _ => unreachable!("every leaf is at the same depth"),
     }
     keys.remove(l);
-    children.remove(l + 1);
+    Some(children.remove(l + 1))
 }
 
 /// Calls `f` with the keys and entries of the leaf where `key` belongs,
@@ -752,14 +1020,14 @@ fn leaf_mut(
     upper: Option<&[u8]>,
     f: &mut impl FnMut(&Keys, &mut [Entry], Option<&[u8]>),
 ) -> Result<(), Error> {
-    match Arc::make_mut(node) {
-        Node::Branch { keys, children } => {
+    match &mut touch(node, cx.epoch).body {
+        Body::Branch { keys, children } => {
             let i = keys.rank(key);
             let (lo, hi) = bounds(keys, i, lower, upper);
             let child = children[i].node_mut(cx, height - 1, lo, hi)?;
             leaf_mut(child, key, cx, height - 1, lo, hi, f)
         }
-        Node::Leaf { keys, entries } => {
+        Body::Leaf { keys, entries } => {
             #[cfg(test)]
             reached_leaf();
             f(keys, entries, upper);
@@ -770,9 +1038,9 @@ fn leaf_mut(
 
 /// The keys and entries of a leaf.
 fn leaf(node: &Node) -> (&Keys, &[Entry]) {
-    match node {
-        Node::Leaf { keys, entries } => (keys, entries),
-        Node::Branch { .. } => unreachable!("a descent ends at a leaf"),
+    match &node.body {
+        Body::Leaf { keys, entries } => (keys, entries),
+        Body::Branch { .. } => unreachable!("a descent ends at a leaf"),
     }
 }
 
@@ -794,7 +1062,7 @@ type Steps = Vec<(Arc<Node>, usize)>;
 fn path_bounds(steps: &Steps) -> (Option<&[u8]>, Option<&[u8]>) {
     let (mut lower, mut upper) = (None, None);
     for (node, i) in steps.iter().rev() {
-        let Node::Branch { keys, .. } = &**node else {
+        let Body::Branch { keys, .. } = &node.body else {
             unreachable!("steps are through branches");
         };
         if lower.is_none() && *i > 0 {
@@ -817,6 +1085,9 @@ pub(crate) struct Tree {
     height: u8,
     page_size: usize,
     pages: Option<Arc<dyn Load>>,
+    epoch: Arc<Epoch>,
+    /// What its changes unlinked since the last freeze.
+    unlinked: Unlinked,
 }
 
 impl std::fmt::Debug for Tree {
@@ -839,6 +1110,8 @@ impl Tree {
             height: 0,
             page_size,
             pages: None,
+            epoch: Arc::new(Epoch(0)),
+            unlinked: Unlinked::default(),
         }
     }
 
@@ -846,6 +1119,7 @@ impl Tree {
         Cx {
             page_size: self.page_size,
             pages: self.pages.as_deref(),
+            epoch: self.epoch.0,
         }
     }
 
@@ -859,6 +1133,10 @@ impl Tree {
     }
 
     #[cfg(test)]
+    pub(crate) fn height(&self) -> u8 {
+        self.height
+    }
+
     pub(crate) fn page_size(&self) -> usize {
         self.page_size
     }
@@ -866,13 +1144,13 @@ impl Tree {
     pub(crate) fn get(&self, key: &[u8]) -> Result<Option<Entry>, Error> {
         let mut node = &*self.root;
         loop {
-            match node {
-                Node::Leaf { keys, entries } => {
+            match &node.body {
+                Body::Leaf { keys, entries } => {
                     return Ok(keys.search(key).ok().map(|i| entries[i]));
                 }
-                Node::Branch { keys, children } => match &children[keys.rank(key)] {
+                Body::Branch { keys, children } => match &children[keys.rank(key)] {
                     Child::Node(child) => node = child,
-                    Child::Page(_) => return self.get_paged(key),
+                    Child::Page(..) => return self.get_paged(key),
                 },
             }
         }
@@ -882,7 +1160,7 @@ impl Tree {
     fn get_paged(&self, key: &[u8]) -> Result<Option<Entry>, Error> {
         let mut steps: Steps = Vec::new();
         let mut node = Arc::clone(&self.root);
-        while let Node::Branch { keys, .. } = &*node {
+        while let Body::Branch { keys, .. } = &node.body {
             let i = keys.rank(key);
             steps.push((node, i));
             node = self.step(&steps)?;
@@ -894,17 +1172,12 @@ impl Tree {
     /// The child the last of `steps` takes.
     fn step(&self, steps: &Steps) -> Result<Arc<Node>, Error> {
         let (node, i) = steps.last().expect("a step");
-        let Node::Branch { children, .. } = &**node else {
+        let Body::Branch { children, .. } = &node.body else {
             unreachable!("steps are through branches");
         };
-        match &children[*i] {
-            Child::Node(child) => Ok(Arc::clone(child)),
-            Child::Page(at) => {
-                let (lower, upper) = path_bounds(steps);
-                let height = self.height - steps.len() as u8;
-                self.cx().load(*at, height, lower, upper)
-            }
-        }
+        let (lower, upper) = path_bounds(steps);
+        let height = self.height - steps.len() as u8;
+        children[*i].node(self.cx(), height, lower, upper)
     }
 
     /// Points `key` at `entry`, returning the entry it replaced.
@@ -912,6 +1185,7 @@ impl Tree {
         let cx = Cx {
             page_size: self.page_size,
             pages: self.pages.as_deref(),
+            epoch: self.epoch.0,
         };
         let (old, split) = insert(&mut self.root, key, entry, cx, self.height, None, None)?;
         self.grow(split);
@@ -929,10 +1203,11 @@ impl Tree {
         let mut keys = Keys::default();
         keys.push(&least);
         let left = mem::replace(&mut self.root, Arc::new(Node::empty()));
-        self.root = Arc::new(Node::Branch {
+        let root = Body::Branch {
             keys,
             children: vec![Child::Node(left), Child::Node(right)],
-        });
+        };
+        self.root = Arc::new(Node::new(root, self.epoch.0));
         self.height += 1;
     }
 
@@ -944,16 +1219,26 @@ impl Tree {
         let cx = Cx {
             page_size: self.page_size,
             pages: self.pages.as_deref(),
+            epoch: self.epoch.0,
         };
-        let (old, split) = remove(&mut self.root, key, cx, self.height, None, None)?;
-        let only = match &*self.root {
-            Node::Branch { children, .. } if children.len() == 1 => {
+        let (old, split) = remove(
+            &mut self.root,
+            key,
+            cx,
+            self.height,
+            None,
+            None,
+            &mut self.unlinked,
+        )?;
+        let only = match &self.root.body {
+            Body::Branch { children, .. } if children.len() == 1 => {
                 Some(children[0].node(cx, self.height - 1, None, None)?)
             }
             _ => None,
         };
         if let Some(only) = only {
-            self.root = only;
+            let gone = mem::replace(&mut self.root, only);
+            self.unlinked.push(Gone::Node(gone.id.replaced(cx.epoch)));
             self.height -= 1;
         }
         self.grow(split);
@@ -977,21 +1262,21 @@ impl Tree {
             upper: Option<&[u8]>,
             f: &mut impl FnMut(&[u8], &Entry) -> Result<(), Error>,
         ) -> Result<(), Error> {
-            match node {
-                Node::Leaf { keys, entries } => {
+            match &node.body {
+                Body::Leaf { keys, entries } => {
                     #[cfg(test)]
                     reached_leaf();
                     for (i, entry) in entries.iter().enumerate() {
                         f(keys.get(i), entry)?;
                     }
                 }
-                Node::Branch { keys, children } => {
+                Body::Branch { keys, children } => {
                     for (i, child) in children.iter().enumerate() {
                         let (lo, hi) = bounds(keys, i, lower, upper);
                         match child {
                             Child::Node(child) => walk(child, cx, height - 1, lo, hi, f)?,
-                            Child::Page(at) => {
-                                let child = cx.load(*at, height - 1, lo, hi)?;
+                            Child::Page(..) => {
+                                let child = child.node(cx, height - 1, lo, hi)?;
                                 walk(&child, cx, height - 1, lo, hi, f)?;
                             }
                         }
@@ -1009,12 +1294,12 @@ impl Tree {
         let mut steps: Steps = Vec::new();
         let mut node = Arc::clone(&self.root);
         loop {
-            let i = match &*node {
-                Node::Branch { keys, .. } => match lower {
+            let i = match &node.body {
+                Body::Branch { keys, .. } => match lower {
                     Bound::Unbounded => 0,
                     Bound::Included(key) | Bound::Excluded(key) => keys.rank(key),
                 },
-                Node::Leaf { keys, entries } => {
+                Body::Leaf { keys, entries } => {
                     let at = keys.first_within(lower);
                     if at < entries.len() {
                         return Ok(Some((node, at)));
@@ -1036,7 +1321,7 @@ impl Tree {
             }
         }
         let mut node = self.step(&steps)?;
-        while matches!(&*node, Node::Branch { .. }) {
+        while matches!(&node.body, Body::Branch { .. }) {
             steps.push((node, 0));
             node = self.step(&steps)?;
         }
@@ -1049,12 +1334,12 @@ impl Tree {
         let mut steps: Steps = Vec::new();
         let mut node = Arc::clone(&self.root);
         loop {
-            let i = match &*node {
-                Node::Branch { keys, children } => match upper {
+            let i = match &node.body {
+                Body::Branch { keys, children } => match upper {
                     Bound::Unbounded => children.len() - 1,
                     Bound::Included(key) | Bound::Excluded(key) => keys.rank(key),
                 },
-                Node::Leaf { keys, .. } => {
+                Body::Leaf { keys, .. } => {
                     let within = keys.within(upper);
                     if within > 0 {
                         return Ok(Some((node, within)));
@@ -1075,7 +1360,7 @@ impl Tree {
             }
         }
         let mut node = self.step(&steps)?;
-        while let Node::Branch { children, .. } = &*node {
+        while let Body::Branch { children, .. } = &node.body {
             let last = children.len() - 1;
             steps.push((node, last));
             node = self.step(&steps)?;
@@ -1192,6 +1477,7 @@ impl Tree {
         let cx = Cx {
             page_size: self.page_size,
             pages: self.pages.as_deref(),
+            epoch: self.epoch.0,
         };
         let mut bytes = 0;
         for key in changed {
@@ -1227,7 +1513,7 @@ impl Tree {
         while i < keys.len() {
             let mut steps: Steps = Vec::new();
             let mut node = Arc::clone(&self.root);
-            while let Node::Branch { keys: below, .. } = &*node {
+            while let Body::Branch { keys: below, .. } = &node.body {
                 let at = below.rank(keys[i].as_ref());
                 steps.push((node, at));
                 node = self.step(&steps)?;
@@ -1262,6 +1548,7 @@ impl Tree {
         let cx = Cx {
             page_size: self.page_size,
             pages: self.pages.as_deref(),
+            epoch: self.epoch.0,
         };
         let mut i = 0;
         for _ in 0..leaves {
@@ -1300,10 +1587,10 @@ impl Tree {
         /// Each leaf below `node`, twice: as the node, and as its subtree's
         /// first leaf.
         fn leaves(node: &Arc<Node>, out: &mut Vec<(Arc<Node>, Arc<Node>)>) {
-            match &**node {
-                Node::Leaf { entries, .. } if entries.is_empty() => {}
-                Node::Leaf { .. } => out.push((Arc::clone(node), Arc::clone(node))),
-                Node::Branch { children, .. } => {
+            match &node.body {
+                Body::Leaf { entries, .. } if entries.is_empty() => {}
+                Body::Leaf { .. } => out.push((Arc::clone(node), Arc::clone(node))),
+                Body::Branch { children, .. } => {
                     for child in children {
                         let Child::Node(child) = child else {
                             unreachable!("a tree built in memory has no pages");
@@ -1358,7 +1645,8 @@ impl Tree {
                         .into_iter()
                         .map(|(node, _)| Child::Node(node))
                         .collect();
-                    (Arc::new(Node::Branch { keys, children }), first)
+                    let branch = Body::Branch { keys, children };
+                    (Arc::new(Node::new(branch, 0)), first)
                 })
                 .collect();
             height += 1;
@@ -1371,6 +1659,8 @@ impl Tree {
             height,
             page_size,
             pages: None,
+            epoch: Arc::new(Epoch(0)),
+            unlinked: Unlinked::default(),
         }
     }
 }
@@ -1592,14 +1882,17 @@ mod tests {
             let page = bytes
                 .get(start..start + self.page_size)
                 .ok_or_else(|| page::damaged(at.page, self.page_size))?;
-            let node = match page::decode(page, at, height, self.id_len, lower, upper)? {
-                page::Node::Leaf { keys, entries } => Node::Leaf { keys, entries },
-                page::Node::Branch { keys, children } => Node::Branch {
+            let body = match page::decode(page, at, height, self.id_len, lower, upper)? {
+                page::Node::Leaf { keys, entries } => Body::Leaf { keys, entries },
+                page::Node::Branch { keys, children } => Body::Branch {
                     keys,
-                    children: children.into_iter().map(Child::Page).collect(),
+                    children: children.into_iter().map(|c| Child::page(c, None)).collect(),
                 },
             };
-            let node = Arc::new(node);
+            let node = Arc::new(Node {
+                body,
+                id: NodeId::clean(at),
+            });
             self.cache.insert(at, Arc::clone(&node), self.page_size);
             Ok(node)
         }
@@ -1617,12 +1910,12 @@ mod tests {
             id_len: u16,
             out: &mut Vec<u8>,
         ) -> PageRef {
-            let on_page = match node {
-                Node::Leaf { keys, entries } => page::Node::Leaf {
+            let on_page = match &node.body {
+                Body::Leaf { keys, entries } => page::Node::Leaf {
                     keys: keys.clone(),
                     entries: entries.clone(),
                 },
-                Node::Branch { keys, children } => page::Node::Branch {
+                Body::Branch { keys, children } => page::Node::Branch {
                     keys: keys.clone(),
                     children: children_of(tree, keys, children, height, lower, upper, id_len, out),
                 },
@@ -1656,9 +1949,9 @@ mod tests {
                 .collect()
         }
         let mut out = vec![0; page::FIRST_DATA as usize * tree.page_size];
-        let root = match &*tree.root {
-            Node::Leaf { .. } => Arc::clone(&tree.root),
-            Node::Branch { keys, children } => {
+        let root = match &tree.root.body {
+            Body::Leaf { .. } => Arc::clone(&tree.root),
+            Body::Branch { keys, children } => {
                 let refs = children_of(
                     tree,
                     keys,
@@ -1669,10 +1962,11 @@ mod tests {
                     id_len,
                     &mut out,
                 );
-                Arc::new(Node::Branch {
+                let root = Body::Branch {
                     keys: keys.clone(),
-                    children: refs.into_iter().map(Child::Page).collect(),
-                })
+                    children: refs.into_iter().map(|c| Child::page(c, None)).collect(),
+                };
+                Arc::new(Node::new(root, 0))
             }
         };
         let pages = Pages::new(out, tree.page_size, id_len);
@@ -1702,13 +1996,13 @@ mod tests {
         lower: Option<&[u8]>,
         upper: Option<&[u8]>,
     ) {
-        let keys = match node {
-            Node::Leaf { keys, entries } => {
+        let keys = match &node.body {
+            Body::Leaf { keys, entries } => {
                 assert_eq!(height, 0, "a leaf above the leaves");
                 assert_eq!(keys.len(), entries.len());
                 keys
             }
-            Node::Branch { keys, children } => {
+            Body::Branch { keys, children } => {
                 assert!(height > 0, "a branch at the leaves");
                 assert_eq!(keys.len() + 1, children.len());
                 assert!(children.len() >= 2, "a branch of one child");
@@ -1733,7 +2027,7 @@ mod tests {
             assert!(lower.is_none_or(|lower| keys.get(i) >= lower));
             assert!(upper.is_none_or(|upper| keys.get(i) < upper));
         }
-        let Node::Branch { keys, children } = node else {
+        let Body::Branch { keys, children } = &node.body else {
             return;
         };
         for (i, child) in children.iter().enumerate() {
@@ -2158,13 +2452,13 @@ mod tests {
 
     fn leaves(tree: &Tree) -> usize {
         fn count(node: &Node) -> usize {
-            match node {
-                Node::Leaf { .. } => 1,
-                Node::Branch { children, .. } => children
+            match &node.body {
+                Body::Leaf { .. } => 1,
+                Body::Branch { children, .. } => children
                     .iter()
                     .map(|c| match c {
                         Child::Node(c) => count(c),
-                        Child::Page(_) => panic!("a tree in memory"),
+                        Child::Page(..) => panic!("a tree in memory"),
                     })
                     .sum(),
             }
@@ -2280,8 +2574,8 @@ mod tests {
         let (mut tree, _) = loaded(10_000);
         let old = tree.clone();
         tree.insert(&key4(5), entry(&key4(5), 1)).unwrap();
-        let (Node::Branch { children: a, .. }, Node::Branch { children: b, .. }) =
-            (&*old.root, &*tree.root)
+        let (Body::Branch { children: a, .. }, Body::Branch { children: b, .. }) =
+            (&old.root.body, &tree.root.body)
         else {
             panic!("10,000 keys take more than a leaf");
         };
@@ -2831,14 +3125,14 @@ mod tests {
 
     /// The nodes in memory at or below `node`, reading no page.
     fn in_memory(node: &Node) -> usize {
-        match node {
-            Node::Leaf { .. } => 1,
-            Node::Branch { children, .. } => {
+        match &node.body {
+            Body::Leaf { .. } => 1,
+            Body::Branch { children, .. } => {
                 1 + children
                     .iter()
                     .map(|child| match child {
                         Child::Node(node) => in_memory(node),
-                        Child::Page(_) => 0,
+                        Child::Page(..) => 0,
                     })
                     .sum::<usize>()
             }
