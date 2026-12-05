@@ -44,6 +44,9 @@ struct Copied<L: LogFile> {
     carried: u64,
     /// The bases of the kept segments those Delete records may hide Sets in.
     carried_against: BTreeSet<u64>,
+    /// Of `carried`, the bytes of those carried only because they were at
+    /// or past the last checkpoint's X.
+    carried_past_x: u64,
     /// Whether it left behind a Delete record of a key that isn't live, which
     /// may hide a Set in an older segment being cleaned.
     dropped_delete: bool,
@@ -359,6 +362,7 @@ impl<F: Fs> Inner<F> {
             moved,
             carried,
             carried_against,
+            carried_past_x,
             dropped_delete,
         } = match copied {
             Ok(Some(copied)) if copied.written > 0 => copied,
@@ -396,7 +400,8 @@ impl<F: Fs> Inner<F> {
         }
         output.set_len_synced(written);
         output.add_dead(carried);
-        output.set_carried(carried, carried_against);
+        output.set_carried(carried - carried_past_x, carried_against);
+        output.set_carried_past_x(carried_past_x, base + written);
         let output = Arc::new(output);
         let listed = {
             let mut writing = self.writer();
@@ -645,6 +650,10 @@ impl<F: Fs> Inner<F> {
         let mut moved = Vec::new();
         let mut carry = BTreeSet::new();
         let mut carried_against = BTreeSet::new();
+        // Carried only because a checkpoint may hold a Set they hide
+        // (DESIGN 4.6).
+        let mut past_x = BTreeSet::new();
+        let x = self.durable_x();
         let mut dropped_delete = false;
         let mut buffer = Vec::new();
         let mut written = 0u64;
@@ -703,10 +712,18 @@ impl<F: Fs> Inner<F> {
                         };
                         if exists && !live {
                             let stored = read.stored_key();
+                            let raw = (table, Box::<[u8]>::from(key));
+                            let key = (table, Key::try_from(key).expect("a key"));
                             match self.kept_set_of(segments, chosen, input.base, stored)? {
                                 Some(against) => {
-                                    carry.insert((table, Key::try_from(key).expect("a key")));
+                                    past_x.remove(&raw);
+                                    carry.insert(key);
                                     carried_against.insert(against);
+                                }
+                                None if x > 0 && read.offset >= x => {
+                                    if carry.insert(key) {
+                                        past_x.insert(raw);
+                                    }
                                 }
                                 None => dropped_delete = true,
                             }
@@ -723,7 +740,9 @@ impl<F: Fs> Inner<F> {
             }
         }
         let mut carried = 0;
+        let mut carried_past_x = 0;
         for (table, key) in carry {
+            let only_past_x = past_x.contains(&(table, Box::<[u8]>::from(key.as_bytes())));
             let op = Op::Delete { table, key };
             hint.push(op.fields(), &op.stored_key())?;
             let at = buffer.len();
@@ -731,6 +750,9 @@ impl<F: Fs> Inner<F> {
             encode_op(&op, Place::Top, offset, &mut buffer);
             mark_synced(&mut buffer[at..], offset);
             carried += op.fields().record_len();
+            if only_past_x {
+                carried_past_x += op.fields().record_len();
+            }
         }
         output.write_all_at(&buffer, base + written)?;
         written += buffer.len() as u64;
@@ -742,6 +764,7 @@ impl<F: Fs> Inner<F> {
             moved,
             carried,
             carried_against,
+            carried_past_x,
             dropped_delete,
         }))
     }

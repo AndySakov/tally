@@ -266,6 +266,27 @@ fn a_checkpoint_during_a_repoint_replays_from_the_copies() {
     );
 }
 
+/// A Delete at or past the last checkpoint's X is carried by a compaction
+/// that cleans the Set it hides: the checkpoint may still point at it
+/// (DESIGN 4.6). Before any checkpoint, it is dropped as before.
+#[test]
+fn a_delete_past_the_checkpoint_is_carried_by_compaction() {
+    let compacted = |checkpoint: bool| {
+        let (_fs, store) = store(plain());
+        fill(&store, 20, 0);
+        if checkpoint {
+            written(&store);
+        }
+        store.delete(k(3)).unwrap();
+        store.compact().unwrap();
+        assert_eq!(store.get(&k(3)).unwrap(), None);
+        log_len(&store)
+    };
+    // The Delete record is 23 bytes.
+    assert_eq!(compacted(false), 523);
+    assert_eq!(compacted(true), 523 + 23);
+}
+
 /// A store that never checkpoints writes no `tally.index`, and one that
 /// opens over a stale one removes it.
 #[test]
