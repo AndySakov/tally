@@ -604,6 +604,29 @@ fn a_checkpoint_into_a_segment_compacted_away_still_opens() {
     store.verify().unwrap();
 }
 
+/// `repair` removes `tally.index` before it moves damage aside: a
+/// checkpoint may point into what it moves.
+#[test]
+fn repair_removes_the_index() {
+    let (fs, store) = store(plain());
+    fill(&store, 5, 0);
+    written(&store);
+    drop(store);
+    let log = Path::new(DIR).join(crate::segment::log_name(0));
+    let mut bytes = fs.read(&log).unwrap();
+    let third = crate::segment::FILE_HEADER_LEN as usize + 2 * 27;
+    bytes[third + 20] ^= 1;
+    fs.put(&log, &bytes);
+    assert!(Store::repair_in(&fs, Path::new(DIR)).unwrap().is_some());
+    assert!(fs.read(&index_path()).is_none());
+    let store = reopen(&fs);
+    for i in 0..2 {
+        assert_eq!(store.get(&k(i)).unwrap(), Some(v(i, 0)));
+    }
+    assert_eq!(store.get(&k(2)).unwrap(), None);
+    store.verify().unwrap();
+}
+
 /// The first checkpoint after `open` finds the pages the loaded checkpoint
 /// doesn't reach, and writes into them (DESIGN 5.4): here the pages of the
 /// checkpoint before it, so the file doesn't grow.

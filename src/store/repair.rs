@@ -4,6 +4,7 @@ use std::io::{self, ErrorKind, Read};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
+use super::checkpoint::INDEX_FILE_NAME;
 use super::{
     Cut, LOCK_FILE_NAME, LOG_FILE_NAME, Repaired, SideFile, Store, lock,
     open::{NotOpened, open_segments},
@@ -203,6 +204,8 @@ fn move_aside<F: Fs>(
     side.sync()?;
     remove_if_present(fs, &dir.join(hint_name(base)))?;
     remove_if_present(fs, &dir.join(parity_name(base)))?;
+    // A checkpoint may point into what moves aside; a rerun finds none.
+    remove_if_present(fs, &dir.join(INDEX_FILE_NAME))?;
     fs.sync_dir(dir)?;
     Ok(unreadable)
 }
@@ -442,6 +445,7 @@ impl<F: Fs> Store<F> {
             Some((segment, None, lost)) => {
                 remove_if_present(fs, &dir.join(hint_name(segment.base)))?;
                 remove_if_present(fs, &dir.join(parity_name(segment.base)))?;
+                remove_if_present(fs, &dir.join(INDEX_FILE_NAME))?;
                 fs.sync_dir(dir)?;
                 Some(Cut {
                     offset: segment.end(),
