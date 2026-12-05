@@ -204,8 +204,6 @@ fn move_aside<F: Fs>(
     side.sync()?;
     remove_if_present(fs, &dir.join(hint_name(base)))?;
     remove_if_present(fs, &dir.join(parity_name(base)))?;
-    // A checkpoint may point into what moves aside; a rerun finds none.
-    remove_if_present(fs, &dir.join(INDEX_FILE_NAME))?;
     fs.sync_dir(dir)?;
     Ok(unreadable)
 }
@@ -380,6 +378,11 @@ impl<F: Fs> Store<F> {
     pub(crate) fn repair_in(fs: &F, dir: &Path) -> Result<Option<Repaired>, Error> {
         let _lock = fs.open_or_create(&dir.join(LOCK_FILE_NAME))?;
         lock(&_lock)?;
+        // A damaged page fails every open that loads it, and a checkpoint
+        // may point into what this moves aside.
+        if remove_if_present(fs, &dir.join(INDEX_FILE_NAME))? {
+            fs.sync_dir(dir)?;
+        }
         let mut restored = Vec::new();
         let segments = loop {
             match open_segments(fs, dir) {
@@ -445,7 +448,6 @@ impl<F: Fs> Store<F> {
             Some((segment, None, lost)) => {
                 remove_if_present(fs, &dir.join(hint_name(segment.base)))?;
                 remove_if_present(fs, &dir.join(parity_name(segment.base)))?;
-                remove_if_present(fs, &dir.join(INDEX_FILE_NAME))?;
                 fs.sync_dir(dir)?;
                 Some(Cut {
                     offset: segment.end(),

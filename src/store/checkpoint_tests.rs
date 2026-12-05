@@ -648,3 +648,25 @@ fn the_first_checkpoint_after_open_reuses_pages_the_loaded_one_does_not_reach() 
     }
     store.verify().unwrap();
 }
+
+/// A damaged page of `tally.index` fails every open, which reads every
+/// leaf for its dead bytes, since each loads the same pages: `repair`
+/// removes the index though the log is sound (DESIGN 9.2, decision 9).
+#[test]
+fn repair_removes_an_index_with_a_damaged_page() {
+    let (fs, store) = store(plain());
+    fill(&store, 40, 0);
+    written(&store);
+    drop(store);
+    let mut bytes = fs.read(&index_path()).unwrap();
+    bytes[128 * 3 + 40] ^= 1;
+    fs.put(&index_path(), &bytes);
+    index_page(Store::open_in(fs.clone(), Path::new(DIR), plain()).map(|_| None));
+    assert!(Store::repair_in(&fs, Path::new(DIR)).unwrap().is_none());
+    assert!(fs.read(&index_path()).is_none());
+    let store = reopen(&fs);
+    for i in 0..40 {
+        assert_eq!(store.get(&k(i)).unwrap(), Some(v(i, 0)));
+    }
+    store.verify().unwrap();
+}
