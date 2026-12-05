@@ -59,10 +59,42 @@ Missing for 7d and 7e: as listed above, untouched today.
 ## Verified
 
 - 2026-12-05 04:15: `cargo build --all-targets`, `cargo clippy --all-targets -- -D warnings` clean; `cargo test --lib checkpoint` 12/12 pass.
+- 04:45: power-cut counts at 9f5a0b4's code equal main's: spilled 482,925; random 928,045; catalog 1,645,016; parity 2,330,567; `Never` 3,537,693. The pinned four are asserted in `src/power_cut.rs`, so CI's Linux jobs check them all at the PR head.
+- Uncommitted work committed in three pieces (118409c index side, 681e5dd store side, 9f5a0b4 Delete rule); each builds alone, the first two with dead-code warnings only.
+- 05:08: model tests with `Op::Checkpoint` pass in release with debug assertions, including the four shrunk cases saved in `proptest-regressions/model.txt`.
+- 05:24 at 66fd5f8's code: release suite without `power_cut::` (as macOS CI) 527 lib tests pass plus kill and recovery tests; clippy `-D warnings` and both `fmt --check` clean; `--cfg fuzzing` lib build clean.
+- Each new regression test failed before its fix: StorageFull and reclaimable tests (literals fixed against the real store), `a_compaction_that_copies_nothing_unmarks_its_copies_first` (X 50, want 77), `a_first_checkpoint_failed_after_its_meta_carries_deletes_past_it` (log 0, want 23), `origins_stay_one_link_deep_across_checkpoints` (depth 10, want 1).
+
+## Findings while filling the gaps
+
+- `Op::Checkpoint` in the model found that the store read `durable_x == 0` as "no checkpoint", so a checkpoint of an empty log carried no Deletes while the model expected them. X is 0 only while the log is empty (`published_end` starts at the log's end), so the store was not wrong, but "none" is now `u64::MAX` and the rule is just `offset >= durable_x`.
+- A checkpoint's E is `published_end`, the end of the last group, which a compaction's copies don't move. So Deletes carried past X in a copy stay unreclaimable, and are carried again by another compaction, until a write lands after the copy and a later checkpoint passes it. That follows the design (4.2 step 1: E = published end) and costs one Delete per key at most. 7c2b's replay should expect copies at or past E in a checkpoint taken after the repoint, and apply them as no-ops.
+- An adversarial review of the committed diff found four real problems, all fixed in 66fd5f8: live bytes read after the freeze let go of `indexing` (no test: the window is inside the freeze and needs a hook there); a compaction that copied nothing cleared its marker after releasing its reservation; a failed first checkpoint left `durable_x` at none though its meta may be durable; committed origins never cut (unbounded chain, deep recursive drop).
+- Follow-up, not fixed: a Delete carried both against a kept segment and past X is counted only in `Carried::bytes`, so once that segment is cleaned it reads reclaimable before X passes it and one later compaction carries it again. Wasted work, no data effect.
+
+- 05:45: 15 mutants, each applied alone against `store::checkpoint_tests` (the last against the model): all killed. The born-before-freeze origin mutant survived until d3e6429 added a `Phase::Frozen` hook and a test in that window. Table in the PR body.
+- d3e6429 (test-only hook and test): checkpoint tests 16/16, clippy and fmt clean. The full release suite last ran at 66fd5f8.
+
+## Gaps for 7c2a: status
+
+1. Model `Op::Checkpoint`: done (7f80a6e).
+2. StorageFull test: done (7f80a6e).
+3. Mutants: done, 15 of 15 killed.
+4. Pinned counts: asserted in tests, so CI checks them; five confirmed locally at 9f5a0b4.
+5. PR body with the #72 notes: done.
 
 ## Not verified yet
 
-- Full suite, pinned power-cut counts, mutants.
+- Main and compression power-cut counts on this branch locally (sweep still running; CI checks them).
+- The full release suite at d3e6429 (it ran at 66fd5f8; d3e6429 only adds a test-only hook and a test).
+
+## merge-small and seal-compaction (task 4)
+
+Neither is merged into main, and neither has code main needs.
+
+- `merge-small` (d06314b, 2026-11-28, on origin too): 4 commits ahead and 120 behind main. It tried cleaning small sealed segments alongside the deadest (3893830), then reverted that (5017cca) after measuring it copied 1.2 to 1.8 times as much for fewer segments than the bar. What is left net is an `#[ignore]` measurement test (`what_compaction_copies`), test-only counters in compact.rs and mod.rs, and a DESIGN.md line for the test. None of it is on main. Temi's open call from v1 ("merge-small trade-off is Temi's call") is answered by its own revert: the change didn't meet the bar.
+- `seal-compaction` (339a5a2, 2026-11-28, local only): 1 commit ahead and 179 behind. An earlier version of the same measurement test, plus an `ended_newest` counter. The seal itself landed on main separately (6f16291, "Hang parity off one seal() function", in #52).
+- Superseded in effect: the feature work is either on main (seal) or rejected (merge-small). The only unique content is the measurement test, which would need rewriting against today's compaction (compaction by key since #69). Both kept, nothing deleted.
 
 ## Open questions
 
