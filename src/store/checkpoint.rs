@@ -106,6 +106,8 @@ impl<F: Fs> Inner<F> {
         let Some((frozen, epoch)) = self.freeze(checkpoints)? else {
             return Ok(Checkpointed::GaveUp);
         };
+        #[cfg(test)]
+        self.between(super::Phase::Frozen);
         let first = checkpoints.generation() == 0;
         let mut written = match checkpoints.assign(&frozen, epoch) {
             Ok(written) => written,

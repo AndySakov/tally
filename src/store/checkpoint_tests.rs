@@ -147,6 +147,39 @@ fn the_pages_of_a_dropped_table_are_reused_by_another() {
     assert_eq!(b.get(&k(39)).unwrap(), Some(v(39, 1)));
 }
 
+/// A leaf changed after a freeze and before its checkpoint assigns pages
+/// replaces the node that checkpoint writes, not the page the node
+/// replaced: the next checkpoint frees what the first wrote (DESIGN 6.3).
+#[test]
+fn a_leaf_changed_while_a_checkpoint_assigns_frees_what_it_wrote() {
+    let (_fs, store) = store(plain());
+    fill(&store, 40, 0);
+    written(&store);
+    fill(&store, 40, 1);
+    let armed = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let once = Arc::clone(&armed);
+    store.on_phase(move |inner, now| {
+        if now == Phase::Frozen && once.swap(false, Ordering::Relaxed) {
+            inner.set(k(0), v(0, 2)).unwrap();
+        }
+    });
+    written(&store);
+    let two = store.index_pages();
+    written(&store);
+    assert_eq!((two, store.index_pages()), ((23, 0, 10), (23, 5, 5)));
+    // Pages freed twice would be reused while a leaf still lives there.
+    for round in 3..6 {
+        store.set(k(39), v(39, round)).unwrap();
+        written(&store);
+    }
+    assert_eq!(store.get(&k(0)).unwrap(), Some(v(0, 2)));
+    for i in 1..39 {
+        assert_eq!(store.get(&k(i)).unwrap(), Some(v(i, 1)));
+    }
+    store.verify().unwrap();
+    assert_eq!(store.index_pages(), (18, 0, 5));
+}
+
 /// A failed fsync of `tally.index` stops checkpoints until the store is
 /// reopened: none writes another byte, and the trees stay as they were.
 #[test]

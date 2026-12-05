@@ -78,6 +78,9 @@ pub(crate) enum Phase {
     /// A caller holds the tables its writes dropped, whose dead bytes it
     /// has yet to add.
     Dropped,
+    /// A checkpoint has frozen the index, holding nothing, and has not
+    /// assigned its pages yet.
+    Frozen,
 }
 
 /// Poisons the store and wakes writers waiting for compaction if the
