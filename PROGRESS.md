@@ -96,6 +96,11 @@ Neither is merged into main, and neither has code main needs.
 - `seal-compaction` (339a5a2, 2026-11-28, local only): 1 commit ahead and 179 behind. An earlier version of the same measurement test, plus an `ended_newest` counter. The seal itself landed on main separately (6f16291, "Hang parity off one seal() function", in #52).
 - Superseded in effect: the feature work is either on main (seal) or rejected (merge-small). The only unique content is the measurement test, which would need rewriting against today's compaction (compaction by key since #69). Both kept, nothing deleted.
 
+## State at stop (05:55, usage limit)
+
+- 7c2a open as #73 against main, CI running at push. Not yet seen green.
+- 7c2b not started. Next: a branch stacked on checkpoint-write, gap items 6 to 14, design sections 4.4, 4.5, 5.4, 12 and 14 of the PR 7 proposal.
+
 ## Open questions
 
 None yet.
