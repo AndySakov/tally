@@ -41,6 +41,8 @@ use background::Background;
 pub(crate) use background::Phase;
 #[cfg(any(test, fuzzing))]
 pub(crate) use checkpoint::Checkpointed;
+#[cfg(fuzzing)]
+pub(crate) use checkpoint::fuzz_index;
 #[cfg(any(test, fuzzing))]
 pub(crate) use commit::{Did, Write};
 use commit::{Dropping, Queue};

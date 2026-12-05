@@ -93,11 +93,11 @@ fn reached_leaf() {
 }
 
 /// The bytes of a page of `tally.index`, which bound each node. Small
-/// under test, so tests of a few hundred keys reach the depths and full
-/// branches that at 4 KiB take millions.
-#[cfg(not(test))]
+/// under test and fuzzing, so a few hundred keys reach the depths and
+/// full branches that at 4 KiB take millions.
+#[cfg(not(any(test, fuzzing)))]
 const PAGE_SIZE: usize = 4096;
-#[cfg(test)]
+#[cfg(any(test, fuzzing))]
 const PAGE_SIZE: usize = page::MIN_PAGE;
 
 /// How many keys of `key_len` bytes a full leaf holds.

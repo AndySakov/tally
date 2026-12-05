@@ -65,6 +65,18 @@ pub mod fuzz {
         crate::index::fuzz::blob(page_size, pages, first, len, fix);
     }
 
+    /// Writes `writes` to a store, checkpointing after write `i` if bit
+    /// `i % 64` of `checkpoints` is set and at the end, lets `damage`
+    /// change `tally.index`, and checks what `open` and `repair` make of
+    /// it.
+    pub fn index_damaged(
+        writes: &[(u8, Option<u8>)],
+        checkpoints: u64,
+        damage: impl FnOnce(&mut Vec<u8>),
+    ) {
+        crate::store::fuzz_index(writes, checkpoints, damage);
+    }
+
     /// Runs `ops` on the free pages of a file of `end` pages and on a model.
     pub fn index_free(end: u8, ops: &[FreeOp]) {
         crate::index::fuzz::free(end, ops);
