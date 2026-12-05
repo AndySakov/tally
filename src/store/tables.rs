@@ -287,14 +287,28 @@ impl Indexes {
     /// corruption at the first bad one.
     pub(crate) fn finish(
         self,
-        mut value: impl FnMut(u32, &[u8], &Entry) -> Result<Value, Error>,
+        value: impl FnMut(u32, &[u8], &Entry) -> Result<Value, Error>,
     ) -> Result<Tables, Error> {
         let default = self.default.map(Index::finish).unwrap_or_default();
-        let mut named: BTreeMap<u32, Tree> = self
+        let named: BTreeMap<u32, Tree> = self
             .named
             .into_iter()
             .map(|(id, index)| (id, index.finish()))
             .collect();
+        Tables::from_trees(default, named, value)
+    }
+}
+
+impl Tables {
+    /// The tables of `default` and `named`, with the catalog read from
+    /// tables 1 and 2, reading each value with `value`. Drops the trees of
+    /// tables the catalog doesn't name; a paged one's pages are freed at
+    /// the next checkpoint.
+    pub(crate) fn from_trees(
+        default: Tree,
+        mut named: BTreeMap<u32, Tree>,
+        mut value: impl FnMut(u32, &[u8], &Entry) -> Result<Value, Error>,
+    ) -> Result<Tables, Error> {
         let bad = |entry: &Entry| Error::Corruption {
             offset: entry.offset,
             reason: CorruptionReason::Catalog,
@@ -330,11 +344,20 @@ impl Indexes {
             }
             catalog.names.insert(key, id);
         }
-        named.retain(|id, _| *id == CATALOG || *id == COUNTER || ids.contains(id));
+        let mut unlinked = Unlinked::default();
+        named.retain(|id, tree| {
+            let kept = *id == CATALOG || *id == COUNTER || ids.contains(id);
+            if !kept && tree.paged() {
+                unlinked.push_tree(tree.clone());
+            }
+            kept
+        });
         for id in ids {
-            named.entry(id).or_default();
+            named.entry(id).or_insert_with(|| default.fresh());
         }
-        Ok(Tables::new(default, named, catalog))
+        let mut tables = Tables::new(default, named, catalog);
+        tables.unlinked = unlinked;
+        Ok(tables)
     }
 }
 

@@ -1,6 +1,7 @@
 //! What `open` does before the store exists: opening the segments and
 //! building the index from hints and scans (DESIGN.md, Recovery).
 
+use std::collections::BTreeMap;
 use std::io::{self, ErrorKind, Read};
 use std::mem;
 use std::path::{Path, PathBuf};
@@ -9,11 +10,11 @@ use super::tables::Indexes;
 use super::{
     LOG_FILE_NAME, hint_not_written, push_entry, remove_if_present,
     repair::copy_to_end,
-    scan::{WINDOW, Window, applying, scan, threads_for},
+    scan::{Scan, WINDOW, Window, applying, scan, scan_each, threads_for},
 };
 use crate::fs::{Fs, LogFile};
 use crate::hint;
-use crate::index::Entry;
+use crate::index::{Entry, OnDisk, Tree};
 use crate::manifest::{self, NEW_MANIFEST_NAME};
 use crate::record::{Kind, split_key};
 use crate::segment::{
@@ -285,29 +286,171 @@ fn try_load<F: Fs>(
             }
             _ => {}
         }
-        if end < len {
-            let saved = save_torn(fs, dir, &*segment, end, len)?;
-            segment.set_len(end)?;
-            segment.file.sync()?;
-            segment.set_len_synced(end - segment.base);
-            let dropped = match scanned.dropped {
-                0 => String::new(),
-                n => format!(", with {n} valid records written after it that were never synced"),
-            };
-            match saved {
-                Some(path) => log::warn!(
-                    "truncated a torn tail at offset {end}: moved {} bytes to {}{dropped}",
-                    len - end,
-                    path.display()
-                ),
-                None => log::warn!(
-                    "truncated a torn tail at offset {end}: dropped {} zero bytes",
-                    len - end
-                ),
+        cut_torn(fs, dir, segment, scanned, len)?;
+    }
+    Ok(Loaded::Index(index, active))
+}
+
+/// Truncates `segment` where `scanned` says its records end, if short of
+/// `len`, saving what it cuts.
+fn cut_torn<F: Fs>(
+    fs: &F,
+    dir: &Path,
+    segment: &mut Segment<F::File>,
+    scanned: Scan,
+    len: u64,
+) -> Result<(), Error> {
+    let end = scanned.end;
+    if end == len {
+        return Ok(());
+    }
+    let saved = save_torn(fs, dir, &*segment, end, len)?;
+    segment.set_len(end)?;
+    segment.file.sync()?;
+    segment.set_len_synced(end - segment.base);
+    let dropped = match scanned.dropped {
+        0 => String::new(),
+        n => format!(", with {n} valid records written after it that were never synced"),
+    };
+    match saved {
+        Some(path) => log::warn!(
+            "truncated a torn tail at offset {end}: moved {} bytes to {}{dropped}",
+            len - end,
+            path.display()
+        ),
+        None => log::warn!(
+            "truncated a torn tail at offset {end}: dropped {} zero bytes",
+            len - end
+        ),
+    }
+    Ok(())
+}
+
+/// Every table's tree once `replay` brought it up to the log's end, and
+/// the newest segment's hint so far.
+pub(super) type Replayed<L> = (BTreeMap<u32, Tree>, ActiveHint<L>);
+
+/// Why `replay` gave a checkpoint up: `open` removes `tally.index` and
+/// builds the index from the log.
+pub(super) struct Unfit(pub(super) String);
+
+/// Brings the trees of checkpoint `found` up to the log's end (DESIGN
+/// 4.3, 4.4): a record at or past its `end` is applied; a copy of its
+/// unrepointed reservation moves its key only if the key points below the
+/// reservation's base; any other record below `end` is in the trees
+/// already. Reads each segment from `found.x`, and the newest from its
+/// base for its hint, as `load` does. Truncates a torn tail of the newest
+/// segment. Gives the checkpoint up if the log no longer holds what it
+/// points at: a segment of another length than it recorded, or
+/// a log end short of the one it reflects. `open` then checks that no
+/// entry points outside the log.
+pub(super) fn replay<F: Fs>(
+    fs: &F,
+    dir: &Path,
+    segments: &mut [Segment<F::File>],
+    spill_at: usize,
+    found: OnDisk,
+) -> Result<Result<Replayed<F::File>, Unfit>, Error> {
+    let recorded = found.segments.len();
+    for (i, &(base, len, _)) in found.segments.iter().enumerate() {
+        if let Ok(at) = segments.binary_search_by_key(&base, |s| s.base) {
+            let now = segments[at].len();
+            if now < len || (now != len && i + 1 < recorded) {
+                return Ok(Err(Unfit(format!(
+                    "the segment at {base} is {now} bytes long, not the {len} it recorded"
+                ))));
             }
         }
     }
-    Ok(Loaded::Index(index, active))
+    let (x, end) = (found.x, found.end);
+    let copies = found.unrepointed.as_ref().map(|u| (u.0, u.1));
+    let mut trees: BTreeMap<u32, Tree> = found.trees.into_iter().collect();
+    let fresh = trees.get(&0).expect("a checkpoint holds table 0").fresh();
+    let mut apply = |offset: u64, table: u32, key: &[u8], entry: Option<Entry>| {
+        let offset = entry.map_or(offset, |e| e.offset);
+        if let Some((base, copies_end)) = copies
+            && (base..copies_end).contains(&offset)
+        {
+            let (Some(entry), Some(tree)) = (entry, trees.get_mut(&table)) else {
+                return Ok(());
+            };
+            if tree.get(key)?.is_some_and(|now| now.offset < base) {
+                tree.insert(key, entry)?;
+            }
+            return Ok(());
+        }
+        if offset < end {
+            return Ok(());
+        }
+        let tree = trees.entry(table).or_insert_with(|| fresh.clone());
+        match entry {
+            Some(entry) => tree.insert(key, entry).map(drop),
+            None => tree.remove(key).map(drop),
+        }
+    };
+    let newest = segments.len() - 1;
+    let mut active = None;
+    for (i, segment) in segments.iter_mut().enumerate() {
+        let len = segment.end();
+        let mut writer = None;
+        if i == newest {
+            match fs.open_existing(&dir.join(hint_name(segment.base))) {
+                Ok(_) => {}
+                Err(err) if err.kind() == ErrorKind::NotFound => {
+                    writer = Some(hint::Writer::unfiled(spill_at));
+                }
+                Err(err) => return Err(err.into()),
+            }
+        } else if len <= x {
+            continue;
+        }
+        let start = if writer.is_some() {
+            segment.base
+        } else {
+            segment.base.max(x)
+        };
+        let scanned = scan_each(
+            &*segment,
+            start,
+            len,
+            i == newest,
+            &mut apply,
+            &mut |read| {
+                if let Some(hint) = &mut writer
+                    && let Err(err) = push_entry(
+                        fs,
+                        dir,
+                        segment.base,
+                        hint,
+                        read.header.fields(),
+                        read.stored_key(),
+                    )
+                {
+                    hint_not_written(segment.base, &err);
+                    if hint.has_file() {
+                        let _ = remove_if_present(fs, &dir.join(active_hint_name(segment.base)));
+                    }
+                    writer = None;
+                }
+                Ok(())
+            },
+        )?;
+        match writer.take() {
+            Some(hint) if scanned.end == len => active = Some(hint),
+            Some(hint) if hint.has_file() => {
+                let _ = remove_if_present(fs, &dir.join(active_hint_name(segment.base)));
+            }
+            _ => {}
+        }
+        cut_torn(fs, dir, segment, scanned, len)?;
+    }
+    let log_end = segments.last().expect("there is always a segment").end();
+    if log_end < end {
+        return Ok(Err(Unfit(format!(
+            "the log ends at {log_end}, before the {end} it reflects"
+        ))));
+    }
+    Ok(Ok((trees, active)))
 }
 
 /// Hints with fewer Set entries than this are read on one thread.
