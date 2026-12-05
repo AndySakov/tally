@@ -79,6 +79,15 @@ impl<F: Fs> Inner<F> {
         Marked { inner: self }
     }
 
+    /// The generation of the last checkpoint this store wrote or opened
+    /// from, 0 if none.
+    #[cfg(test)]
+    pub(crate) fn checkpoint_generation(&self) -> u64 {
+        hold(&self.checkpoints)
+            .as_ref()
+            .map_or(0, Checkpoints::generation)
+    }
+
     /// The X of the newest durable checkpoint: where its replay would
     /// start. `NO_CHECKPOINT` if there is none: an X of 0 is a checkpoint.
     pub(super) fn durable_x(&self) -> u64 {
@@ -227,4 +236,89 @@ impl<F: Fs> Inner<F> {
         let (free, retired) = checkpoints.counts();
         (checkpoints.end(), free, retired)
     }
+}
+
+/// Writes `writes` to a store, checkpointing after write `i` if bit
+/// `i % 64` of `checkpoints` is set and at the end, lets `damage` change
+/// `tally.index`, and checks that `open` either fails with `IndexPage` or
+/// reads each key's last value or `IndexPage`, and that after `repair`
+/// every key reads its last value.
+#[cfg(fuzzing)]
+pub(crate) fn fuzz_index(
+    writes: &[(u8, Option<u8>)],
+    checkpoints: u64,
+    damage: impl FnOnce(&mut Vec<u8>),
+) {
+    use std::collections::BTreeMap;
+    use std::path::Path;
+
+    use crate::mem_fs::MemFs;
+    use crate::{CorruptionReason, Key, Options, Store, Value};
+
+    let dir = Path::new("/db");
+    let path = dir.join(INDEX_FILE_NAME);
+    let fs = MemFs::new();
+    let options = Options {
+        parity: false,
+        auto_compact: None,
+        segment_bytes: 400,
+        ..Options::default()
+    };
+    let key = |k: u8| Key::try_from(&[k][..]).unwrap();
+    let value = |k: u8, v: u8| Value::try_from(&[k, v][..]).unwrap();
+    let store = Store::open_in(fs.clone(), dir, options).unwrap();
+    let mut state = BTreeMap::new();
+    for (i, &(k, v)) in writes.iter().enumerate() {
+        match v {
+            Some(v) => {
+                store.set(key(k), value(k, v)).unwrap();
+                state.insert(k, value(k, v));
+            }
+            None => {
+                store.delete(key(k)).unwrap();
+                state.remove(&k);
+            }
+        }
+        if checkpoints >> (i % 64) & 1 == 1 {
+            store.checkpoint().unwrap();
+        }
+    }
+    store.checkpoint().unwrap();
+    drop(store);
+    let Some(mut bytes) = fs.read(&path) else {
+        return;
+    };
+    damage(&mut bytes);
+    fs.put(&path, &bytes);
+    let index_page = |err: &Error| {
+        matches!(
+            err,
+            Error::Corruption {
+                reason: CorruptionReason::IndexPage,
+                ..
+            }
+        )
+    };
+    match Store::open_in(fs.clone(), dir, options) {
+        Ok(store) => {
+            for k in 0..=u8::MAX {
+                match store.get(&key(k)) {
+                    Ok(got) => assert_eq!(got.as_ref(), state.get(&k), "key {k}"),
+                    Err(err) => assert!(index_page(&err), "key {k}: {err}"),
+                }
+            }
+        }
+        Err(err) => assert!(index_page(&err), "open: {err}"),
+    }
+    Store::repair_in(&fs, dir).unwrap();
+    assert!(fs.read(&path).is_none(), "repair leaves tally.index");
+    let store = Store::open_in(fs.clone(), dir, options).unwrap();
+    for k in 0..=u8::MAX {
+        assert_eq!(
+            store.get(&key(k)).unwrap().as_ref(),
+            state.get(&k),
+            "key {k}"
+        );
+    }
+    store.verify().unwrap();
 }

@@ -4,6 +4,7 @@ use std::io::{self, ErrorKind, Read};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
+use super::checkpoint::INDEX_FILE_NAME;
 use super::{
     Cut, LOCK_FILE_NAME, LOG_FILE_NAME, Repaired, SideFile, Store, lock,
     open::{NotOpened, open_segments},
@@ -377,6 +378,11 @@ impl<F: Fs> Store<F> {
     pub(crate) fn repair_in(fs: &F, dir: &Path) -> Result<Option<Repaired>, Error> {
         let _lock = fs.open_or_create(&dir.join(LOCK_FILE_NAME))?;
         lock(&_lock)?;
+        // A damaged page fails every open that loads it, and a checkpoint
+        // may point into what this moves aside.
+        if remove_if_present(fs, &dir.join(INDEX_FILE_NAME))? {
+            fs.sync_dir(dir)?;
+        }
         let mut restored = Vec::new();
         let segments = loop {
             match open_segments(fs, dir) {

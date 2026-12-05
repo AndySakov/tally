@@ -23,7 +23,7 @@ use crate::record::{Place, Record, encode, mark_synced};
 use crate::segment::{
     FILE_HEADER_LEN, hint_name, log_name, parity_name, parse_parity_name, segment_file,
 };
-use crate::store::{LOG_FILE_NAME, Phase};
+use crate::store::{Checkpointed, LOG_FILE_NAME, Phase};
 use crate::{
     AutoCompact, Batch, Compression, Error, Key, Options, Repaired, SideFile, Store, Value,
 };
@@ -209,10 +209,15 @@ struct Done {
     failed: Option<State>,
 }
 
+/// A plan's change that checkpoints, after the changes before it.
+const CHECKPOINT: model::Change = (u8::MAX, None);
+
 /// What the phase hook of every store the workload opens shares with it.
 #[derive(Default)]
 struct During {
     plan: Plan,
+    /// The steps taken once a checkpoint made from a phase was durable.
+    checkpointed: Option<u64>,
     /// The state once the operation in progress, if it succeeds, and the
     /// writes made during it are applied.
     state: State,
@@ -228,14 +233,28 @@ fn open_writing_during(
     let store = Store::open_in(fs.clone(), Path::new(DIR), options)?;
     let during = Arc::clone(during);
     store.on_phase(move |inner, phase| {
+        // A checkpoint made from a phase passes this one itself.
+        if phase == Phase::Frozen {
+            return;
+        }
         let mut during = during
             .try_lock()
             .expect("no compaction runs during a write made from a phase");
-        let During { plan, state, done } = &mut *during;
+        let During {
+            plan,
+            checkpointed,
+            state,
+            done,
+        } = &mut *during;
         let Some(at) = plan.iter().position(|(at, _)| *at == phase) else {
             return;
         };
-        let op = Op::Batch(plan[at].1.clone());
+        let mut changes = plan[at].1.clone();
+        let checkpoint = changes.last() == Some(&CHECKPOINT);
+        if checkpoint {
+            changes.pop();
+        }
+        let op = Op::Batch(changes);
         if phase == Phase::Copying {
             plan.remove(at);
         }
@@ -256,6 +275,12 @@ fn open_writing_during(
                 Some(after)
             }
         };
+        if checkpoint
+            && let Ok(Checkpointed::Written(_)) = inner.checkpoint()
+            && checkpointed.is_none()
+        {
+            *checkpointed = Some(inner.fs().steps());
+        }
         done.push(Done {
             state: state.clone(),
             end: inner.fs().steps(),
@@ -289,6 +314,9 @@ struct Run {
     calls: Calls,
     /// Failures injected.
     failures: u64,
+    /// Whether a checkpoint was durable before the cut: recovery must go
+    /// on from one, not build the index from the log.
+    checkpointed: bool,
 }
 
 /// Runs `ops` on a disk with `blocks`, every compaction during `ops[i]`
@@ -338,6 +366,7 @@ fn cut_workload(
         fault.inject(&fs);
     }
     let mut writes = 0;
+    let mut checkpointed_at = None;
     for (i, op) in ops.iter().enumerate() {
         let mut failed = None;
         if let Op::Reopen = op {
@@ -361,11 +390,15 @@ fn cut_workload(
         } else {
             *during.lock().unwrap() = During {
                 plan: plans.get(i).cloned().unwrap_or_default(),
+                checkpointed: None,
                 state: applied(&state, op),
                 done: Vec::new(),
             };
             let result = model::write(&store, 0, op);
             let made = std::mem::take(&mut *during.lock().unwrap());
+            if checkpointed_at.is_none() {
+                checkpointed_at = made.checkpointed;
+            }
             writes += made.done.len() / 2;
             let planned = plans.get(i).into_iter().flatten();
             let changes = model::changes(op);
@@ -386,6 +419,12 @@ fn cut_workload(
             }
             done.extend(made.done);
         }
+        if let Op::Checkpoint = op
+            && checkpointed_at.is_none()
+            && store.checkpoint_generation() > 0
+        {
+            checkpointed_at = Some(fs.steps());
+        }
         let synced = store.is_synced();
         if synced {
             unsynced.clear();
@@ -398,8 +437,10 @@ fn cut_workload(
         });
     }
     let calls = fs.calls();
+    let checkpointed = checkpointed_at.is_some_and(|at| step > at);
     let run = |cut| Run {
         cut,
+        checkpointed,
         writes,
         calls: Calls {
             syncs: calls.syncs - opened.syncs,
@@ -475,6 +516,7 @@ fn check_recovery(
     candidates: &[State],
     options: Options,
     depth: u32,
+    from_checkpoint: bool,
     context: &str,
 ) -> usize {
     check_recovery_by(
@@ -484,7 +526,14 @@ fn check_recovery(
         depth,
         context,
         &|disk, cut, context| {
-            recover(disk, cut, candidates, options, context);
+            let (fs, _) = recover(disk, cut, candidates, options, context);
+            if from_checkpoint {
+                let store = Store::open_in(fs, Path::new(DIR), options).unwrap();
+                assert!(
+                    store.checkpoint_generation() > 0,
+                    "{context}: the index was built from the log, though a checkpoint was durable"
+                );
+            }
         },
     )
 }
@@ -715,13 +764,21 @@ fn cut_at_every_step(
                     let step = next.fetch_add(1, Ordering::Relaxed);
                     let run = cut_workload(ops, plans, None, options, blocks, step);
                     assert_eq!(run.writes, planned, "a write at every phase planned");
+                    let checkpointed = run.checkpointed;
                     let Some((snapshot, candidates)) = run.cut else {
                         break;
                     };
                     for cut in snapshot.cuts() {
                         let context = format!("cut before step {step} {cut:?}");
-                        let disks =
-                            check_recovery(&snapshot, cut, &candidates, options, 1, &context);
+                        let disks = check_recovery(
+                            &snapshot,
+                            cut,
+                            &candidates,
+                            options,
+                            1,
+                            checkpointed,
+                            &context,
+                        );
                         checked.fetch_add(disks, Ordering::Relaxed);
                     }
                 }
@@ -729,6 +786,117 @@ fn cut_at_every_step(
         }
     });
     checked.into_inner()
+}
+
+/// No automatic compaction, so recoveries stay short, as in the sync and
+/// catalog workloads.
+fn checkpointing() -> Options {
+    Options {
+        auto_compact: None,
+        ..options()
+    }
+}
+
+/// Checkpoints (DESIGN 12, workload 1): the file's first, one after
+/// overwrites and deletes that frees the first's pages, a reopen that goes
+/// on from it, one that reuses the freed pages, then a Delete past it and
+/// a compaction of the Delete's segment and the Set's (the 4.6 case).
+fn checkpoint_workload() -> Vec<Op> {
+    use Op::*;
+    vec![
+        Set(1, b"one".to_vec()),
+        Set(2, b"two".to_vec()),
+        Set(3, vec![b'x'; 40]),
+        Set(4, b"four".to_vec()),
+        Checkpoint,
+        Set(1, b"uno".to_vec()),
+        Batch(vec![(5, Some(b"five".to_vec())), (3, None)]),
+        Checkpoint,
+        Reopen,
+        Set(0, b"zero".to_vec()),
+        Checkpoint,
+        Delete(4),
+        Compact,
+        Reopen,
+    ]
+}
+
+#[test]
+fn no_acknowledged_write_is_lost_to_a_power_cut_at_any_step_of_a_checkpoint() {
+    let ops = checkpoint_workload();
+    let plans = vec![Plan::new(); ops.len()];
+    let checked = cut_at_every_step(&ops, &plans, hint::spill_at(), checkpointing(), Some(64));
+    println!("power cut, checkpoint: {checked} disks checked");
+    assert_eq!(checked, 68_045);
+}
+
+/// A checkpoint at each phase of a compaction (DESIGN 12, workload 2):
+/// after a write past the reservation, and after a write that overwrites a
+/// key the compaction copies, so replay must not move it to its copy.
+#[test]
+fn no_acknowledged_write_is_lost_to_a_power_cut_after_a_checkpoint_at_any_compaction_phase() {
+    use Op::*;
+    let ops = vec![
+        Set(1, b"one".to_vec()),
+        Set(2, b"two".to_vec()),
+        Set(3, vec![b'x'; 40]),
+        Set(1, b"uno".to_vec()),
+        Delete(2),
+        Compact,
+        Reopen,
+        Set(5, b"five".to_vec()),
+    ];
+    let past: model::Change = (4, Some(b"past".to_vec()));
+    let over: model::Change = (3, Some(b"three".to_vec()));
+    let mut checked = 0;
+    for phase in [
+        Phase::Reserved,
+        Phase::Copying,
+        Phase::Renamed,
+        Phase::Copied,
+        Phase::Repointing,
+        Phase::Repointed,
+        Phase::Unlisted,
+    ] {
+        let at_phase = (phase, vec![over.clone(), CHECKPOINT]);
+        let plan = if phase == Phase::Reserved {
+            vec![(phase, vec![past.clone(), over.clone(), CHECKPOINT])]
+        } else {
+            vec![(Phase::Reserved, vec![past.clone()]), at_phase]
+        };
+        let mut plans = vec![Plan::new(); ops.len()];
+        plans[5] = plan;
+        let disks = cut_at_every_step(&ops, &plans, hint::spill_at(), checkpointing(), Some(64));
+        println!("power cut, checkpoint at {phase:?}: {disks} disks checked");
+        checked += disks;
+    }
+    assert_eq!(checked, 7_148_977);
+}
+
+/// Checkpoints in `SyncMode::Never` (DESIGN 12, workload 3), on a disk
+/// that lands unsynced writes as any set of 16-byte blocks: each
+/// checkpoint follows unsynced writes, and syncs them before its meta
+/// names the log's end (9.1).
+#[test]
+fn no_write_before_a_checkpoint_is_lost_to_a_power_cut_at_any_step_without_fsyncs() {
+    use Op::*;
+    let ops = vec![
+        Set(1, b"1".to_vec()),
+        Set(2, b"2".to_vec()),
+        Checkpoint,
+        Set(1, b"one".to_vec()),
+        Delete(2),
+        Checkpoint,
+        Set(3, b"3".to_vec()),
+    ];
+    let plans = vec![Plan::new(); ops.len()];
+    let never = Options {
+        sync: crate::SyncMode::Never,
+        ..checkpointing()
+    };
+    let checked = cut_at_every_step(&ops, &plans, hint::spill_at(), never, Some(16));
+    println!("power cut, checkpoint, SyncMode::Never: {checked} disks checked");
+    assert_eq!(checked, 28_185);
 }
 
 /// Checks the store on `fs` verifies, compacts to `state`, and verifies

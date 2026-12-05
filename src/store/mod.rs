@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use crate::fs::{Fs, LogFile, OsFs};
 use crate::hint;
-use crate::index::Entry;
+use crate::index::{Checkpoints, Entry};
 use crate::manifest;
 use crate::options::{AutoCompact, Compression, Options, SyncMode};
 use crate::record::{Fields, HEADER_LEN, Record, decode_header, decode_payload, decompress};
@@ -41,12 +41,14 @@ use background::Background;
 pub(crate) use background::Phase;
 #[cfg(any(test, fuzzing))]
 pub(crate) use checkpoint::Checkpointed;
+#[cfg(fuzzing)]
+pub(crate) use checkpoint::fuzz_index;
 #[cfg(any(test, fuzzing))]
 pub(crate) use commit::{Did, Write};
 use commit::{Dropping, Queue};
 #[cfg(test)]
 pub(crate) use compact::walking;
-use open::{Opened, load, open_segments};
+use open::{Opened, Unfit, load, open_segments, replay};
 use scan::scan;
 pub use snapshot::{Iter, Snapshot};
 pub use table::{Table, TxTable};
@@ -433,6 +435,22 @@ fn dead_bytes<L>(segments: &[Arc<Segment<L>>], tables: &Tables) -> Result<Vec<u6
             })
         })
         .collect()
+}
+
+/// The offset of an entry of `tables` that no segment of `segments` holds,
+/// if there is one: a checkpoint's entry into a segment that is gone, which
+/// replay should have moved or removed.
+fn outside_the_log<L>(segments: &[Segment<L>], tables: &Tables) -> Result<Option<u64>, Error> {
+    let mut outside = None;
+    tables.for_each(|_, _, entry| {
+        let after = segments.partition_point(|s| s.base <= entry.offset);
+        let held = after > 0 && entry.offset + entry.record_len() <= segments[after - 1].end();
+        if !held && outside.is_none() {
+            outside = Some(entry.offset);
+        }
+        Ok(())
+    })?;
+    Ok(outside)
 }
 
 /// The segment in `segments` holding the byte at `offset`, if one does.
@@ -887,22 +905,73 @@ impl<F: Fs> Inner<F> {
         if segments.is_empty() {
             segments.push(create(&fs, &dir.join(log_name(0)), 0)?);
         }
-        // Not read until open loads checkpoints: a first checkpoint into it
-        // would leave the other meta slot holding a stale meta.
+        // An index `open` can't use is removed: a first checkpoint into it
+        // would leave the other meta slot holding a stale meta (DESIGN 4.4).
         let index_path = dir.join(checkpoint::INDEX_FILE_NAME);
-        if fs.open_existing_pages(&index_path).is_ok() {
-            fs.remove(&index_path)?;
-        }
+        let mut checkpoint = match fs.open_existing_pages(&index_path) {
+            Ok(file) => match Checkpoints::load(file, checkpoint::CACHE_BYTES) {
+                Ok(loaded) => Some(loaded),
+                Err(err) => {
+                    log::warn!(
+                        "removed tally.index, which holds no checkpoint to open from: {err}"
+                    );
+                    fs.remove(&index_path)?;
+                    None
+                }
+            },
+            Err(err) if err.kind() == ErrorKind::NotFound => None,
+            Err(err) => return Err(err.into()),
+        };
         segments.last().expect("one was just made").file.sync()?;
         fs.sync_dir(dir)?;
         fs.sync_dir(parent)?;
         let unprotected = protect::check_parities(&fs, dir, &segments)?;
         let spill_at = hint::spill_at();
-        let (index, active_hint) = load(&fs, dir, &mut segments, spill_at)?;
-        let index = index.finish(|table, key, entry| {
-            let at = segments.partition_point(|s| s.base <= entry.offset) - 1;
-            read_set(&segments[at], entry, table, key).map(|(_, value)| value)
-        })?;
+        let mut durable_x = checkpoint::NO_CHECKPOINT;
+        let mut opened = None;
+        if let Some((checkpoints, found)) = checkpoint.take() {
+            let x = found.x;
+            match replay(&fs, dir, &mut segments, spill_at, found)? {
+                Ok((mut trees, active_hint)) => {
+                    let default = trees.remove(&0).expect("a checkpoint holds table 0");
+                    let index = Tables::from_trees(default, trees, |table, key, entry| {
+                        let at = segments.partition_point(|s| s.base <= entry.offset) - 1;
+                        read_set(&segments[at], entry, table, key).map(|(_, value)| value)
+                    })?;
+                    match outside_the_log(&segments, &index)? {
+                        None => {
+                            durable_x = x;
+                            opened = Some((index, active_hint, Some(checkpoints)));
+                        }
+                        Some(offset) => {
+                            log::warn!(
+                                "removed tally.index, which points at {offset}, outside the log"
+                            );
+                            drop(checkpoints);
+                            fs.remove(&index_path)?;
+                            fs.sync_dir(dir)?;
+                        }
+                    }
+                }
+                Err(Unfit(why)) => {
+                    log::warn!("removed tally.index, which doesn't fit the log: {why}");
+                    drop(checkpoints);
+                    fs.remove(&index_path)?;
+                    fs.sync_dir(dir)?;
+                }
+            }
+        }
+        let (index, active_hint, checkpoints) = match opened {
+            Some(opened) => opened,
+            None => {
+                let (index, active_hint) = load(&fs, dir, &mut segments, spill_at)?;
+                let index = index.finish(|table, key, entry| {
+                    let at = segments.partition_point(|s| s.base <= entry.offset) - 1;
+                    read_set(&segments[at], entry, table, key).map(|(_, value)| value)
+                })?;
+                (index, active_hint, None)
+            }
+        };
         let live = AtomicU64::new(index.tree(0).expect("table 0").len());
         let end = segments.last().expect("there is always a segment").end();
         if !listed {
@@ -945,8 +1014,8 @@ impl<F: Fs> Inner<F> {
             dropping: Arc::default(),
             recount_owed: AtomicBool::new(false),
             poisoned: Arc::new(AtomicBool::new(false)),
-            checkpoints: Mutex::new(None),
-            durable_x: AtomicU64::new(checkpoint::NO_CHECKPOINT),
+            checkpoints: Mutex::new(checkpoints),
+            durable_x: AtomicU64::new(durable_x),
             unrepointed: Mutex::new(None),
             #[cfg(test)]
             checkpoint_cache: std::sync::atomic::AtomicUsize::new(checkpoint::CACHE_BYTES),

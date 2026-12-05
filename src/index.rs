@@ -31,7 +31,7 @@ mod pager;
 #[cfg(test)]
 mod reference;
 
-pub(crate) use checkpoint::{Checkpoints, Clean, Frozen};
+pub(crate) use checkpoint::{Checkpoints, Clean, Frozen, OnDisk};
 use page::PageRef;
 pub(crate) use pager::Holding;
 #[cfg(test)]
@@ -93,11 +93,11 @@ fn reached_leaf() {
 }
 
 /// The bytes of a page of `tally.index`, which bound each node. Small
-/// under test, so tests of a few hundred keys reach the depths and full
-/// branches that at 4 KiB take millions.
-#[cfg(not(test))]
+/// under test and fuzzing, so a few hundred keys reach the depths and
+/// full branches that at 4 KiB take millions.
+#[cfg(not(any(test, fuzzing)))]
 const PAGE_SIZE: usize = 4096;
-#[cfg(test)]
+#[cfg(any(test, fuzzing))]
 const PAGE_SIZE: usize = page::MIN_PAGE;
 
 /// How many keys of `key_len` bytes a full leaf holds.
@@ -1139,6 +1139,26 @@ impl Tree {
             epoch: Arc::new(Epoch(0)),
             unlinked: Unlinked::default(),
         }
+    }
+
+    /// Table's tree as a checkpoint left it: rooted at page `root` of
+    /// height `height`, holding `len` keys, reading pages through `pages`.
+    /// Reads the root page.
+    fn loaded(
+        root: Option<PageRef>,
+        height: u8,
+        len: u64,
+        page_size: usize,
+        pages: Arc<dyn Load>,
+    ) -> Result<Tree, Error> {
+        let mut tree = Tree::with_page_size(page_size);
+        if let Some(at) = root {
+            tree.root = pages.load(at, height, None, None)?;
+            tree.height = height;
+            tree.len = len;
+        }
+        tree.pages = Some(pages);
+        Ok(tree)
     }
 
     fn cx(&self) -> Cx<'_> {

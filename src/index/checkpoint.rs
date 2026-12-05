@@ -102,6 +102,32 @@ pub(crate) struct Checkpoints<P> {
     /// Set by a failure after which no checkpoint runs until the store is
     /// reopened (DESIGN 9.2).
     stopped: bool,
+    /// The checkpoint `open` loaded, until the first checkpoint after it
+    /// walks it for the pages it reaches (DESIGN 5.4).
+    walk: Option<Walk>,
+}
+
+/// The pages of a loaded checkpoint to walk: each table's root and height,
+/// and its blob's pages.
+struct Walk {
+    roots: Vec<(u32, PageRef, u8)>,
+    blob: Vec<u32>,
+}
+
+/// The newest checkpoint `open` found in `tally.index`: every table's
+/// tree, reading its pages from the file, and what the checkpoint
+/// recorded of the log.
+pub(crate) struct OnDisk {
+    pub(crate) trees: Vec<(u32, Tree)>,
+    /// The end of the log the trees reflect.
+    pub(crate) end: u64,
+    /// Where replay starts: `end`, or the base of `unrepointed` if lower.
+    pub(crate) x: u64,
+    /// A compaction's copies the trees don't point at yet: their base,
+    /// where they end, and the segments it cleans.
+    pub(crate) unrepointed: Option<(u64, u64, Vec<u64>)>,
+    /// Each segment's base, length and live bytes as of the trees.
+    pub(crate) segments: Vec<(u64, u64, u64)>,
 }
 
 impl<P: PageFile + Send + Sync + 'static> Checkpoints<P> {
@@ -117,7 +143,99 @@ impl<P: PageFile + Send + Sync + 'static> Checkpoints<P> {
             froze: BTreeMap::new(),
             epoch: 0,
             stopped: false,
+            walk: None,
         }
+    }
+
+    /// Checkpoints into `file`, from the newest checkpoint it holds, which
+    /// `open` goes on from. Reads its meta pages, its blob and each
+    /// table's root page. Fails if no meta is valid, or the blob or a root
+    /// is damaged.
+    pub(crate) fn load(file: P, cache_bytes: usize) -> Result<(Checkpoints<P>, OnDisk), Error> {
+        let meta = meta::newest(&file)?;
+        let page_size = meta.page_size as usize;
+        let pager = Pager::new(file, page_size, cache_bytes);
+        let mut blob = Vec::new();
+        let bytes =
+            page::decode_blob(meta.state, meta.state_len as usize, page_size, |at, buf| {
+                blob.push(at);
+                page::read(pager.file(), at, buf)
+            })?;
+        let state = State::decode(&bytes, u64::from(meta.state.page) * page_size as u64)?;
+        let mut trees = Vec::with_capacity(state.tables.len());
+        let mut roots = Vec::new();
+        for table in &state.tables {
+            let pages = pager.table(table.id);
+            trees.push((
+                table.id,
+                Tree::loaded(table.root, table.height, table.len, page_size, pages)?,
+            ));
+            if let Some(at) = table.root {
+                roots.push((table.id, at, table.height));
+            }
+        }
+        let found = OnDisk {
+            trees,
+            end: meta.end,
+            x: meta.replay(),
+            unrepointed: meta
+                .unrepointed
+                .map(|u| (u.base, u.copies_end, state.chosen.clone())),
+            segments: state
+                .segments
+                .iter()
+                .map(|s| (s.base, s.len, s.live))
+                .collect(),
+        };
+        let checkpoints = Checkpoints {
+            pager,
+            page_size,
+            free: Free::new(meta.pages),
+            generation: meta.generation,
+            blob: blob.clone(),
+            pins: Vec::new(),
+            froze: BTreeMap::new(),
+            epoch: 0,
+            stopped: false,
+            walk: Some(Walk { roots, blob }),
+        };
+        Ok((checkpoints, found))
+    }
+
+    /// Finds the pages free below the loaded checkpoint's `pages`: those
+    /// none of its branches or its blob names, reusable at once. Reads its
+    /// branch pages, not its leaves.
+    fn walk(&mut self) -> Result<(), Error> {
+        let Some(walk) = &self.walk else {
+            return Ok(());
+        };
+        let mut reachable = walk.blob.clone();
+        for &(table, at, height) in &walk.roots {
+            let pages = self.pager.table(table);
+            let mut stack = vec![(at, height)];
+            while let Some((at, height)) = stack.pop() {
+                reachable.push(at.page);
+                if height == 0 {
+                    continue;
+                }
+                let node = pages.load(at, height, None, None)?;
+                let Body::Branch { children, .. } = &node.body else {
+                    unreachable!("a page of height {height} is a branch");
+                };
+                for child in children {
+                    let Child::Page(at, _) = child else {
+                        unreachable!("a node read from a page has its children on pages");
+                    };
+                    stack.push((*at, height - 1));
+                }
+            }
+        }
+        let free = Free::found(self.free.end(), reachable, self.generation)
+            .map_err(|page| page::damaged(page, self.page_size))?;
+        self.free = free;
+        self.froze.insert(self.generation, 0);
+        self.walk = None;
+        Ok(())
     }
 
     pub(crate) fn stopped(&self) -> bool {
@@ -180,6 +298,7 @@ impl<P: PageFile + Send + Sync + 'static> Checkpoints<P> {
     /// before it sets any node's page. Fails, changing nothing but what is
     /// free, if a dropped table's branch can't be read.
     pub(crate) fn assign(&mut self, frozen: &Frozen, epoch: u64) -> Result<Written, Error> {
+        self.walk()?;
         self.release();
         let k = meta::after(self.generation);
         let generation = k as u32;

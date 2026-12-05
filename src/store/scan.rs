@@ -93,6 +93,62 @@ pub(super) fn scan(
     })
 }
 
+/// As `scan`, on one thread, handing `sink` each Set and Delete to apply,
+/// in order, with the offset of the last record read: its own, or for one
+/// in a batch, the batch's last record's. Stops at the first error `sink`
+/// returns.
+pub(super) fn scan_each(
+    file: &impl LogFile,
+    start: u64,
+    len: u64,
+    newest: bool,
+    sink: &mut impl FnMut(u64, u32, &[u8], Option<Entry>) -> Result<(), Error>,
+    record: &mut impl FnMut(Scanned) -> Result<(), Error>,
+) -> Result<Scan, Error> {
+    let last = std::cell::Cell::new(start);
+    let failed = std::cell::RefCell::new(None);
+    let scanned = scan_into(
+        file,
+        start,
+        len,
+        SCAN_BUFFER,
+        &mut |table, key, entry| {
+            let mut failed = failed.borrow_mut();
+            if failed.is_none()
+                && let Err(err) = sink(last.get(), table, key, entry)
+            {
+                *failed = Some(err);
+            }
+        },
+        &mut |read: Scanned| {
+            last.set(read.offset);
+            match &*failed.borrow() {
+                Some(_) => Err(Error::Corruption {
+                    offset: read.offset,
+                    reason: CorruptionReason::IndexPage,
+                }),
+                None => record(read),
+            }
+        },
+    );
+    if let Some(err) = failed.into_inner() {
+        return Err(err);
+    }
+    if let Err(Error::Corruption { offset, .. }) = scanned
+        && newest
+        && let Some(dropped) = torn_after(file, offset, len)?
+    {
+        return Ok(Scan {
+            end: offset,
+            dropped,
+        });
+    }
+    scanned.map(|()| Scan {
+        end: len,
+        dropped: 0,
+    })
+}
+
 /// `None` if a record on its own carrying `SYNCED` starts after `offset`
 /// and before `len`, by its header checksum and, if it ends by `len`, its
 /// payload checksum: every byte before it was durable, so the damage at

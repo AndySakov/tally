@@ -418,17 +418,255 @@ fn origins_stay_one_link_deep_across_checkpoints() {
     assert_eq!(store.tables().tree(0).unwrap().origin_depth(), 1);
 }
 
-/// A store that never checkpoints writes no `tally.index`, and one that
-/// opens over a stale one removes it.
+fn reopen(fs: &MemFs) -> Store<MemFs> {
+    let store = Store::open_in(fs.clone(), Path::new(DIR), plain()).unwrap();
+    store.set_checkpoint_cache(0);
+    store
+}
+
+fn index_path() -> std::path::PathBuf {
+    Path::new(DIR).join(INDEX_FILE_NAME)
+}
+
+/// `open` goes on from the newest checkpoint: the trees on its pages, and
+/// the records past its X replayed, new tables' among them. The next
+/// checkpoint takes the next generation.
 #[test]
-fn open_removes_a_stale_index() {
+fn open_goes_on_from_the_newest_checkpoint() {
+    let (fs, store) = store(plain());
+    fill(&store, 40, 0);
+    written(&store);
+    let x = store.durable_x();
+    fill(&store, 20, 1);
+    store.delete(k(39)).unwrap();
+    store.table(b"t").unwrap().set(k(1), v(1, 7)).unwrap();
+    drop(store);
+    let store = reopen(&fs);
+    assert!(store.tables().tree(0).unwrap().paged());
+    assert_eq!(store.durable_x(), x);
+    let check = |store: &Store<MemFs>| {
+        for i in 0..39 {
+            let round = usize::from(i < 20);
+            assert_eq!(store.get(&k(i)).unwrap(), Some(v(i, round)), "{i}");
+        }
+        assert_eq!(store.get(&k(39)).unwrap(), None);
+        assert_eq!(
+            store.table(b"t").unwrap().get(&k(1)).unwrap(),
+            Some(v(1, 7))
+        );
+        assert_eq!(store.len(), 39);
+        store.verify().unwrap();
+    };
+    check(&store);
+    assert_eq!(written(&store), 2);
+    assert_eq!(store.index_pages(), (24, 0, 8));
+    drop(store);
+    let store = reopen(&fs);
+    check(&store);
+}
+
+/// A damaged newest meta leaves the checkpoint before it, and two leave
+/// none: `open` removes the file and builds the index from the log.
+#[test]
+fn a_damaged_meta_falls_back_to_the_other_and_two_to_the_log() {
+    let (fs, store) = store(plain());
+    fill(&store, 40, 0);
+    written(&store);
+    fill(&store, 40, 1);
+    assert_eq!(written(&store), 2);
+    fill(&store, 10, 2);
+    let page = store.tables().tree(0).unwrap().page_size();
+    drop(store);
+    let damage = |at: usize| {
+        let mut bytes = fs.read(&index_path()).unwrap();
+        bytes[at..at + 8].fill(0);
+        fs.put(&index_path(), &bytes);
+    };
+    let check = |store: &Store<MemFs>| {
+        for i in 0..40 {
+            let round = if i < 10 { 2 } else { 1 };
+            assert_eq!(store.get(&k(i)).unwrap(), Some(v(i, round)), "{i}");
+        }
+        store.verify().unwrap();
+    };
+    // Generation 2 is in slot 0.
+    damage(0);
+    let store = reopen(&fs);
+    check(&store);
+    assert_eq!(written(&store), 2);
+    drop(store);
+    damage(0);
+    damage(page);
+    let store = reopen(&fs);
+    assert!(fs.read(&index_path()).is_none());
+    assert!(!store.tables().tree(0).unwrap().paged());
+    check(&store);
+}
+
+/// A power cut at any step after a checkpoint taken at each phase of a
+/// compaction leaves every acknowledged write, read from that checkpoint
+/// and the log past its X (DESIGN 4.3).
+#[test]
+fn a_cut_after_a_checkpoint_at_each_compaction_phase_loses_nothing() {
+    for phase in [
+        Phase::Reserved,
+        Phase::Copied,
+        Phase::Repointing,
+        Phase::Repointed,
+        Phase::Unlisted,
+    ] {
+        let (fs, store) = store(plain());
+        fill(&store, 30, 0);
+        for i in 0..10 {
+            store.delete(k(i)).unwrap();
+        }
+        fill(&store, 5, 1);
+        let taken = Arc::new(std::sync::Mutex::new(None));
+        let take = Arc::clone(&taken);
+        let disk = fs.clone();
+        store.on_phase(move |inner, now| {
+            if now == phase && take.lock().unwrap().is_none() {
+                inner.set(k(40), v(40, 0)).unwrap();
+                // A key the compaction copies, newer than its copy.
+                inner.set(k(15), v(15, 9)).unwrap();
+                assert!(matches!(
+                    inner.checkpoint().unwrap(),
+                    Checkpointed::Written(_)
+                ));
+                inner.set(k(41), v(41, 0)).unwrap();
+                *take.lock().unwrap() = Some(disk.disk());
+            }
+        });
+        store.compact().unwrap();
+        store.set(k(42), v(42, 0)).unwrap();
+        drop(store);
+        let at_phase = taken.lock().unwrap().take().expect("the phase came");
+        let mut from_checkpoint = 0;
+        for (disk, all) in [(at_phase, false), (fs.disk(), true)] {
+            for cut in disk.cuts() {
+                let store = reopen(&MemFs::after(&disk, cut));
+                from_checkpoint += usize::from(store.tables().tree(0).unwrap().paged());
+                for i in 0..30 {
+                    let want = match i {
+                        0..5 => Some(v(i, 1)),
+                        5..10 => None,
+                        15 => Some(v(15, 9)),
+                        _ => Some(v(i, 0)),
+                    };
+                    assert_eq!(store.get(&k(i)).unwrap(), want, "{phase:?} {i} {cut:?}");
+                }
+                for i in [40, 41] {
+                    assert_eq!(store.get(&k(i)).unwrap(), Some(v(i, 0)), "{phase:?} {i}");
+                }
+                if all {
+                    assert!(store.get(&k(42)).unwrap().is_some() || cut.keep == 0);
+                }
+                store.verify().unwrap();
+            }
+        }
+        eprintln!("{phase:?}: {from_checkpoint} opens from the checkpoint");
+        assert!(from_checkpoint > 0, "{phase:?}");
+    }
+}
+
+/// The X of the checkpoint `open` went on from holds for compaction
+/// (DESIGN 4.6): a Delete past it is carried.
+#[test]
+fn open_keeps_the_loaded_checkpoint_x_for_compaction() {
+    let (fs, store) = store(plain());
+    store.set(k(1), v(1, 0)).unwrap();
+    written(&store);
+    drop(store);
+    let store = reopen(&fs);
+    store.delete(k(1)).unwrap();
+    store.compact().unwrap();
+    assert_eq!(log_len(&store), 23);
+}
+
+/// A segment the checkpoint points into may be gone once a compaction
+/// cleaned it, when every record of it the checkpoint points at is dead
+/// past X: replay removes those entries, and `open` goes on from the
+/// checkpoint, carrying the Delete again.
+#[test]
+fn a_checkpoint_into_a_segment_compacted_away_still_opens() {
+    let (fs, store) = store(plain());
+    store.set(k(1), v(1, 0)).unwrap();
+    written(&store);
+    store.delete(k(1)).unwrap();
+    store.compact().unwrap();
+    let x = store.durable_x();
+    drop(store);
+    let store = reopen(&fs);
+    assert!(store.tables().tree(0).unwrap().paged());
+    assert_eq!((store.durable_x(), store.get(&k(1)).unwrap()), (x, None));
+    store.compact().unwrap();
+    assert_eq!(log_len(&store), 23);
+    store.verify().unwrap();
+}
+
+/// `repair` removes `tally.index` before it moves damage aside: a
+/// checkpoint may point into what it moves.
+#[test]
+fn repair_removes_the_index() {
     let (fs, store) = store(plain());
     fill(&store, 5, 0);
     written(&store);
     drop(store);
-    let path = Path::new(DIR).join(INDEX_FILE_NAME);
-    assert!(fs.open_existing_pages(&path).is_ok());
-    let store = Store::open_in(fs.clone(), Path::new(DIR), plain()).unwrap();
-    assert!(fs.open_existing_pages(&path).is_err());
-    assert_eq!(store.get(&k(4)).unwrap(), Some(v(4, 0)));
+    let log = Path::new(DIR).join(crate::segment::log_name(0));
+    let mut bytes = fs.read(&log).unwrap();
+    let third = crate::segment::FILE_HEADER_LEN as usize + 2 * 27;
+    bytes[third + 20] ^= 1;
+    fs.put(&log, &bytes);
+    assert!(Store::repair_in(&fs, Path::new(DIR)).unwrap().is_some());
+    assert!(fs.read(&index_path()).is_none());
+    let store = reopen(&fs);
+    for i in 0..2 {
+        assert_eq!(store.get(&k(i)).unwrap(), Some(v(i, 0)));
+    }
+    assert_eq!(store.get(&k(2)).unwrap(), None);
+    store.verify().unwrap();
+}
+
+/// The first checkpoint after `open` finds the pages the loaded checkpoint
+/// doesn't reach, and writes into them (DESIGN 5.4): here the pages of the
+/// checkpoint before it, so the file doesn't grow.
+#[test]
+fn the_first_checkpoint_after_open_reuses_pages_the_loaded_one_does_not_reach() {
+    let (fs, store) = store(plain());
+    fill(&store, 40, 0);
+    written(&store);
+    fill(&store, 40, 1);
+    written(&store);
+    let pages = store.index_pages().0;
+    drop(store);
+    let store = reopen(&fs);
+    fill(&store, 40, 2);
+    written(&store);
+    assert_eq!((pages, store.index_pages()), (23, (24, 0, 11)));
+    for i in 0..40 {
+        assert_eq!(store.get(&k(i)).unwrap(), Some(v(i, 2)));
+    }
+    store.verify().unwrap();
+}
+
+/// A damaged page of `tally.index` fails every open, which reads every
+/// leaf for its dead bytes, since each loads the same pages: `repair`
+/// removes the index though the log is sound (DESIGN 9.2, decision 9).
+#[test]
+fn repair_removes_an_index_with_a_damaged_page() {
+    let (fs, store) = store(plain());
+    fill(&store, 40, 0);
+    written(&store);
+    drop(store);
+    let mut bytes = fs.read(&index_path()).unwrap();
+    bytes[128 * 3 + 40] ^= 1;
+    fs.put(&index_path(), &bytes);
+    index_page(Store::open_in(fs.clone(), Path::new(DIR), plain()).map(|_| None));
+    assert!(Store::repair_in(&fs, Path::new(DIR)).unwrap().is_none());
+    assert!(fs.read(&index_path()).is_none());
+    let store = reopen(&fs);
+    for i in 0..40 {
+        assert_eq!(store.get(&k(i)).unwrap(), Some(v(i, 0)));
+    }
+    store.verify().unwrap();
 }

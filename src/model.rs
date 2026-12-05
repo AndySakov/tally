@@ -272,6 +272,7 @@ pub fn write<F: Fs>(store: &Inner<F>, t: u8, op: &Op) -> Result<(), Error> {
         Op::Delete(k) => store.delete(key(t, *k)),
         Op::Compact => store.compact(),
         Op::Sync => store.sync(),
+        Op::Checkpoint => store.checkpoint().map(drop),
         Op::Batch(changes) => store.write(batch(t, changes)),
         Op::Group(writes) => {
             let group: Vec<Write> = writes
@@ -298,9 +299,13 @@ pub fn changes(op: &Op) -> Vec<Change> {
         Op::Delete(k) => vec![(*k, None)],
         Op::Batch(changes) => changes.clone(),
         Op::Group(writes) => writes.concat(),
-        Op::Get(_) | Op::Reopen | Op::Compact | Op::Sync | Op::Snapshot | Op::Range(..) => {
-            Vec::new()
-        }
+        Op::Get(_)
+        | Op::Reopen
+        | Op::Compact
+        | Op::Sync
+        | Op::Checkpoint
+        | Op::Snapshot
+        | Op::Range(..) => Vec::new(),
         _ => unreachable!("not a plain write"),
     }
 }
@@ -1626,6 +1631,9 @@ pub struct Model<F: Fs + Clone> {
     /// Snapshots of the store open now, with the named tables as they
     /// were, by id.
     named_snapshots: Vec<(Snapshot<F>, BTreeMap<u32, State>)>,
+    /// What the thread wrote since the last checkpoint, kept across a
+    /// reopen, which goes on from that checkpoint.
+    since_checkpoint: Option<BTreeSet<Written>>,
 }
 
 impl<F: Fs + Clone> Model<F> {
@@ -1641,6 +1649,7 @@ impl<F: Fs + Clone> Model<F> {
             log_len: 0,
             snapshots: Vec::new(),
             named_snapshots: Vec::new(),
+            since_checkpoint: None,
         };
         let mut rest = ops;
         loop {
@@ -1648,12 +1657,16 @@ impl<F: Fs + Clone> Model<F> {
             store.set_history_cap(cap);
             let mut thread = Thread::new(&store, 0, cap);
             thread.named = std::mem::take(&mut model.named);
+            // Open publishes the log's end, so a checkpoint after it passes
+            // the copies of Deletes carried before it.
+            thread.history.since_checkpoint = model.since_checkpoint.take();
             let reopen = rest.iter().position(|op| matches!(op, Op::Reopen));
             let (now, later) = rest.split_at(reopen.unwrap_or(rest.len()));
             for op in now {
                 model.step(&store, &mut thread, op);
             }
             model.named = std::mem::take(&mut thread.named);
+            model.since_checkpoint = thread.history.since_checkpoint.take();
             drop(thread);
             model.named_snapshots.clear();
             // Before a reopen recounts the dead bytes, so the counts kept
