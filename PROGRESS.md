@@ -99,7 +99,7 @@ Neither is merged into main, and neither has code main needs.
 ## State
 
 - 7c2a is #73 against main, all CI green at 71c8347, awaiting Temi's merge.
-- 7c2b on `open-checkpoint`, PR stacked on checkpoint-write. Retarget it to main once #73 merges.
+- 7c2b on `open-checkpoint` is #74, stacked on checkpoint-write. Blocked: see the blocker below. Retarget it to main once #73 merges.
 
 ## 7c2b, branch open-checkpoint (stacked on checkpoint-write)
 
@@ -139,10 +139,40 @@ Deviations from the design, left for later in 7c2b:
 
 CI estimate: Linux job +3 to 5 min for the new workloads.
 
+## Blocker for #74: replay loses writes after a compaction that copies nothing (08:15)
+
+#74's Linux CI fails `threads_on_one_store_match_their_own_maps` and `threads_on_one_compressing_store_match_their_own_maps`. Locally the compressing one fails about half the runs at 37517f8 and later, and passed 17 of 17 at 71c8347. So #73 is not affected: nothing reads its checkpoints, and a stale copy range there only lowers X, which carries a few extra Deletes.
+
+Cause, confirmed with prints in replay and a deterministic test:
+
+1. A compaction reserves `[B, B + most)` and marks it unrepointed. A checkpoint frozen now records copies `[B, copies_end)` in its blob.
+2. The compaction finds nothing to copy (every chosen record dead). It unmarks, releases the reservation and, when the active segment was among the chosen, rolls the new active segment to B (`self.roll(&writing, base)` in compact.rs). If the active segment wasn't chosen, the next write appends at B anyway.
+3. Ordinary writes, catalog records included, now sit in `[B, copies_end)`. Replay takes them for copies and applies one only if its key points below B, so a new key is dropped.
+
+Deterministic test (on branch `open-checkpoint-live-bytes`, fails there and on `open-checkpoint`): `a_write_after_a_compaction_that_copies_nothing_survives_a_checkpoint_taken_during_it`. It sets and deletes k0, checkpoints at `Phase::Reserved` of a compaction, writes k2, reopens: k2 is `None` (copies recorded `[50, 100)`, k2 at 50).
+
+The design (4.3) assumes `[B, copies_end)` only ever holds copies. The code hands those offsets back. Fixes that would work, which is Temi's call:
+
+- a. **Never reuse reserved offsets.** After a compaction that copies nothing, roll the next write past the reservation's end, as writes during a compaction already do (`roll(writing, reserved.end)` in commit.rs). Keeps the design's replay rule. Changes segment layout after such compactions, so it likely moves pinned power-cut counts and adds a roll (fsync, directory sync, manifest write) to those compactions.
+- b. **The same, but only when a checkpoint froze while marked.** No layout change for stores that never checkpoint mid-compaction. One more piece of state.
+- c. **Replay decides what is a copy.** For example, count a record as a copy only if it lies in a segment based at B. That fixes the not-chosen case but not the rolled-active case, where the segment at B holds ordinary writes. There is no copy flag in the record header, so this needs a format change or a weaker test.
+
+I lean to (a): smallest rule and closest to the design, at the cost of re-pinning counts. Not done, since it changes compaction's layout and the brief says to stop at a design call.
+
+#74 must not merge until this is fixed. Its PR body says so.
+
+## 4.5 (dead bytes from the blob): on branch `open-checkpoint-live-bytes`, not in #74
+
+- Replay keeps each segment's live bytes from the blob. The copy segment is recounted from 0, with a probe for records in `[copies_end, E)` still pointed at. Each applied change subtracts the old entry and adds the new one, and tables dropped since the checkpoint are subtracted by walking their trees alone. A blob segment that is gone must end at 0 live bytes, or the index is unfit. That replaces `outside_the_log`, and open no longer reads every leaf.
+- Chosen segments are not forced to 0 as the design says: a cut before the copies are durable leaves keys in them, and per-change accounting already subtracts each key the copy rule moves. `verify` compares dead bytes with a recount, and passes on every store test and the new power-cut workloads (which now call `verify` after each recovery from a checkpoint).
+- With it, open succeeds over a damaged leaf and only the read that reaches it fails, as the design says.
+- Mutants (store tests): killed: copy segment not recounted, old entry not subtracted past E, dropped table not subtracted, copy's old entry not subtracted. Survived: the `[copies_end, E)` probe (copies get a segment of their own, so it may be dead code), and the gone-segment check (no test reaches a gone segment with live bytes outside the phase workload).
+- The threaded model failures above happen with or without it.
+
 ## Open questions
 
-None yet.
+1. The fix for the blocker above: (a), (b) or (c).
 
 ## Blockers
 
-None.
+- #74: replay loses writes after a compaction that copies nothing. Needs the fix chosen (Open questions 1).
