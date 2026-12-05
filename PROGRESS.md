@@ -96,10 +96,48 @@ Neither is merged into main, and neither has code main needs.
 - `seal-compaction` (339a5a2, 2026-11-28, local only): 1 commit ahead and 179 behind. An earlier version of the same measurement test, plus an `ended_newest` counter. The seal itself landed on main separately (6f16291, "Hang parity off one seal() function", in #52).
 - Superseded in effect: the feature work is either on main (seal) or rejected (merge-small). The only unique content is the measurement test, which would need rewriting against today's compaction (compaction by key since #69). Both kept, nothing deleted.
 
-## State at stop (05:55, usage limit)
+## State
 
-- 7c2a open as #73 against main, CI running at push. Not yet seen green.
-- 7c2b not started. Next: a branch stacked on checkpoint-write, gap items 6 to 14, design sections 4.4, 4.5, 5.4, 12 and 14 of the PR 7 proposal.
+- 7c2a is #73 against main, all CI green at 71c8347, awaiting Temi's merge.
+- 7c2b on `open-checkpoint`, PR stacked on checkpoint-write. Retarget it to main once #73 merges.
+
+## 7c2b, branch open-checkpoint (stacked on checkpoint-write)
+
+Commits: 37517f8 open from a checkpoint, f0b3433 repair removes `tally.index`, 64f767d power-cut workloads.
+
+Done:
+
+- Open loads the newest valid meta (falls back to the other slot, then to the log), the blob and each table's root page; checks blob segment lengths (sealed exact, last recorded at least as long) and that the log reaches E after the torn cut.
+- Replay from X: a record at or past E is applied; a copy in `[B, copies_end)` moves its key only if the key points below B (a Delete copy is skipped); anything else below E is skipped. The catalog is read after replay.
+- An index that doesn't fit the log is removed, the directory fsynced, and the index built from the log as before. `durable_x` is the loaded X.
+- 5.4 walk at the first checkpoint after open: branch pages and blob pages of the loaded checkpoint are reachable, the rest free.
+- `repair` removes `tally.index` before it moves damage aside (both `move_aside` and the hint-only branch).
+- Model `Reopen` carries `since_checkpoint`; six shrunk cases saved.
+- Power-cut workloads with a no-rebuild oracle: checkpoint 68,045; checkpoint at each of 7 phases 7,148,977; `Never` 28,185 disks. Together about 3 min locally in release.
+
+Verified (2026-12-05):
+
+- 07:00: release suite without `power_cut::` at f0b3433: 534 lib tests pass, plus kill and recovery tests. Clippy `-D warnings` and fmt clean.
+- 07:15: the three new workloads plus the old `Never` (3,537,693) and spilled (482,925) workloads pass at the 64f767d code.
+- Mutants, each applied alone, all killed:
+  - durable_x not restored at open (`open_keeps_the_loaded_checkpoint_x_for_compaction`)
+  - copies skipped; copies applied unconditionally (store cut test and phase workload)
+  - repair's index removal deleted (`repair_removes_the_index`)
+  - no 5.4 walk; walk missing the blob (`the_first_checkpoint_after_open_reuses_...`, `open_goes_on_...`)
+  - checkpoint never loaded; meta always slot 0; older meta picked; no fsync between pages and meta (checkpoint workload)
+  - no log sync before the meta (`Never` workload)
+
+Deviations from the design, left for later in 7c2b:
+
+- 4.5 dead bytes across open are not taken from the blob: open still walks every entry (`count_dead`), and `outside_the_log` walks them again. Open from a checkpoint is correct but reads every leaf, so it isn't yet faster than a rebuild for a large index.
+- Replay applies per key through the tree, not as a sorted merge reading each leaf once.
+- Replay scans sealed segments past X instead of reading their hints.
+- "Condition 1" as I wrote it in the gap list (a blob segment that is gone with live > 0 discards the index) is wrong: compaction legitimately removes such a segment after the checkpoint, and the model caught it (log 226, want 291). Replaced by a check after replay that every entry lies inside a listed segment. The phrase "condition 1" is not in V2-DESIGN.md or the PR 7 proposal; it came from my gap list.
+- `Checkpoints::load` uses `CACHE_BYTES`, not the test cache setter.
+- No `index` fuzz target yet.
+- The `outside_the_log` fallback has no direct test (the skip-copies mutant reaches it through the phase workload).
+
+CI estimate: Linux job +3 to 5 min for the new workloads.
 
 ## Open questions
 
