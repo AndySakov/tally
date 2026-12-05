@@ -1,0 +1,282 @@
+//! Checkpoints of the index to `tally.index`: what they write, what they
+//! free and when they reuse it, and how they fail.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use super::checkpoint::{Checkpointed, INDEX_FILE_NAME};
+use super::*;
+use crate::fs::PageFile;
+use crate::mem_fs::MemFs;
+
+const DIR: &str = "/db";
+
+fn key(bytes: &[u8]) -> Key {
+    Key::try_from(bytes).unwrap()
+}
+
+fn value(bytes: &[u8]) -> Value {
+    Value::try_from(bytes).unwrap()
+}
+
+fn k(i: usize) -> Key {
+    key(format!("k{i:03}").as_bytes())
+}
+
+fn v(i: usize, round: usize) -> Value {
+    value(format!("v{i}.{round}").as_bytes())
+}
+
+fn plain() -> Options {
+    Options {
+        parity: false,
+        auto_compact: None,
+        segment_bytes: 400,
+        ..Options::default()
+    }
+}
+
+/// A store whose leaves are read from `tally.index` once checkpointed:
+/// it caches none.
+fn store(options: Options) -> (MemFs, Store<MemFs>) {
+    let fs = MemFs::new();
+    let store = Store::open_in(fs.clone(), Path::new(DIR), options).unwrap();
+    store.set_checkpoint_cache(0);
+    (fs, store)
+}
+
+fn fill(store: &Store<MemFs>, n: usize, round: usize) {
+    for i in 0..n {
+        store.set(k(i), v(i, round)).unwrap();
+    }
+}
+
+fn written(store: &Store<MemFs>) -> u64 {
+    match store.checkpoint().unwrap() {
+        Checkpointed::Written(generation) => generation,
+        other => panic!("no checkpoint written: {other:?}"),
+    }
+}
+
+fn index_file(fs: &MemFs) -> <MemFs as Fs>::Pages {
+    fs.open_existing_pages(&Path::new(DIR).join(INDEX_FILE_NAME))
+        .unwrap()
+}
+
+fn log_len(store: &Store<MemFs>) -> u64 {
+    store.segments().iter().map(|s| s.len()).sum()
+}
+
+fn index_page(result: Result<Option<Value>, Error>) {
+    match result {
+        Err(Error::Corruption {
+            reason: CorruptionReason::IndexPage,
+            ..
+        }) => {}
+        other => panic!("not IndexPage: {other:?}"),
+    }
+}
+
+/// A leaf a leader faults in from its page to change is written to a new
+/// page by the next checkpoint, which frees its old one: with the root
+/// above it and the last checkpoint's state, retired at that generation.
+#[test]
+fn a_leaf_faulted_in_and_changed_frees_its_page_at_the_next_checkpoint() {
+    let (_fs, store) = store(plain());
+    fill(&store, 40, 0);
+    assert_eq!(written(&store), 1);
+    assert_eq!(store.tables().tree(0).unwrap().height(), 1);
+    // The meta pages, 8 leaves, the root and the state's 2 pages.
+    assert_eq!(store.index_pages(), (12, 0, 0));
+    store.set(k(5), v(5, 1)).unwrap();
+    assert_eq!(written(&store), 2);
+    // The leaf, the root and the state's 2 pages, written again.
+    assert_eq!(store.index_pages(), (16, 0, 4));
+    assert_eq!(store.get(&k(5)).unwrap(), Some(v(5, 1)));
+    assert_eq!(store.get(&k(6)).unwrap(), Some(v(6, 0)));
+}
+
+/// A snapshot keeps every page its version reaches from reuse, across
+/// checkpoints that free them all: it reads every value it held.
+#[test]
+fn a_snapshot_taken_before_three_checkpoints_reads_every_value() {
+    let (_fs, store) = store(plain());
+    fill(&store, 60, 0);
+    written(&store);
+    let snapshot = store.snapshot();
+    for round in 1..=3 {
+        fill(&store, 60, round);
+        written(&store);
+    }
+    for i in 0..60 {
+        assert_eq!(snapshot.get(&k(i)).unwrap(), Some(v(i, 0)), "key {i}");
+        assert_eq!(store.get(&k(i)).unwrap(), Some(v(i, 3)), "key {i}");
+    }
+    let pinned = store.index_pages();
+    drop(snapshot);
+    fill(&store, 60, 4);
+    written(&store);
+    assert!(store.index_pages().0 <= pinned.0);
+}
+
+/// The pages of a dropped table are freed by the next checkpoint and
+/// reused by a later one: filling another table as large leaves the file
+/// as long.
+#[test]
+fn the_pages_of_a_dropped_table_are_reused_by_another() {
+    let (_fs, store) = store(plain());
+    let a = store.table("a").unwrap();
+    for i in 0..40 {
+        a.set(k(i), v(i, 0)).unwrap();
+    }
+    assert_eq!(written(&store), 1);
+    assert_eq!(store.index_pages(), (14, 0, 0));
+    store.drop_table("a").unwrap();
+    // Its 8 pages, the catalog's leaf that named it, and the state's 2.
+    assert_eq!(written(&store), 2);
+    assert_eq!(store.index_pages(), (16, 0, 11));
+    // Free once the meta that no longer reaches them is durable.
+    assert_eq!(written(&store), 3);
+    assert_eq!(store.index_pages(), (16, 9, 2));
+    let b = store.table("b").unwrap();
+    for i in 0..40 {
+        b.set(k(i), v(i, 1)).unwrap();
+    }
+    // 13 pages written, 11 of them free ones.
+    assert_eq!(written(&store), 4);
+    assert_eq!(store.index_pages(), (18, 0, 3));
+    assert_eq!(b.get(&k(39)).unwrap(), Some(v(39, 1)));
+}
+
+/// A failed fsync of `tally.index` stops checkpoints until the store is
+/// reopened: none writes another byte, and the trees stay as they were.
+#[test]
+fn a_failed_index_fsync_stops_checkpoints() {
+    let (fs, store) = store(plain());
+    fill(&store, 40, 0);
+    written(&store);
+    fill(&store, 40, 1);
+    fs.fail_one_sync_after(0);
+    assert_eq!(store.checkpoint().unwrap(), Checkpointed::Off);
+    let calls = fs.calls();
+    fill(&store, 40, 2);
+    let writes = fs.calls().written - calls.written;
+    assert_eq!(store.checkpoint().unwrap(), Checkpointed::Off);
+    assert_eq!(fs.calls().written - calls.written, writes);
+    for i in 0..40 {
+        assert_eq!(store.get(&k(i)).unwrap(), Some(v(i, 2)));
+    }
+    store.verify().unwrap();
+}
+
+/// A page read where another page's pointer leads, or written by another
+/// checkpoint than the pointer says, is damage.
+#[test]
+fn a_page_copied_to_another_id_or_of_another_generation_reads_as_index_page() {
+    let (fs, store) = store(plain());
+    fill(&store, 40, 0);
+    written(&store);
+    let file = index_file(&fs);
+    let size = file.size().unwrap() as usize;
+    let mut first = vec![0; size];
+    file.read_exact_at(&mut first, 0).unwrap();
+    // Every value set again, twice, so every leaf goes to a page the
+    // first checkpoint wrote, freed by the second and reused by the
+    // fourth.
+    fill(&store, 40, 1);
+    written(&store);
+    written(&store);
+    fill(&store, 40, 2);
+    written(&store);
+    file.write_all_at(&first[128 * 2..], 128 * 2).unwrap();
+    index_page(store.get(&k(0)));
+
+    let (fs, store) = super::checkpoint_tests::store(plain());
+    fill(&store, 40, 0);
+    written(&store);
+    let file = index_file(&fs);
+    let mut page = vec![0; 128];
+    file.read_exact_at(&mut page, 128 * 2).unwrap();
+    file.write_all_at(&page, 128 * 3).unwrap();
+    let hit = (0..40).map(|i| store.get(&k(i))).find(Result::is_err);
+    index_page(hit.expect("a key on page 3"));
+}
+
+/// A checkpoint while a dropped table's dead bytes are still being added
+/// gives up: its live bytes would count the table's records forever.
+#[test]
+fn a_checkpoint_while_a_drop_is_being_counted_gives_up() {
+    let (_fs, store) = store(plain());
+    let a = store.table("a").unwrap();
+    for i in 0..10 {
+        a.set(k(i), v(i, 0)).unwrap();
+    }
+    let tried = Arc::new(Mutex::new(None));
+    let seen = Arc::clone(&tried);
+    store.on_phase(move |inner, now| {
+        if now == Phase::Dropped {
+            *seen.lock().unwrap() = Some(inner.checkpoint().unwrap());
+        }
+    });
+    store.drop_table("a").unwrap();
+    assert_eq!(*tried.lock().unwrap(), Some(Checkpointed::GaveUp));
+    assert_eq!(written(&store), 1);
+}
+
+/// In `Never`, the freeze makes the log durable to the end its meta
+/// names (DESIGN 9.1).
+#[test]
+fn a_checkpoint_syncs_the_log_first() {
+    let (_fs, store) = store(Options {
+        sync: SyncMode::Never,
+        ..plain()
+    });
+    fill(&store, 3, 0);
+    let active = store.active();
+    assert!(active.synced() < active.len());
+    written(&store);
+    assert_eq!(active.synced(), active.len());
+}
+
+/// A checkpoint during a compaction's repoint starts its replay at the
+/// copies, which it does not point at, though writes landed after them;
+/// one after the repoint starts at the log's end.
+#[test]
+fn a_checkpoint_during_a_repoint_replays_from_the_copies() {
+    let (_fs, store) = store(plain());
+    fill(&store, 20, 0);
+    fill(&store, 10, 1);
+    let base = store.active().end();
+    let x = Arc::new(AtomicU64::new(0));
+    let seen = Arc::clone(&x);
+    store.on_phase(move |inner, now| match now {
+        Phase::Reserved => inner.set(key(b"late"), value(b"1")).unwrap(),
+        Phase::Copied => {
+            assert_eq!(inner.checkpoint().unwrap(), Checkpointed::Written(1));
+            seen.store(inner.durable_x(), Ordering::Relaxed);
+        }
+        _ => {}
+    });
+    store.compact().unwrap();
+    assert!(store.published_end.load(Ordering::Relaxed) > base);
+    assert_eq!(x.load(Ordering::Relaxed), base);
+    assert_eq!(written(&store), 2);
+    assert_eq!(
+        store.durable_x(),
+        store.published_end.load(Ordering::Relaxed)
+    );
+}
+
+/// A store that never checkpoints writes no `tally.index`, and one that
+/// opens over a stale one removes it.
+#[test]
+fn open_removes_a_stale_index() {
+    let (fs, store) = store(plain());
+    fill(&store, 5, 0);
+    written(&store);
+    drop(store);
+    let path = Path::new(DIR).join(INDEX_FILE_NAME);
+    assert!(fs.open_existing_pages(&path).is_ok());
+    let store = Store::open_in(fs.clone(), Path::new(DIR), plain()).unwrap();
+    assert!(fs.open_existing_pages(&path).is_err());
+    assert_eq!(store.get(&k(4)).unwrap(), Some(v(4, 0)));
+}

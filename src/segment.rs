@@ -259,13 +259,33 @@ impl<L> Segment<L> {
 
     /// The dead bytes cleaning it would give back.
     pub fn reclaimable(&self) -> u64 {
-        self.dead().saturating_sub(self.carried().bytes)
+        let carried = self.carried();
+        self.dead().saturating_sub(carried.bytes + carried.past_x)
     }
 
     /// Delete records of `bytes` were copied here for the Sets they may
     /// hide in the segments based at `against`.
     pub fn set_carried(&self, bytes: u64, against: BTreeSet<u64>) {
-        *self.carried() = Carried { bytes, against };
+        let mut carried = self.carried();
+        carried.bytes = bytes;
+        carried.against = against;
+    }
+
+    /// Delete records of `bytes` were copied here because they were at or
+    /// past the last checkpoint's X: cleaning this segment again would
+    /// copy them again until a checkpoint's X reaches `until`.
+    pub fn set_carried_past_x(&self, bytes: u64, until: u64) {
+        let mut carried = self.carried();
+        carried.past_x = bytes;
+        carried.until = until;
+    }
+
+    /// A checkpoint whose X is `x` is durable.
+    pub fn pass_x(&self, x: u64) {
+        let mut carried = self.carried();
+        if x >= carried.until {
+            carried.past_x = 0;
+        }
     }
 
     /// Counts the Delete records copied here as reclaimable again once one
@@ -273,7 +293,8 @@ impl<L> Segment<L> {
     pub fn uncarry(&self, cleaned: &[u64]) {
         let mut carried = self.carried();
         if carried.against.iter().any(|base| cleaned.contains(base)) {
-            *carried = Carried::default();
+            carried.bytes = 0;
+            carried.against.clear();
         }
     }
 
@@ -286,6 +307,8 @@ impl<L> Segment<L> {
 struct Carried {
     bytes: u64,
     against: BTreeSet<u64>,
+    past_x: u64,
+    until: u64,
 }
 
 impl<L> Sealed for Segment<L> {}

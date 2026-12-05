@@ -300,7 +300,7 @@ impl<F: Fs> Inner<F> {
         compacting: &Compacting,
         choose: impl FnOnce(&[Arc<Segment<F::File>>]) -> Vec<u64>,
     ) -> Result<bool, Error> {
-        let (segments, chosen, base) = {
+        let (segments, chosen, base, marked) = {
             let mut writing = self.writer();
             let segments = self.segments();
             let chosen = choose(&segments);
@@ -319,7 +319,8 @@ impl<F: Fs> Inner<F> {
                 base,
                 end: base + most,
             });
-            (segments, chosen, base)
+            let marked = self.mark_unrepointed(base, base + most, &chosen);
+            (segments, chosen, base, marked)
         };
         let copy_path = self.dir.join(compact_name(base));
         let hint_path = self.dir.join(hint_name(base));
@@ -420,6 +421,7 @@ impl<F: Fs> Inner<F> {
                 .filter(|base| !chosen.contains(base))
                 .collect();
             *writing.reserved = None;
+            marked.narrow(base + written);
             // A write that poisoned the store failed a directory fsync, and
             // Linux need not tell the copy's, so its name may not be
             // durable: the manifest must not list it. A write poisons the
@@ -464,12 +466,16 @@ impl<F: Fs> Inner<F> {
                 // Without the hint's keys, the copies are pointed at by a
                 // walk of the index, as `open` without the hint would read
                 // them: newer than what they copy.
-                self.repoint_by_walk(&output, &moved, written - carried)?;
+                let repointed = self.repoint_by_walk(&output, &moved, written - carried);
+                drop(marked);
+                repointed?;
                 self.keep_cleaned(compacting, Some(&hint_path));
                 return Err(err);
             }
         };
-        if let Err(err) = self.repoint(&output, &hint_file, &moved, written - carried) {
+        let repointed = self.repoint(&output, &hint_file, &moved, written - carried);
+        drop(marked);
+        if let Err(err) = repointed {
             // Some keys may still point into the cleaned segments.
             self.keep_cleaned(compacting, None);
             return Err(err);
