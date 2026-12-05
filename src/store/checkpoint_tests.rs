@@ -695,3 +695,27 @@ fn a_table_dropped_after_the_checkpoint_counts_dead_at_open() {
     );
     store.verify().unwrap();
 }
+
+/// A compaction of an all-dead active segment copies nothing and rolls
+/// the active segment back to the start of its reservation. A checkpoint
+/// frozen while it was reserved recorded those offsets as copies; what is
+/// written there after must still replay.
+#[test]
+fn a_write_after_a_compaction_that_copies_nothing_survives_a_checkpoint_taken_during_it() {
+    let (fs, store) = store(plain());
+    store.set(k(0), v(0, 0)).unwrap();
+    store.delete(k(0)).unwrap();
+    store.on_phase(|inner, phase| {
+        if phase == Phase::Reserved {
+            inner.checkpoint().unwrap();
+        }
+    });
+    store.compact().unwrap();
+    store.set(k(2), v(2, 0)).unwrap();
+    drop(store);
+    let store = reopen(&fs);
+    assert_eq!(
+        (store.checkpoint_generation(), store.get(&k(2)).unwrap()),
+        (1, Some(v(2, 0)))
+    );
+}
