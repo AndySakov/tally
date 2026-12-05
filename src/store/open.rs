@@ -328,7 +328,53 @@ fn cut_torn<F: Fs>(
 
 /// Every table's tree once `replay` brought it up to the log's end, and
 /// the newest segment's hint so far.
-pub(super) type Replayed<L> = (BTreeMap<u32, Tree>, ActiveHint<L>);
+pub(super) type Replayed<L> = (BTreeMap<u32, Tree>, ActiveHint<L>, Live);
+
+/// Each segment's live bytes, by base: a checkpoint's, kept exact as
+/// replay changes entries (DESIGN 4.5), so open reads no leaf to count
+/// them. Signed, since a change may be seen before what it undoes.
+pub(super) struct Live(BTreeMap<u64, i64>);
+
+impl Live {
+    fn change(&mut self, offset: u64, bytes: i64) {
+        if let Some((_, live)) = self.0.range_mut(..=offset).next_back() {
+            *live += bytes;
+        }
+    }
+
+    /// The entries of a table dropped since the checkpoint are dead.
+    pub(super) fn drop_tree(&mut self, tree: &Tree) -> Result<(), Error> {
+        tree.for_each(|_, entry| {
+            self.change(entry.offset, -(entry.record_len() as i64));
+            Ok(())
+        })
+    }
+
+    /// Each of `segments`' dead bytes, or why the index doesn't fit: a
+    /// segment with more live bytes than it holds, or one that is gone
+    /// with any.
+    pub(super) fn dead<L>(self, segments: &[Segment<L>]) -> Result<Vec<u64>, Unfit> {
+        let mut dead = Vec::with_capacity(segments.len());
+        for (base, live) in self.0 {
+            let held = segments
+                .binary_search_by_key(&base, |s| s.base)
+                .map_or(0, |at| segments[at].len());
+            match u64::try_from(live) {
+                Ok(live) if live <= held => {
+                    if segments.binary_search_by_key(&base, |s| s.base).is_ok() {
+                        dead.push(held - live);
+                    }
+                }
+                _ => {
+                    return Err(Unfit(format!(
+                        "the segment at {base} would hold {live} live bytes of {held}"
+                    )));
+                }
+            }
+        }
+        Ok(dead)
+    }
+}
 
 /// Why `replay` gave a checkpoint up: `open` removes `tally.index` and
 /// builds the index from the log.
@@ -364,8 +410,19 @@ pub(super) fn replay<F: Fs>(
     }
     let (x, end) = (found.x, found.end);
     let copies = found.unrepointed.as_ref().map(|u| (u.0, u.1));
+    // The copy segment's own count took copies as live before anything
+    // pointed at them: it is counted again from what replay keeps.
+    let mut live: BTreeMap<u64, i64> = segments.iter().map(|s| (s.base, 0)).collect();
+    for &(base, _, recorded) in &found.segments {
+        live.insert(base, recorded as i64);
+    }
+    if let Some((base, _)) = copies {
+        live.insert(base, 0);
+    }
+    let mut live = Live(live);
     let mut trees: BTreeMap<u32, Tree> = found.trees.into_iter().collect();
     let fresh = trees.get(&0).expect("a checkpoint holds table 0").fresh();
+    let len = |entry: &Entry| entry.record_len() as i64;
     let mut apply = |offset: u64, table: u32, key: &[u8], entry: Option<Entry>| {
         let offset = entry.map_or(offset, |e| e.offset);
         if let Some((base, copies_end)) = copies
@@ -374,19 +431,38 @@ pub(super) fn replay<F: Fs>(
             let (Some(entry), Some(tree)) = (entry, trees.get_mut(&table)) else {
                 return Ok(());
             };
-            if tree.get(key)?.is_some_and(|now| now.offset < base) {
+            if let Some(now) = tree.get(key)?
+                && now.offset < base
+            {
                 tree.insert(key, entry)?;
+                live.change(now.offset, -len(&now));
+                live.change(entry.offset, len(&entry));
             }
             return Ok(());
         }
         if offset < end {
+            if let Some((base, _)) = copies
+                && let Some(entry) = entry
+                && live.0.range(..=offset).next_back().map(|(b, _)| *b) == Some(base)
+                && let Some(tree) = trees.get(&table)
+                && tree.get(key)? == Some(entry)
+            {
+                live.change(offset, len(&entry));
+            }
             return Ok(());
         }
         let tree = trees.entry(table).or_insert_with(|| fresh.clone());
-        match entry {
-            Some(entry) => tree.insert(key, entry).map(drop),
-            None => tree.remove(key).map(drop),
+        let old = match entry {
+            Some(entry) => {
+                live.change(entry.offset, len(&entry));
+                tree.insert(key, entry)?
+            }
+            None => tree.remove(key)?,
+        };
+        if let Some(old) = old {
+            live.change(old.offset, -len(&old));
         }
+        Ok(())
     };
     let newest = segments.len() - 1;
     let mut active = None;
@@ -450,7 +526,7 @@ pub(super) fn replay<F: Fs>(
             "the log ends at {log_end}, before the {end} it reflects"
         ))));
     }
-    Ok(Ok((trees, active)))
+    Ok(Ok((trees, active, live)))
 }
 
 /// Hints with fewer Set entries than this are read on one thread.

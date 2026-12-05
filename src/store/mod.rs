@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use crate::fs::{Fs, LogFile, OsFs};
 use crate::hint;
-use crate::index::{Checkpoints, Entry};
+use crate::index::{Checkpoints, Entry, Tree};
 use crate::manifest;
 use crate::options::{AutoCompact, Compression, Options, SyncMode};
 use crate::record::{Fields, HEADER_LEN, Record, decode_header, decode_payload, decompress};
@@ -435,22 +435,6 @@ fn dead_bytes<L>(segments: &[Arc<Segment<L>>], tables: &Tables) -> Result<Vec<u6
             })
         })
         .collect()
-}
-
-/// The offset of an entry of `tables` that no segment of `segments` holds,
-/// if there is one: a checkpoint's entry into a segment that is gone, which
-/// replay should have moved or removed.
-fn outside_the_log<L>(segments: &[Segment<L>], tables: &Tables) -> Result<Option<u64>, Error> {
-    let mut outside = None;
-    tables.for_each(|_, _, entry| {
-        let after = segments.partition_point(|s| s.base <= entry.offset);
-        let held = after > 0 && entry.offset + entry.record_len() <= segments[after - 1].end();
-        if !held && outside.is_none() {
-            outside = Some(entry.offset);
-        }
-        Ok(())
-    })?;
-    Ok(outside)
 }
 
 /// The segment in `segments` holding the byte at `offset`, if one does.
@@ -931,27 +915,28 @@ impl<F: Fs> Inner<F> {
         let mut opened = None;
         if let Some((checkpoints, found)) = checkpoint.take() {
             let x = found.x;
-            match replay(&fs, dir, &mut segments, spill_at, found)? {
-                Ok((mut trees, active_hint)) => {
+            let fits = match replay(&fs, dir, &mut segments, spill_at, found)? {
+                Ok((mut trees, active_hint, mut live)) => {
+                    let replayed: Vec<(u32, Tree)> =
+                        trees.iter().map(|(&id, t)| (id, t.clone())).collect();
                     let default = trees.remove(&0).expect("a checkpoint holds table 0");
                     let index = Tables::from_trees(default, trees, |table, key, entry| {
                         let at = segments.partition_point(|s| s.base <= entry.offset) - 1;
                         read_set(&segments[at], entry, table, key).map(|(_, value)| value)
                     })?;
-                    match outside_the_log(&segments, &index)? {
-                        None => {
-                            durable_x = x;
-                            opened = Some((index, active_hint, Some(checkpoints)));
-                        }
-                        Some(offset) => {
-                            log::warn!(
-                                "removed tally.index, which points at {offset}, outside the log"
-                            );
-                            drop(checkpoints);
-                            fs.remove(&index_path)?;
-                            fs.sync_dir(dir)?;
+                    for (id, tree) in &replayed {
+                        if index.tree(*id).is_none() {
+                            live.drop_tree(tree)?;
                         }
                     }
+                    live.dead(&segments).map(|dead| (index, active_hint, dead))
+                }
+                Err(unfit) => Err(unfit),
+            };
+            match fits {
+                Ok((index, active_hint, dead)) => {
+                    durable_x = x;
+                    opened = Some((index, active_hint, Some((checkpoints, dead))));
                 }
                 Err(Unfit(why)) => {
                     log::warn!("removed tally.index, which doesn't fit the log: {why}");
@@ -961,7 +946,7 @@ impl<F: Fs> Inner<F> {
                 }
             }
         }
-        let (index, active_hint, checkpoints) = match opened {
+        let (index, active_hint, loaded) = match opened {
             Some(opened) => opened,
             None => {
                 let (index, active_hint) = load(&fs, dir, &mut segments, spill_at)?;
@@ -972,6 +957,7 @@ impl<F: Fs> Inner<F> {
                 (index, active_hint, None)
             }
         };
+        let (checkpoints, dead) = loaded.unzip();
         let live = AtomicU64::new(index.tree(0).expect("table 0").len());
         let end = segments.last().expect("there is always a segment").end();
         if !listed {
@@ -1043,7 +1029,15 @@ impl<F: Fs> Inner<F> {
             }
         }
         let compacting = store.compacting();
-        store.count_dead(&compacting, &store.writer())?;
+        match dead {
+            Some(dead) => {
+                let recount = store.recount(&store.writer());
+                for (segment, dead) in store.segments().iter().zip(dead) {
+                    segment.set_dead(dead, recount);
+                }
+            }
+            None => store.count_dead(&compacting, &store.writer())?,
+        }
         if let Err(err) = store.compact_if_due(&compacting)
             && store.writable().is_err()
         {

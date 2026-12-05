@@ -533,6 +533,9 @@ fn check_recovery(
                     store.checkpoint_generation() > 0,
                     "{context}: the index was built from the log, though a checkpoint was durable"
                 );
+                store
+                    .verify()
+                    .unwrap_or_else(|err| panic!("{context}: verify after recovery: {err}"));
             }
         },
     )

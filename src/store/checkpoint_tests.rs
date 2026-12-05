@@ -649,9 +649,9 @@ fn the_first_checkpoint_after_open_reuses_pages_the_loaded_one_does_not_reach() 
     store.verify().unwrap();
 }
 
-/// A damaged page of `tally.index` fails every open, which reads every
-/// leaf for its dead bytes, since each loads the same pages: `repair`
-/// removes the index though the log is sound (DESIGN 9.2, decision 9).
+/// A damaged page of `tally.index` fails the reads that reach it, after
+/// every reopen, since each loads the same pages: `repair` removes the
+/// index though the log is sound (DESIGN 9.2, decision 9).
 #[test]
 fn repair_removes_an_index_with_a_damaged_page() {
     let (fs, store) = store(plain());
@@ -661,12 +661,37 @@ fn repair_removes_an_index_with_a_damaged_page() {
     let mut bytes = fs.read(&index_path()).unwrap();
     bytes[128 * 3 + 40] ^= 1;
     fs.put(&index_path(), &bytes);
-    index_page(Store::open_in(fs.clone(), Path::new(DIR), plain()).map(|_| None));
+    let store = reopen(&fs);
+    let hit = (0..40).map(|i| store.get(&k(i))).find(Result::is_err);
+    index_page(hit.expect("a key on page 3"));
+    drop(store);
     assert!(Store::repair_in(&fs, Path::new(DIR)).unwrap().is_none());
     assert!(fs.read(&index_path()).is_none());
     let store = reopen(&fs);
     for i in 0..40 {
         assert_eq!(store.get(&k(i)).unwrap(), Some(v(i, 0)));
     }
+    store.verify().unwrap();
+}
+
+/// A table dropped after the checkpoint open goes on from: its records
+/// count as dead, from a walk of its tree alone (DESIGN 4.5).
+#[test]
+fn a_table_dropped_after_the_checkpoint_counts_dead_at_open() {
+    let (fs, store) = store(plain());
+    let a = store.table("a").unwrap();
+    for i in 0..30 {
+        a.set(k(i), v(i, 0)).unwrap();
+    }
+    fill(&store, 10, 0);
+    written(&store);
+    store.drop_table("a").unwrap();
+    drop(store);
+    let store = reopen(&fs);
+    let dead: u64 = store.segments().iter().map(|s| s.dead()).sum();
+    assert_eq!(
+        (store.checkpoint_generation(), dead, log_len(&store)),
+        (1, 933, 1234)
+    );
     store.verify().unwrap();
 }
