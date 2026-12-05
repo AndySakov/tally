@@ -272,6 +272,7 @@ pub fn write<F: Fs>(store: &Inner<F>, t: u8, op: &Op) -> Result<(), Error> {
         Op::Delete(k) => store.delete(key(t, *k)),
         Op::Compact => store.compact(),
         Op::Sync => store.sync(),
+        Op::Checkpoint => store.checkpoint().map(drop),
         Op::Batch(changes) => store.write(batch(t, changes)),
         Op::Group(writes) => {
             let group: Vec<Write> = writes
@@ -298,9 +299,13 @@ pub fn changes(op: &Op) -> Vec<Change> {
         Op::Delete(k) => vec![(*k, None)],
         Op::Batch(changes) => changes.clone(),
         Op::Group(writes) => writes.concat(),
-        Op::Get(_) | Op::Reopen | Op::Compact | Op::Sync | Op::Snapshot | Op::Range(..) => {
-            Vec::new()
-        }
+        Op::Get(_)
+        | Op::Reopen
+        | Op::Compact
+        | Op::Sync
+        | Op::Checkpoint
+        | Op::Snapshot
+        | Op::Range(..) => Vec::new(),
         _ => unreachable!("not a plain write"),
     }
 }

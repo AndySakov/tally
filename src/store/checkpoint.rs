@@ -79,6 +79,15 @@ impl<F: Fs> Inner<F> {
         Marked { inner: self }
     }
 
+    /// The generation of the last checkpoint this store wrote or opened
+    /// from, 0 if none.
+    #[cfg(test)]
+    pub(crate) fn checkpoint_generation(&self) -> u64 {
+        hold(&self.checkpoints)
+            .as_ref()
+            .map_or(0, Checkpoints::generation)
+    }
+
     /// The X of the newest durable checkpoint: where its replay would
     /// start. `NO_CHECKPOINT` if there is none: an X of 0 is a checkpoint.
     pub(super) fn durable_x(&self) -> u64 {
