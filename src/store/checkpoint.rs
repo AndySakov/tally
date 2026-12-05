@@ -15,6 +15,9 @@ use crate::index::{Checkpoints, Frozen};
 /// The file a store checkpoints its index into.
 pub(crate) const INDEX_FILE_NAME: &str = "tally.index";
 
+/// `durable_x` while no checkpoint is durable: past every offset.
+pub(super) const NO_CHECKPOINT: u64 = u64::MAX;
+
 /// The bytes of decoded leaves a store's index keeps in memory once
 /// checkpointed.
 pub(super) const CACHE_BYTES: usize = 1 << 30;
@@ -77,7 +80,7 @@ impl<F: Fs> Inner<F> {
     }
 
     /// The X of the newest durable checkpoint: where its replay would
-    /// start. 0 if there is none.
+    /// start. `NO_CHECKPOINT` if there is none: an X of 0 is a checkpoint.
     pub(super) fn durable_x(&self) -> u64 {
         self.durable_x.load(Ordering::Acquire)
     }

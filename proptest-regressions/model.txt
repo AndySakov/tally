@@ -5,3 +5,7 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc ed67c62c59c67aa14f1446a8bb411ff53187d435de8692ef9975af886edc9928 # shrinks to auto = false, cap = 0, ops = [Use(1)]
+cc b0ad177622f7f7e93c110c4a6d2ac9d67f93cf5c4c3f26fccdd9d085e1ecb8b7 # shrinks to ops = [Checkpoint, Group([[(1, Some([0]))], [(1, None)]]), Compact]
+cc e5075b3ca1a47146e260afceff3357a6bc4a89d999e05d13147254076ff3cf03 # shrinks to auto = false, cap = 0, ops = [Checkpoint, Batch([(0, Some([0]))]), Pop(false), Compact]
+cc 419c26cfb424cc56e8ad4a3e3511cbcb352ec7d7c736ec59577f6def486eb808 # shrinks to auto = false, ops = [Checkpoint, CreateTable(2), DropTable(0), Compact]
+cc 8eb735d7c88bbced3ba4f2f18693dddb2b88aee3828fc9bec708162a6a5bf5da # shrinks to auto = false, cap = 0, ops = [Set(0, [0]), Checkpoint, Batch([(0, None)]), Use(0), Compact, Checkpoint, Compact]

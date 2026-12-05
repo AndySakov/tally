@@ -40,6 +40,8 @@ use background::Background;
 #[cfg(test)]
 pub(crate) use background::Phase;
 #[cfg(any(test, fuzzing))]
+pub(crate) use checkpoint::Checkpointed;
+#[cfg(any(test, fuzzing))]
 pub(crate) use commit::{Did, Write};
 use commit::{Dropping, Queue};
 #[cfg(test)]
@@ -230,7 +232,8 @@ pub struct Inner<F: Fs> {
     poisoned: Arc<AtomicBool>,
     /// `tally.index` and what its checkpoints keep, once one has run.
     checkpoints: Mutex<Option<crate::index::Checkpoints<F::Pages>>>,
-    /// The X of the newest durable checkpoint (DESIGN 4.6), 0 if none.
+    /// The X of the newest durable checkpoint (DESIGN 4.6), or
+    /// `NO_CHECKPOINT`.
     durable_x: AtomicU64,
     /// A running compaction's copies the index does not point at yet,
     /// changed only under `indexing` (DESIGN 4.3).
@@ -943,7 +946,7 @@ impl<F: Fs> Inner<F> {
             recount_owed: AtomicBool::new(false),
             poisoned: Arc::new(AtomicBool::new(false)),
             checkpoints: Mutex::new(None),
-            durable_x: AtomicU64::new(0),
+            durable_x: AtomicU64::new(checkpoint::NO_CHECKPOINT),
             unrepointed: Mutex::new(None),
             #[cfg(test)]
             checkpoint_cache: std::sync::atomic::AtomicUsize::new(checkpoint::CACHE_BYTES),

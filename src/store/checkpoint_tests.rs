@@ -85,7 +85,7 @@ fn a_leaf_faulted_in_and_changed_frees_its_page_at_the_next_checkpoint() {
     fill(&store, 40, 0);
     assert_eq!(written(&store), 1);
     assert_eq!(store.tables().tree(0).unwrap().height(), 1);
-    // The meta pages, 8 leaves, the root and the state's 2 pages.
+    // The meta pages, 7 leaves, the root and the state's 2 pages.
     assert_eq!(store.index_pages(), (12, 0, 0));
     store.set(k(5), v(5, 1)).unwrap();
     assert_eq!(written(&store), 2);
@@ -164,6 +164,31 @@ fn a_failed_index_fsync_stops_checkpoints() {
     assert_eq!(fs.calls().written - calls.written, writes);
     for i in 0..40 {
         assert_eq!(store.get(&k(i)).unwrap(), Some(v(i, 2)));
+    }
+    store.verify().unwrap();
+}
+
+/// A full disk while a checkpoint writes its pages gives it up, and the
+/// next takes the same generation once there is room (DESIGN 9.2): the
+/// pages it wrote are free again, and checkpoints are not stopped.
+#[test]
+fn a_full_disk_gives_a_checkpoint_up_for_the_next() {
+    let (fs, store) = store(plain());
+    fill(&store, 40, 0);
+    written(&store);
+    fill(&store, 40, 1);
+    fs.limit_free_space(Some(128 * 3));
+    assert_eq!(store.checkpoint().unwrap(), Checkpointed::GaveUp);
+    for i in 0..40 {
+        assert_eq!(store.get(&k(i)).unwrap(), Some(v(i, 1)));
+    }
+    fs.limit_free_space(None);
+    assert_eq!(written(&store), 2);
+    // The first checkpoint's 10 pages retired, and 11 written past them:
+    // 7 leaves, the root, and the state, 3 pages now with more segments.
+    assert_eq!(store.index_pages(), (23, 0, 10));
+    for i in 0..40 {
+        assert_eq!(store.get(&k(i)).unwrap(), Some(v(i, 1)));
     }
     store.verify().unwrap();
 }
@@ -285,6 +310,31 @@ fn a_delete_past_the_checkpoint_is_carried_by_compaction() {
     // The Delete record is 23 bytes.
     assert_eq!(compacted(false), 523);
     assert_eq!(compacted(true), 523 + 23);
+}
+
+/// A Delete carried only because it is past the checkpoint's X is dead
+/// but not reclaimable until a later checkpoint's X passes its copy:
+/// cleaning the copy before then would only carry it again.
+#[test]
+fn a_delete_carried_past_x_is_reclaimable_once_a_checkpoint_passes_it() {
+    let (_fs, store) = store(plain());
+    fill(&store, 20, 0);
+    written(&store);
+    store.delete(k(3)).unwrap();
+    store.compact().unwrap();
+    let carried = |store: &Store<MemFs>| {
+        let segments = store.segments();
+        let copy = segments.iter().find(|s| s.dead() > 0).expect("the copy");
+        (copy.dead(), copy.reclaimable())
+    };
+    assert_eq!(carried(&store), (23, 0));
+    // A checkpoint's X is at most the end of the last group published, so
+    // it passes the copy only once a write lands after it.
+    written(&store);
+    assert_eq!(carried(&store), (23, 0));
+    store.set(k(30), v(30, 0)).unwrap();
+    written(&store);
+    assert_eq!(carried(&store), (23, 23));
 }
 
 /// A store that never checkpoints writes no `tally.index`, and one that

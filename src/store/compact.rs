@@ -720,7 +720,7 @@ impl<F: Fs> Inner<F> {
                                     carry.insert(key);
                                     carried_against.insert(against);
                                 }
-                                None if x > 0 && read.offset >= x => {
+                                None if read.offset >= x => {
                                     if carry.insert(key) {
                                         past_x.insert(raw);
                                     }
