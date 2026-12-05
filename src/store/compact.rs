@@ -373,6 +373,7 @@ impl<F: Fs> Inner<F> {
                 ..
             })) => {
                 drop((output, hint));
+                drop(marked);
                 let writing = discard();
                 let active = self.active();
                 if chosen.contains(&active.base) {
@@ -384,10 +385,12 @@ impl<F: Fs> Inner<F> {
                 return self.remove_cleaned(compacting, &chosen, None, dropped_delete);
             }
             Ok(None) => {
+                drop(marked);
                 drop(discard());
                 return Ok(false);
             }
             Err(err) => {
+                drop(marked);
                 drop(discard());
                 return Err(err);
             }

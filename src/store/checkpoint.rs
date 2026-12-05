@@ -115,7 +115,11 @@ impl<F: Fs> Inner<F> {
                 return Ok(Checkpointed::GaveUp);
             }
         };
+        // Meta k may be durable once its write has started, though the
+        // checkpoint fails (DESIGN 9.2): its X must hold for compaction.
+        let x = frozen.x();
         if let Err(failed) = checkpoints.write(&mut written) {
+            self.durable_x.fetch_min(x, Ordering::AcqRel);
             checkpoints.fail(written, failed.retry);
             hold(&self.indexing).hand_back(frozen.unlinked);
             if failed.retry {
@@ -129,13 +133,13 @@ impl<F: Fs> Inner<F> {
             return Ok(Checkpointed::Off);
         }
         if first && let Err(err) = self.fs.sync_dir(&self.dir) {
+            self.durable_x.fetch_min(x, Ordering::AcqRel);
             checkpoints.fail(written, false);
             hold(&self.indexing).hand_back(frozen.unlinked);
             log::error!("checkpoints are off until the store is reopened: {err}");
             return Ok(Checkpointed::Off);
         }
         let generation = written.generation();
-        let x = frozen.x();
         {
             let _writing = self.writer();
             let mut tables = hold(&self.indexing);
@@ -177,12 +181,14 @@ impl<F: Fs> Inner<F> {
         let unrepointed = hold(&self.unrepointed)
             .clone()
             .map(|u| (u.base, u.copies_end, u.chosen));
-        drop(tables);
+        // Under `indexing`: a repoint's run moves dead bytes as it
+        // publishes.
         let segments = self
             .segments()
             .iter()
             .map(|s| (s.base, s.len(), s.len() - s.dead()))
             .collect();
+        drop(tables);
         let frozen = Frozen {
             trees,
             unlinked,

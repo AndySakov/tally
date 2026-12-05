@@ -337,6 +337,54 @@ fn a_delete_carried_past_x_is_reclaimable_once_a_checkpoint_passes_it() {
     assert_eq!(carried(&store), (23, 23));
 }
 
+/// A compaction that copies nothing unmarks its reservation before it
+/// lets go of it (DESIGN 4.3): a write at the reserved base afterwards is
+/// not a copy, so a checkpoint replays from past it.
+#[test]
+fn a_compaction_that_copies_nothing_unmarks_its_copies_first() {
+    let (_fs, store) = store(plain());
+    store.set(k(1), v(1, 0)).unwrap();
+    store.delete(k(1)).unwrap();
+    let seen = Arc::new(AtomicU64::new(0));
+    let saw = Arc::clone(&seen);
+    store.on_phase(move |inner, now| {
+        if now == Phase::Unlisted {
+            inner.set(k(2), v(2, 0)).unwrap();
+            assert_eq!(inner.checkpoint().unwrap(), Checkpointed::Written(1));
+            saw.store(inner.durable_x(), Ordering::Relaxed);
+        }
+    });
+    store.compact().unwrap();
+    assert_eq!((log_len(&store), seen.load(Ordering::Relaxed)), (27, 77));
+}
+
+/// A first checkpoint that fails once its meta may be on disk still
+/// carries Deletes past its X (DESIGN 9.2 and 4.6): a later open may load
+/// that meta.
+#[test]
+fn a_first_checkpoint_failed_after_its_meta_carries_deletes_past_it() {
+    let (fs, store) = store(plain());
+    store.set(k(1), v(1, 0)).unwrap();
+    fs.fail_one_sync_after(1);
+    assert_eq!(store.checkpoint().unwrap(), Checkpointed::Off);
+    store.delete(k(1)).unwrap();
+    store.compact().unwrap();
+    assert_eq!(log_len(&store), 23);
+}
+
+/// A root changed and checkpointed again and again keeps one origin, not
+/// one for each checkpoint (DESIGN 6.3).
+#[test]
+fn origins_stay_one_link_deep_across_checkpoints() {
+    let (_fs, store) = store(plain());
+    for round in 0..10 {
+        store.set(k(1), v(1, round)).unwrap();
+        written(&store);
+    }
+    store.set(k(1), v(1, 10)).unwrap();
+    assert_eq!(store.tables().tree(0).unwrap().origin_depth(), 1);
+}
+
 /// A store that never checkpoints writes no `tally.index`, and one that
 /// opens over a stale one removes it.
 #[test]

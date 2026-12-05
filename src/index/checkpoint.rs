@@ -192,7 +192,7 @@ impl<P: PageFile + Send + Sync + 'static> Checkpoints<P> {
         for (id, tree) in &frozen.trees {
             if tree.len() == 0 {
                 if !tree.root.id.taken() {
-                    freed.extend(tree.root.id.origin.page().map(|at| at.page));
+                    freed.extend(tree.root.id.origin().page().map(|at| at.page));
                     empty.push(Arc::clone(&tree.root.id));
                 }
             } else {
@@ -333,6 +333,9 @@ impl<P: PageFile + Send + Sync + 'static> Checkpoints<P> {
         self.froze.insert(k, written.epoch);
         self.generation = k;
         self.blob = written.blob;
+        for id in &written.ids {
+            id.settle();
+        }
         for (at, leaf) in written.leaves {
             let bytes = leaf.size();
             self.pager.cache(at, leaf, bytes);
@@ -408,7 +411,7 @@ fn collect(
             }
         }
     }
-    freed.extend(node.id.origin.page().map(|at| at.page));
+    freed.extend(node.id.origin().page().map(|at| at.page));
     dirty.push((Arc::clone(node), height, id_len));
 }
 

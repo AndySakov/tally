@@ -14,7 +14,7 @@
 use std::cmp::Ordering;
 use std::ops::Bound;
 use std::sync::atomic::{self, AtomicU64};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::{mem, thread};
 
 use crate::Error;
@@ -376,7 +376,9 @@ enum Body {
 struct NodeId {
     /// The page and generation a checkpoint wrote it to, packed, or 0.
     written: AtomicU64,
-    origin: Origin,
+    /// Cut once the checkpoint that wrote it is durable: a node that
+    /// replaces it then frees its page, never what it replaced.
+    origin: Mutex<Origin>,
     /// The freezes its tree had been through when it was made. A node made
     /// before the last freeze may be in the frozen tree, and be written by
     /// the checkpoint running.
@@ -426,7 +428,7 @@ impl NodeId {
     fn new(origin: Origin, born: u64) -> Arc<NodeId> {
         Arc::new(NodeId {
             written: AtomicU64::new(0),
-            origin,
+            origin: Mutex::new(origin),
             born,
         })
     }
@@ -436,7 +438,7 @@ impl NodeId {
     fn clean(at: PageRef) -> Arc<NodeId> {
         Arc::new(NodeId {
             written: AtomicU64::new(pack(at)),
-            origin: Origin::None,
+            origin: Mutex::new(Origin::None),
             born: 0,
         })
     }
@@ -465,13 +467,25 @@ impl NodeId {
         self.written.store(EMPTY, atomic::Ordering::Release);
     }
 
+    fn origin(&self) -> Origin {
+        self.origin
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// The checkpoint that took it is durable: what it replaced is freed.
+    fn settle(&self) {
+        *self.origin.lock().unwrap_or_else(PoisonError::into_inner) = Origin::None;
+    }
+
     /// The origin of a node that replaces this one in a tree that has
     /// been through `epoch` freezes.
     fn replaced(self: &Arc<Self>, epoch: u64) -> Origin {
         if self.born < epoch || self.taken() {
             Origin::Of(Arc::clone(self))
         } else {
-            self.origin.clone()
+            self.origin()
         }
     }
 }
@@ -479,13 +493,13 @@ impl NodeId {
 impl Origin {
     /// The page it names now.
     fn page(&self) -> Option<PageRef> {
-        let mut origin = self;
+        let mut origin = self.clone();
         loop {
             match origin {
                 Origin::None => return None,
-                Origin::Page(at) => return Some(*at),
+                Origin::Page(at) => return Some(at),
                 Origin::Of(id) => match id.written.load(atomic::Ordering::Acquire) {
-                    0 => origin = &id.origin,
+                    0 => origin = id.origin(),
                     EMPTY => return None,
                     _ => return id.written(),
                 },
@@ -1103,6 +1117,18 @@ impl Default for Tree {
 }
 
 impl Tree {
+    /// How many ids the root's origin chain holds.
+    #[cfg(test)]
+    pub(crate) fn origin_depth(&self) -> usize {
+        let mut depth = 0;
+        let mut origin = self.root.id.origin();
+        while let Origin::Of(id) = origin {
+            depth += 1;
+            origin = id.origin();
+        }
+        depth
+    }
+
     fn with_page_size(page_size: usize) -> Tree {
         Tree {
             root: Arc::new(Node::empty()),
