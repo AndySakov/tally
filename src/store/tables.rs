@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
 use std::sync::Arc;
 
-use crate::index::{Entry, Index, Tree};
+use crate::index::{Checkpoints, Clean, Entry, Epoch, Index, Tree, Unlinked};
 use crate::{CorruptionReason, Error, Value};
 
 /// The bounds of a range of tagged keys.
@@ -77,6 +77,9 @@ pub(crate) struct Tables {
     default: Tree,
     named: Arc<BTreeMap<u32, Tree>>,
     catalog: Arc<Catalog>,
+    /// The tables dropped since the last freeze, and what a failed
+    /// checkpoint handed back, for the next checkpoint to free.
+    unlinked: Unlinked,
 }
 
 impl Default for Tables {
@@ -93,6 +96,7 @@ impl Tables {
             default,
             named: Arc::new(named),
             catalog: Arc::new(catalog),
+            unlinked: Unlinked::default(),
         }
     }
 
@@ -131,12 +135,52 @@ impl Tables {
 
     /// Gives a new table its empty tree.
     pub(crate) fn add(&mut self, table: u32) {
-        Arc::make_mut(&mut self.named).entry(table).or_default();
+        let fresh = self.default.fresh();
+        Arc::make_mut(&mut self.named).entry(table).or_insert(fresh);
     }
 
-    /// Takes a dropped table's tree out.
+    /// Takes a dropped table's tree out. Once a checkpoint has frozen the
+    /// index, the next frees its pages.
     pub(crate) fn remove(&mut self, table: u32) -> Option<Tree> {
-        Arc::make_mut(&mut self.named).remove(&table)
+        let tree = Arc::make_mut(&mut self.named).remove(&table)?;
+        if tree.epoch().0 > 0 {
+            self.unlinked.push_tree(tree.clone());
+        }
+        Some(tree)
+    }
+
+    /// Starts `epoch` in every tree, and takes what they unlinked and
+    /// the tables dropped since the last freeze.
+    pub(crate) fn freeze(&mut self, epoch: &Arc<Epoch>) -> Unlinked {
+        let mut unlinked = std::mem::take(&mut self.unlinked);
+        unlinked.append(self.default.freeze(epoch));
+        for tree in Arc::make_mut(&mut self.named).values_mut() {
+            unlinked.append(tree.freeze(epoch));
+        }
+        unlinked
+    }
+
+    /// The epoch of every tree.
+    pub(crate) fn epochs(&self) -> Vec<Arc<Epoch>> {
+        self.trees()
+            .map(|(_, tree)| Arc::clone(tree.epoch()))
+            .collect()
+    }
+
+    /// Takes back what a failed checkpoint was to free.
+    pub(crate) fn hand_back(&mut self, unlinked: Unlinked) {
+        self.unlinked.append(unlinked);
+    }
+
+    /// Takes the nodes a checkpoint wrote as its pages, in every tree.
+    pub(crate) fn swap<P>(&mut self, checkpoints: &Checkpoints<P>, clean: &Clean)
+    where
+        P: crate::fs::PageFile + Send + Sync + 'static,
+    {
+        checkpoints.swap(0, &mut self.default, clean);
+        for (id, tree) in Arc::make_mut(&mut self.named).iter_mut() {
+            checkpoints.swap(*id, tree, clean);
+        }
     }
 
     /// Every table's id and tree, table 0's first.

@@ -23,6 +23,7 @@ use crate::segment::{Segment, active_hint_name, create, log_name, parity_name};
 use crate::{Batch, CorruptionReason, Error, Key, Value};
 
 mod background;
+mod checkpoint;
 mod commit;
 mod compact;
 mod open;
@@ -38,6 +39,8 @@ mod transaction;
 use background::Background;
 #[cfg(test)]
 pub(crate) use background::Phase;
+#[cfg(any(test, fuzzing))]
+pub(crate) use checkpoint::Checkpointed;
 #[cfg(any(test, fuzzing))]
 pub(crate) use commit::{Did, Write};
 use commit::{Dropping, Queue};
@@ -227,6 +230,17 @@ pub struct Inner<F: Fs> {
     /// from then on writes fail with `Poisoned` (DESIGN.md, Failed fsync).
     /// Shared with snapshots, whose entries past a cut read as `Poisoned`.
     poisoned: Arc<AtomicBool>,
+    /// `tally.index` and what its checkpoints keep, once one has run.
+    checkpoints: Mutex<Option<crate::index::Checkpoints<F::Pages>>>,
+    /// The X of the newest durable checkpoint (DESIGN 4.6), or
+    /// `NO_CHECKPOINT`.
+    durable_x: AtomicU64,
+    /// A running compaction's copies the index does not point at yet,
+    /// changed only under `indexing` (DESIGN 4.3).
+    unrepointed: Mutex<Option<checkpoint::Unrepointed>>,
+    /// The bytes of leaves a checkpointed index caches.
+    #[cfg(test)]
+    checkpoint_cache: std::sync::atomic::AtomicUsize,
     /// Appends fsynced, for tests of group commit.
     #[cfg(test)]
     commits: AtomicU64,
@@ -873,6 +887,12 @@ impl<F: Fs> Inner<F> {
         if segments.is_empty() {
             segments.push(create(&fs, &dir.join(log_name(0)), 0)?);
         }
+        // Not read until open loads checkpoints: a first checkpoint into it
+        // would leave the other meta slot holding a stale meta.
+        let index_path = dir.join(checkpoint::INDEX_FILE_NAME);
+        if fs.open_existing_pages(&index_path).is_ok() {
+            fs.remove(&index_path)?;
+        }
         segments.last().expect("one was just made").file.sync()?;
         fs.sync_dir(dir)?;
         fs.sync_dir(parent)?;
@@ -925,6 +945,11 @@ impl<F: Fs> Inner<F> {
             dropping: Arc::default(),
             recount_owed: AtomicBool::new(false),
             poisoned: Arc::new(AtomicBool::new(false)),
+            checkpoints: Mutex::new(None),
+            durable_x: AtomicU64::new(checkpoint::NO_CHECKPOINT),
+            unrepointed: Mutex::new(None),
+            #[cfg(test)]
+            checkpoint_cache: std::sync::atomic::AtomicUsize::new(checkpoint::CACHE_BYTES),
             #[cfg(test)]
             commits: AtomicU64::new(0),
             #[cfg(test)]
@@ -1270,6 +1295,8 @@ impl<F: Fs> Inner<F> {
 
 #[cfg(test)]
 mod by_key_tests;
+#[cfg(test)]
+mod checkpoint_tests;
 #[cfg(test)]
 mod compression_tests;
 #[cfg(test)]

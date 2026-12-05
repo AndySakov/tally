@@ -7,7 +7,7 @@ use std::path::Path;
 
 use crate::fs::{Fs, LogFile};
 use crate::segment::parse_log_name;
-use crate::store::{Did, Inner, Write};
+use crate::store::{Checkpointed, Did, Inner, Write};
 use crate::{
     AutoCompact, Batch, Compression, Error, Key, Options, Snapshot, Store, Table, Transaction,
     TxTable, Value,
@@ -86,6 +86,8 @@ pub enum Op {
     /// Points a transaction's later reads and writes at the table the
     /// number picks among table 0 and those the thread holds a handle to.
     TxUse(u8, u8),
+    /// Checkpoints the index to `tally.index`.
+    Checkpoint,
 }
 
 /// One write of a [`Op::Mixed`] group.
@@ -437,6 +439,14 @@ struct History {
     cap: usize,
     /// Groups published so far.
     published: u64,
+    /// The keys and names written since the last checkpoint, once one is
+    /// durable: a compaction carries a Delete of each that is not live
+    /// (DESIGN 4.6).
+    since_checkpoint: Option<BTreeSet<Written>>,
+    /// The Deletes the last compaction carried, until a group writes: a
+    /// checkpoint's X is the end of the last group, below their copies,
+    /// so the next compaction carries them again.
+    carried_since_group: BTreeSet<Written>,
 }
 
 impl History {
@@ -448,6 +458,8 @@ impl History {
             bytes: 0,
             cap,
             published: 0,
+            since_checkpoint: None,
+            carried_since_group: BTreeSet::new(),
         }
     }
 
@@ -481,6 +493,13 @@ impl History {
         if keys.is_empty() {
             return;
         }
+        self.carried_since_group.clear();
+        if let Some(since) = &mut self.since_checkpoint {
+            since.extend(
+                keys.iter()
+                    .filter(|w| matches!(w, Written::Key(..) | Written::Name(_))),
+            );
+        }
         let at = self.published;
         self.published += 1;
         if self.live.is_empty() {
@@ -498,6 +517,38 @@ impl History {
             self.expired_below = oldest + 1;
             self.prune();
         }
+    }
+
+    /// A checkpoint is durable, at the end of the last group.
+    fn checkpointed(&mut self) {
+        self.since_checkpoint = Some(self.carried_since_group.clone());
+    }
+
+    /// The bytes of the Delete records a compaction of the whole log
+    /// carries past the checkpoint: one for each key or name written since
+    /// that is not live, in a table that is. Forgets those that are live,
+    /// whose Delete records it drops.
+    fn carried(&mut self, state: &State, named: &Named) -> u64 {
+        let Some(since) = &mut self.since_checkpoint else {
+            return 0;
+        };
+        since.retain(|w| match *w {
+            Written::Key(0, k) => !state.contains_key(&k),
+            Written::Key(id, k) => named
+                .keys
+                .get(&id)
+                .is_some_and(|keys| !keys.contains_key(&k)),
+            Written::Name(n) => !named.ids.contains_key(&n),
+            Written::Counter | Written::Drop(_) => false,
+        });
+        self.carried_since_group = since.clone();
+        since
+            .iter()
+            .map(|w| match *w {
+                Written::Key(id, _) => HEADER_LEN + id_len(id) + KEY_LEN,
+                _ => NAME_LEN - 4,
+            })
+            .sum()
     }
 
     fn expired(&self, start: u64) -> bool {
@@ -973,6 +1024,14 @@ impl<'s, F: Fs> Thread<'s, F> {
                 self.retained(state, 0, range, *mask)
             }
             Op::Mixed(joined) => self.mixed(state, joined),
+            Op::Checkpoint => {
+                match store.checkpoint().unwrap() {
+                    Checkpointed::Written(_) => self.history.checkpointed(),
+                    Checkpointed::GaveUp => {}
+                    Checkpointed::Off => panic!("checkpoints are off"),
+                }
+                0
+            }
             op => {
                 let keys = written(state, &changes(op));
                 let bytes = run(store, t, state, op, self.compression);
@@ -1633,7 +1692,9 @@ impl<F: Fs + Clone> Model<F> {
             let compression = self.options.compression;
             self.log_len = match op {
                 Op::Compact => {
-                    live_len(&self.state, compression) + named_live_len(&thread.named, compression)
+                    live_len(&self.state, compression)
+                        + named_live_len(&thread.named, compression)
+                        + thread.history.carried(&self.state, &thread.named)
                 }
                 _ => self.log_len + wrote,
             };
@@ -1826,6 +1887,7 @@ mod tests {
             2 => key.prop_map(Op::Delete),
             1 => Just(Op::Reopen),
             1 => Just(Op::Compact),
+            1 => Just(Op::Checkpoint),
             2 => changes(value).prop_map(Op::Batch),
             1 => prop::collection::vec(changes(value), 1..4).prop_map(Op::Group),
             1 => Just(Op::Snapshot),

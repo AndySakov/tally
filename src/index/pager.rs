@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use super::cache::Cache;
 use super::page::{self, PageRef};
-use super::{Child, Load, Node};
+use super::{Body, Child, Load, Node, NodeId};
 use crate::Error;
 use crate::fs::PageFile;
 
@@ -55,7 +55,7 @@ impl Drop for Holding {
 }
 
 /// How many bytes table `table`'s id adds to a key stored in the log.
-fn id_len(table: u32) -> u16 {
+pub(super) fn id_len(table: u32) -> u16 {
     match table {
         0 => 0,
         table => crate::record::id_bytes(table).1 as u16,
@@ -82,6 +82,11 @@ impl<P: PageFile + Send + Sync + 'static> Pager<P> {
     pub(crate) fn file(&self) -> &P {
         &self.file
     }
+
+    /// Puts `node`, read or written at `at`, in the cache.
+    pub(super) fn cache(&self, at: PageRef, node: Arc<Node>, bytes: usize) {
+        self.cache.insert(at, node, bytes);
+    }
 }
 
 impl<P: PageFile + Send + Sync> Load for Table<P> {
@@ -101,14 +106,17 @@ impl<P: PageFile + Send + Sync> Load for Table<P> {
             None => {
                 let mut bytes = vec![0; pager.page_size];
                 page::read(&pager.file, at.page, &mut bytes)?;
-                let node = match page::decode(&bytes, at, height, self.id_len, lower, upper)? {
-                    page::Node::Leaf { keys, entries } => Node::Leaf { keys, entries },
-                    page::Node::Branch { keys, children } => Node::Branch {
+                let body = match page::decode(&bytes, at, height, self.id_len, lower, upper)? {
+                    page::Node::Leaf { keys, entries } => Body::Leaf { keys, entries },
+                    page::Node::Branch { keys, children } => Body::Branch {
                         keys,
-                        children: children.into_iter().map(Child::Page).collect(),
+                        children: children.into_iter().map(|c| Child::page(c, None)).collect(),
                     },
                 };
-                let node = Arc::new(node);
+                let node = Arc::new(Node {
+                    body,
+                    id: NodeId::clean(at),
+                });
                 pager.cache.insert(at, Arc::clone(&node), node.size());
                 node
             }
@@ -150,12 +158,12 @@ pub(crate) fn write_out<P: PageFile + Send + Sync + 'static>(
             lower: Option<&[u8]>,
             upper: Option<&[u8]>,
         ) -> Result<PageRef, Error> {
-            let on_page = match node {
-                Node::Leaf { keys, entries } => page::Node::Leaf {
+            let on_page = match &node.body {
+                Body::Leaf { keys, entries } => page::Node::Leaf {
                     keys: keys.clone(),
                     entries: entries.clone(),
                 },
-                Node::Branch { keys, children } => page::Node::Branch {
+                Body::Branch { keys, children } => page::Node::Branch {
                     keys: keys.clone(),
                     children: self.children(keys, children, height, lower, upper)?,
                 },
@@ -196,16 +204,19 @@ pub(crate) fn write_out<P: PageFile + Send + Sync + 'static>(
         next,
         pages: Vec::new(),
     };
-    let root = match &*tree.root {
-        Node::Leaf { .. } => Arc::clone(&tree.root),
-        Node::Branch { keys, children } => Arc::new(Node::Branch {
-            keys: keys.clone(),
-            children: out
-                .children(keys, children, tree.height, None, None)?
-                .into_iter()
-                .map(Child::Page)
-                .collect(),
-        }),
+    let root = match &tree.root.body {
+        Body::Leaf { .. } => Arc::clone(&tree.root),
+        Body::Branch { keys, children } => {
+            let root = Body::Branch {
+                keys: keys.clone(),
+                children: out
+                    .children(keys, children, tree.height, None, None)?
+                    .into_iter()
+                    .map(|c| Child::page(c, None))
+                    .collect(),
+            };
+            Arc::new(Node::new(root, 0))
+        }
     };
     page::write(&pager.file, &mut out.pages)?;
     Ok(super::Tree {

@@ -433,3 +433,98 @@ fn a_group_whose_indexing_fails_at_a_later_op_adds_no_dead_bytes_for_the_ops_bef
     assert_eq!(get(&store, 20), None);
     store.verify().unwrap();
 }
+
+/// With parity, a sealed segment's parity holds `compacting` while it is
+/// written; automatic compaction runs at `percent` dead.
+fn with_parity(percent: u8) -> Options {
+    Options {
+        parity: true,
+        auto_compact: crate::options::AutoCompact::new(percent, 0),
+        ..plain()
+    }
+}
+
+/// At the first parity written once `armed`, from inside it, drops "a"
+/// with its tree unreadable, so the recount it owes can't run there. Counts
+/// in `unlisted` each compaction that takes the segments it cleaned out of
+/// the list.
+fn drop_during_parity(fs: &MemFs, store: &Store<MemFs>) -> (Arc<AtomicBool>, Arc<AtomicUsize>) {
+    let armed = Arc::new(AtomicBool::new(false));
+    let unlisted = Arc::new(AtomicUsize::new(0));
+    let (hooked, arm, seen) = (fs.clone(), Arc::clone(&armed), Arc::clone(&unlisted));
+    store.on_phase(move |inner, now| match now {
+        Phase::Protecting(_) if arm.swap(false, Ordering::Relaxed) => {
+            fail_index_reads(&hooked, true);
+            let results = inner.commit(&[Write::Drop { name: key(b"a") }]);
+            fail_index_reads(&hooked, false);
+            assert!(results.iter().all(Result::is_ok), "{results:?}");
+            assert!(inner.recount_owed.load(Ordering::Relaxed));
+        }
+        Phase::Unlisted => {
+            seen.fetch_add(1, Ordering::Relaxed);
+        }
+        _ => {}
+    });
+    (armed, unlisted)
+}
+
+/// Sets fresh keys, which add no dead bytes, until the active segment
+/// seals.
+fn seal_one(store: &Store<MemFs>) {
+    let sealed = store.segments().len();
+    let mut i = 0;
+    while store.segments().len() == sealed {
+        store
+            .set(key(format!("fresh{i:03}").as_bytes()), value(b"f"))
+            .unwrap();
+        i += 1;
+    }
+}
+
+/// A recount a drop owes because a parity write holds `compacting` is
+/// run by the next automatic compaction, which judges what is due only
+/// once it has: here it is due only with the dropped table's records
+/// counted dead.
+#[test]
+fn an_owed_recount_makes_the_next_automatic_compaction_count_before_it_judges() {
+    let (fs, store) = with_table(with_parity(60));
+    let (armed, unlisted) = drop_during_parity(&fs, &store);
+    let (dead, len) = store.dead_and_len();
+    assert!(dead * 100 < len * 60, "{dead} of {len}");
+    armed.store(true, Ordering::Relaxed);
+    seal_one(&store);
+    assert!(!armed.load(Ordering::Relaxed), "no parity was written");
+    assert!(store.table_names().is_empty());
+    assert_eq!(unlisted.load(Ordering::Relaxed), 0);
+    store.set(key(b"after"), value(b"x")).unwrap();
+    assert_eq!(unlisted.load(Ordering::Relaxed), 1);
+    assert!(!store.recount_owed.load(Ordering::Relaxed));
+    store.verify().unwrap();
+}
+
+/// The same with the store's own thread: the group that leaves a recount
+/// owed wakes it, though the dead bytes it can see say nothing is due.
+#[test]
+fn an_owed_recount_wakes_the_stores_thread_to_count_and_compact() {
+    let fs = MemFs::new();
+    let store = Store::open_in_background(fs.clone(), Path::new(DIR), with_parity(60)).unwrap();
+    let a = store.table("a").unwrap();
+    for i in 0..60 {
+        a.set(key(&k(i)), value(b"in a")).unwrap();
+        store.set(key(&k(i % 5)), value(b"in 0")).unwrap();
+    }
+    store.page_out(0).unwrap();
+    let (armed, unlisted) = drop_during_parity(&fs, &store);
+    let (dead, len) = store.dead_and_len();
+    assert!(dead * 100 < len * 60, "{dead} of {len}");
+    armed.store(true, Ordering::Relaxed);
+    seal_one(&store);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while unlisted.load(Ordering::Relaxed) == 0 && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(!armed.load(Ordering::Relaxed), "no parity was written");
+    assert_eq!(unlisted.load(Ordering::Relaxed), 1);
+    assert!(store.table_names().is_empty());
+    store.verify().unwrap();
+}

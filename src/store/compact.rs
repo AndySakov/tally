@@ -44,6 +44,9 @@ struct Copied<L: LogFile> {
     carried: u64,
     /// The bases of the kept segments those Delete records may hide Sets in.
     carried_against: BTreeSet<u64>,
+    /// Of `carried`, the bytes of those carried only because they were at
+    /// or past the last checkpoint's X.
+    carried_past_x: u64,
     /// Whether it left behind a Delete record of a key that isn't live, which
     /// may hide a Set in an older segment being cleaned.
     dropped_delete: bool,
@@ -300,7 +303,7 @@ impl<F: Fs> Inner<F> {
         compacting: &Compacting,
         choose: impl FnOnce(&[Arc<Segment<F::File>>]) -> Vec<u64>,
     ) -> Result<bool, Error> {
-        let (segments, chosen, base) = {
+        let (segments, chosen, base, marked) = {
             let mut writing = self.writer();
             let segments = self.segments();
             let chosen = choose(&segments);
@@ -319,7 +322,8 @@ impl<F: Fs> Inner<F> {
                 base,
                 end: base + most,
             });
-            (segments, chosen, base)
+            let marked = self.mark_unrepointed(base, base + most, &chosen);
+            (segments, chosen, base, marked)
         };
         let copy_path = self.dir.join(compact_name(base));
         let hint_path = self.dir.join(hint_name(base));
@@ -358,6 +362,7 @@ impl<F: Fs> Inner<F> {
             moved,
             carried,
             carried_against,
+            carried_past_x,
             dropped_delete,
         } = match copied {
             Ok(Some(copied)) if copied.written > 0 => copied,
@@ -368,6 +373,7 @@ impl<F: Fs> Inner<F> {
                 ..
             })) => {
                 drop((output, hint));
+                drop(marked);
                 let writing = discard();
                 let active = self.active();
                 if chosen.contains(&active.base) {
@@ -379,10 +385,12 @@ impl<F: Fs> Inner<F> {
                 return self.remove_cleaned(compacting, &chosen, None, dropped_delete);
             }
             Ok(None) => {
+                drop(marked);
                 drop(discard());
                 return Ok(false);
             }
             Err(err) => {
+                drop(marked);
                 drop(discard());
                 return Err(err);
             }
@@ -395,7 +403,8 @@ impl<F: Fs> Inner<F> {
         }
         output.set_len_synced(written);
         output.add_dead(carried);
-        output.set_carried(carried, carried_against);
+        output.set_carried(carried - carried_past_x, carried_against);
+        output.set_carried_past_x(carried_past_x, base + written);
         let output = Arc::new(output);
         let listed = {
             let mut writing = self.writer();
@@ -420,6 +429,7 @@ impl<F: Fs> Inner<F> {
                 .filter(|base| !chosen.contains(base))
                 .collect();
             *writing.reserved = None;
+            marked.narrow(base + written);
             // A write that poisoned the store failed a directory fsync, and
             // Linux need not tell the copy's, so its name may not be
             // durable: the manifest must not list it. A write poisons the
@@ -464,12 +474,16 @@ impl<F: Fs> Inner<F> {
                 // Without the hint's keys, the copies are pointed at by a
                 // walk of the index, as `open` without the hint would read
                 // them: newer than what they copy.
-                self.repoint_by_walk(&output, &moved, written - carried)?;
+                let repointed = self.repoint_by_walk(&output, &moved, written - carried);
+                drop(marked);
+                repointed?;
                 self.keep_cleaned(compacting, Some(&hint_path));
                 return Err(err);
             }
         };
-        if let Err(err) = self.repoint(&output, &hint_file, &moved, written - carried) {
+        let repointed = self.repoint(&output, &hint_file, &moved, written - carried);
+        drop(marked);
+        if let Err(err) = repointed {
             // Some keys may still point into the cleaned segments.
             self.keep_cleaned(compacting, None);
             return Err(err);
@@ -639,6 +653,10 @@ impl<F: Fs> Inner<F> {
         let mut moved = Vec::new();
         let mut carry = BTreeSet::new();
         let mut carried_against = BTreeSet::new();
+        // Carried only because a checkpoint may hold a Set they hide
+        // (DESIGN 4.6).
+        let mut past_x = BTreeSet::new();
+        let x = self.durable_x();
         let mut dropped_delete = false;
         let mut buffer = Vec::new();
         let mut written = 0u64;
@@ -697,10 +715,18 @@ impl<F: Fs> Inner<F> {
                         };
                         if exists && !live {
                             let stored = read.stored_key();
+                            let raw = (table, Box::<[u8]>::from(key));
+                            let key = (table, Key::try_from(key).expect("a key"));
                             match self.kept_set_of(segments, chosen, input.base, stored)? {
                                 Some(against) => {
-                                    carry.insert((table, Key::try_from(key).expect("a key")));
+                                    past_x.remove(&raw);
+                                    carry.insert(key);
                                     carried_against.insert(against);
+                                }
+                                None if read.offset >= x => {
+                                    if carry.insert(key) {
+                                        past_x.insert(raw);
+                                    }
                                 }
                                 None => dropped_delete = true,
                             }
@@ -717,7 +743,9 @@ impl<F: Fs> Inner<F> {
             }
         }
         let mut carried = 0;
+        let mut carried_past_x = 0;
         for (table, key) in carry {
+            let only_past_x = past_x.contains(&(table, Box::<[u8]>::from(key.as_bytes())));
             let op = Op::Delete { table, key };
             hint.push(op.fields(), &op.stored_key())?;
             let at = buffer.len();
@@ -725,6 +753,9 @@ impl<F: Fs> Inner<F> {
             encode_op(&op, Place::Top, offset, &mut buffer);
             mark_synced(&mut buffer[at..], offset);
             carried += op.fields().record_len();
+            if only_past_x {
+                carried_past_x += op.fields().record_len();
+            }
         }
         output.write_all_at(&buffer, base + written)?;
         written += buffer.len() as u64;
@@ -736,6 +767,7 @@ impl<F: Fs> Inner<F> {
             moved,
             carried,
             carried_against,
+            carried_past_x,
             dropped_delete,
         }))
     }
@@ -1030,16 +1062,20 @@ impl<F: Fs> Inner<F> {
 
     /// Compacts if automatic compaction is on and due, cleaning the
     /// segments with the most dead bytes until it no longer would be, and
-    /// returns whether it cleaned any. A failure is logged and turns
-    /// automatic compaction off until the next open; it is returned only
-    /// for `open`, which fails if it poisoned the store. After a write, the
-    /// write has already succeeded.
+    /// returns whether it cleaned any. A recount a dropped table owes runs
+    /// first, so what is due is judged from exact dead bytes. A failure is
+    /// logged and turns automatic compaction off until the next open; it
+    /// is returned only for `open`, which fails if it poisoned the store.
+    /// After a write, the write has already succeeded.
     pub(super) fn compact_if_due(&self, compacting: &Compacting) -> Result<bool, Error> {
         let Some(auto) = self.auto_compact else {
             return Ok(false);
         };
         if self.auto_failed.load(Ordering::Relaxed) || self.writable().is_err() {
             return Ok(false);
+        }
+        if self.recount_owed.load(Ordering::Acquire) {
+            drop(self.writer_counted(compacting));
         }
         let choose = |segments: &[Arc<Segment<F::File>>]| {
             let sizes: Vec<SegmentSize> = segments
